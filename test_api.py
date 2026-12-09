@@ -162,6 +162,20 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()["code"], "loopback_only")
 
+    def test_cors_allows_only_local_web_origins_without_credentials(self) -> None:
+        origin = "http://127.0.0.1:5173"
+        preflight = self.client.options("/v1/runs", headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        })
+        self.assertEqual(preflight.status_code, 200, preflight.text)
+        self.assertEqual(preflight.headers["access-control-allow-origin"], origin)
+        self.assertNotIn("access-control-allow-credentials", preflight.headers)
+
+        public = self.client.get("/v1/scenarios", headers={"Origin": "https://example.com"})
+        self.assertNotIn("access-control-allow-origin", public.headers)
+
 
 if __name__ == "__main__":
     unittest.main()

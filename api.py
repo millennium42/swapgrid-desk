@@ -16,6 +16,7 @@ import uuid
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, StringConstraints
 
@@ -26,6 +27,12 @@ from simulation import Pack, Reservation, Simulation
 SCENARIO_ID = "appendix-a"
 SCENARIO_VERSION = "2.0"
 MAX_EVENTS = 96
+LOCAL_WEB_ORIGINS = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://127.0.0.1:4173",
+    "http://localhost:4173",
+]
 
 
 class ApiError(Exception):
@@ -287,6 +294,13 @@ def create_app(db_path: Path | None = None) -> FastAPI:
 
     app = FastAPI(title="SwapGrid Desk Local API", docs_url=None, redoc_url=None,
                   openapi_url=None, lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=LOCAL_WEB_ORIGINS,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+        allow_credentials=False,
+    )
 
     @app.middleware("http")
     async def loopback_only(request: Request, call_next):

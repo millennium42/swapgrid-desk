@@ -1,0 +1,109 @@
+import type { Scenario, RunSnapshot, TraceEvent, Report } from './types'
+
+const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
+
+type ErrorBody = { code?: string; message?: string; retryable?: boolean; correlation_id?: string }
+
+export class ApiFailure extends Error {
+  readonly status: number
+  readonly code: string
+  readonly correlation_id?: string
+
+  constructor(status: number, code: string, message: string, correlation_id?: string) {
+    super(message)
+    this.name = 'ApiFailure'
+    this.status = status
+    this.code = code
+    this.correlation_id = correlation_id
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(`${apiBase}${path}`, {
+      ...init,
+      headers: { Accept: 'application/json', ...(init?.headers ?? {}) },
+    })
+  } catch {
+    throw new ApiFailure(0, 'api_unreachable', `The local API at ${apiBase} could not be reached.`)
+  }
+
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch {
+    body = null
+  }
+  if (!response.ok) {
+    const error = body && typeof body === 'object' ? body as ErrorBody : {}
+    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id)
+  }
+  return body as T
+}
+
+function key() {
+  return `web-${crypto.randomUUID()}`
+}
+
+export function getScenarios() {
+  return request<{ items: Scenario[] }>('/v1/scenarios')
+}
+
+export function createRun(scenario: Scenario) {
+  return request<{ run_id: string }>('/v1/runs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scenario_id: scenario.id, version: scenario.version }),
+  })
+}
+
+export function getRun(runId: string) {
+  return request<RunSnapshot>(`/v1/runs/${encodeURIComponent(runId)}`)
+}
+
+export function getTrace(runId: string) {
+  return request<{ items: TraceEvent[]; next_after: number }>(`/v1/runs/${encodeURIComponent(runId)}/trace`)
+}
+
+export function addExampleReservation(runId: string, expectedVersion: number) {
+  return request(`/v1/runs/${encodeURIComponent(runId)}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 'reservation.created',
+      expected_version: expectedVersion,
+      idempotency_key: key(),
+      reservation_id: 'swap-b',
+      family: 'X',
+      due_at: '17:15',
+      min_energy_kwh: 4.25,
+    }),
+  })
+}
+
+export function setPackAvailability(runId: string, expectedVersion: number, available: boolean) {
+  return request(`/v1/runs/${encodeURIComponent(runId)}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 'pack.availability_changed',
+      expected_version: expectedVersion,
+      idempotency_key: key(),
+      pack_id: 'C',
+      available,
+    }),
+  })
+}
+
+export function advanceStep(runId: string, expectedVersion: number) {
+  return request(`/v1/runs/${encodeURIComponent(runId)}/step`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_version: expectedVersion, idempotency_key: key() }),
+  })
+}
+
+export function getReport(runId: string) {
+  return request<Report>(`/v1/runs/${encodeURIComponent(runId)}/report`)
+}
