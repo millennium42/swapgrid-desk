@@ -25,6 +25,9 @@ class Pack:
     max_export_kw: float
     eta_discharge: float = 0.90
     available: bool = True
+    max_charge_kw: float = 0.0
+    eta_charge: float = 0.90
+    max_energy_kwh: float | None = None
 
 
 @dataclass(frozen=True)
@@ -46,9 +49,24 @@ class Allocation:
 
 
 @dataclass(frozen=True)
+class ChargeAllocation:
+    pack_id: str
+    power_kw: float
+    import_kwh: float
+    energy_added_kwh: float
+    energy_after_kwh: float
+
+
+@dataclass(frozen=True)
 class Preview:
     version: int
+    mode: str
+    requested_charge: bool
     allocations: tuple[Allocation, ...]
+    charge_allocations: tuple[ChargeAllocation, ...]
+    import_kw: float
+    import_kwh: float
+    export_kw: float
     export_kwh: float
     margin_brl: float
     service_feasible: bool
@@ -57,14 +75,19 @@ class Preview:
 @dataclass(frozen=True)
 class LedgerEntry:
     version: int
+    mode: str
     allocations: tuple[Allocation, ...]
+    charge_allocations: tuple[ChargeAllocation, ...]
+    import_kw: float
+    import_kwh: float
+    export_kw: float
     export_kwh: float
     margin_brl: float
     service_feasible: bool
 
 
 class Simulation:
-    """One 15-minute synthetic step; reserved packs cannot be exported."""
+    """One synthetic step; a firm reserve is charged before any export."""
 
     def __init__(
         self,
@@ -76,13 +99,17 @@ class Simulation:
         sell_price_brl_per_kwh: float = 1.20,
         export_fee_brl_per_kwh: float = 0.0,
         wear_brl_per_dc_kwh: float = 0.06,
+        site_import_kw: float = 0.0,
+        buy_price_brl_per_kwh: float = 1.60,
     ) -> None:
         values = (step_hours, site_export_kw, sell_price_brl_per_kwh,
-                  export_fee_brl_per_kwh, wear_brl_per_dc_kwh)
+                  export_fee_brl_per_kwh, wear_brl_per_dc_kwh,
+                  site_import_kw, buy_price_brl_per_kwh)
         if not all(math.isfinite(value) for value in values):
             raise ValueError("simulation values must be finite")
         if step_hours <= 0 or min(site_export_kw, sell_price_brl_per_kwh,
-                                  export_fee_brl_per_kwh, wear_brl_per_dc_kwh) < 0:
+                                  export_fee_brl_per_kwh, wear_brl_per_dc_kwh,
+                                  site_import_kw, buy_price_brl_per_kwh) < 0:
             raise ValueError("step must be positive and limits/costs non-negative")
 
         self.packs = {pack.id: pack for pack in packs}
@@ -90,25 +117,35 @@ class Simulation:
             raise ValueError("packs must have unique IDs")
         for pack in packs:
             numbers = (pack.energy_kwh, pack.min_residual_kwh,
-                       pack.max_export_kw, pack.eta_discharge)
+                       pack.max_export_kw, pack.eta_discharge,
+                       pack.max_charge_kw, pack.eta_charge)
+            if pack.max_energy_kwh is not None:
+                numbers += (pack.max_energy_kwh,)
             if not pack.id or not pack.family or not all(math.isfinite(n) for n in numbers):
                 raise ValueError("pack fields must be named and finite")
             if (pack.energy_kwh < 0 or pack.min_residual_kwh < 0
                     or pack.min_residual_kwh > pack.energy_kwh
-                    or pack.max_export_kw < 0
-                    or not 0 < pack.eta_discharge <= 1):
+                    or pack.max_export_kw < 0 or pack.max_charge_kw < 0
+                    or not 0 < pack.eta_discharge <= 1
+                    or not 0 < pack.eta_charge <= 1
+                    or (pack.max_energy_kwh is not None
+                        and pack.max_energy_kwh < pack.energy_kwh)
+                    or (pack.max_charge_kw > 0 and pack.max_energy_kwh is None)):
                 raise ValueError(f"invalid physical limits for pack {pack.id}")
 
         self.reservations = list(reservations)
         self._validate_reservations(self.reservations)
         self.step_hours = step_hours
         self.site_export_kw = site_export_kw
+        self.site_import_kw = site_import_kw
         self.sell_price_brl_per_kwh = sell_price_brl_per_kwh
+        self.buy_price_brl_per_kwh = buy_price_brl_per_kwh
         self.export_fee_brl_per_kwh = export_fee_brl_per_kwh
         self.wear_brl_per_dc_kwh = wear_brl_per_dc_kwh
         self.version = 0
         self.committed = False
         self.ledger: list[LedgerEntry] = []
+        self._committed_preview: Preview | None = None
 
     def _validate_reservations(self, reservations: list[Reservation]) -> None:
         ids: set[str] = set()
@@ -132,7 +169,7 @@ class Simulation:
             raise AlreadyCommitted("this step already has a ledger entry")
 
     def add_reservation(self, reservation: Reservation) -> None:
-        """Apply a firm reservation event and bind the first compatible free pack."""
+        """Bind the first free pack with enough energy or charge capacity."""
         self._ensure_open()
         if any(item.id == reservation.id for item in self.reservations):
             raise ValueError(f"duplicate reservation ID: {reservation.id}")
@@ -143,7 +180,9 @@ class Simulation:
             pack = next((p for p in self.packs.values()
                          if p.available and p.id not in assigned
                          and p.family == reservation.family
-                         and p.energy_kwh >= reservation.min_energy_kwh), None)
+                         and (p.energy_kwh >= reservation.min_energy_kwh
+                              or (p.max_charge_kw > 0 and p.max_energy_kwh is not None
+                                  and p.max_energy_kwh >= reservation.min_energy_kwh))), None)
             if pack is not None:
                 updated[-1] = replace(reservation, pack_id=pack.id)
         self.reservations = updated
@@ -156,67 +195,155 @@ class Simulation:
         self.packs[pack_id] = replace(self.packs[pack_id], available=available)
         self.version += 1
 
-    def preview(self) -> Preview:
+    def preview(self, *, charge: bool = False) -> Preview:
+        if not isinstance(charge, bool):
+            raise ValueError("charge must be a boolean")
         assigned = {item.pack_id for item in self.reservations if item.pack_id is not None}
+        reserved_targets = {
+            item.pack_id: item.min_energy_kwh
+            for item in self.reservations
+            if item.pack_id is not None
+            and self.packs[item.pack_id].available
+            and self.packs[item.pack_id].energy_kwh < item.min_energy_kwh
+        }
+        charge_mode = charge or bool(reserved_targets)
+        charge_allocations: list[ChargeAllocation] = []
+        allocations: list[Allocation] = []
+        projected = {pack_id: pack.energy_kwh for pack_id, pack in self.packs.items()}
+
+        if charge_mode:
+            if charge:
+                reserved_ids = [item.pack_id for item in self.reservations
+                                if item.pack_id is not None]
+                pack_ids = [*reserved_ids, *sorted(set(self.packs) - set(reserved_ids))]
+            else:
+                pack_ids = [item.pack_id for item in self.reservations
+                            if item.pack_id in reserved_targets]
+            site_kw_left = self.site_import_kw
+            for pack_id in pack_ids:
+                pack = self.packs[pack_id]
+                if not pack.available or pack.max_energy_kwh is None or site_kw_left <= 0:
+                    continue
+                headroom = pack.max_energy_kwh - pack.energy_kwh
+                target_dc = (headroom if charge else
+                             min(headroom, reserved_targets[pack_id] - pack.energy_kwh))
+                power_kw = min(pack.max_charge_kw, site_kw_left,
+                               target_dc / (pack.eta_charge * self.step_hours))
+                if power_kw <= 0:
+                    continue
+                import_kwh = power_kw * self.step_hours
+                added_kwh = min(target_dc, import_kwh * pack.eta_charge)
+                projected[pack_id] = min(pack.max_energy_kwh,
+                                         pack.energy_kwh + added_kwh)
+                added_kwh = projected[pack_id] - pack.energy_kwh
+                charge_allocations.append(ChargeAllocation(
+                    pack_id, power_kw, import_kwh, added_kwh, projected[pack_id]
+                ))
+                site_kw_left -= power_kw
+        else:
+            service_ready = all(
+                item.pack_id is not None
+                and self.packs[item.pack_id].available
+                and self.packs[item.pack_id].energy_kwh >= item.min_energy_kwh
+                for item in self.reservations
+            )
+            if service_ready:
+                site_kw_left = self.site_export_kw
+                for pack in sorted(self.packs.values(), key=lambda item: item.id):
+                    if not pack.available or pack.id in assigned or site_kw_left <= 0:
+                        continue
+                    residual_limited_kw = (
+                        (pack.energy_kwh - pack.min_residual_kwh)
+                        * pack.eta_discharge / self.step_hours
+                    )
+                    power_kw = min(pack.max_export_kw, site_kw_left, residual_limited_kw)
+                    if power_kw <= 0:
+                        continue
+                    export_kwh = power_kw * self.step_hours
+                    removed_kwh = export_kwh / pack.eta_discharge
+                    projected[pack.id] -= removed_kwh
+                    allocations.append(Allocation(
+                        pack.id, power_kw, export_kwh, removed_kwh, projected[pack.id]
+                    ))
+                    site_kw_left -= power_kw
+
         service_feasible = all(
             item.pack_id is not None
             and self.packs[item.pack_id].available
-            and self.packs[item.pack_id].energy_kwh >= item.min_energy_kwh
+            and projected[item.pack_id] >= item.min_energy_kwh
             for item in self.reservations
         )
-        allocations: list[Allocation] = []
-        site_kw_left = self.site_export_kw
-        if service_feasible:
-            for pack in sorted(self.packs.values(), key=lambda item: item.id):
-                if not pack.available or pack.id in assigned or site_kw_left <= 0:
-                    continue
-                residual_limited_kw = (
-                    (pack.energy_kwh - pack.min_residual_kwh)
-                    * pack.eta_discharge / self.step_hours
-                )
-                power_kw = min(pack.max_export_kw, site_kw_left, residual_limited_kw)
-                if power_kw <= 0:
-                    continue
-                export_kwh = power_kw * self.step_hours
-                removed_kwh = export_kwh / pack.eta_discharge
-                allocations.append(Allocation(
-                    pack_id=pack.id,
-                    power_kw=power_kw,
-                    export_kwh=export_kwh,
-                    energy_removed_kwh=removed_kwh,
-                    energy_after_kwh=pack.energy_kwh - removed_kwh,
-                ))
-                site_kw_left -= power_kw
-
+        import_kw = sum(item.power_kw for item in charge_allocations)
+        imported = sum(item.import_kwh for item in charge_allocations)
+        export_kw = sum(item.power_kw for item in allocations)
         exported = sum(item.export_kwh for item in allocations)
-        wear_throughput = sum(item.energy_removed_kwh for item in allocations)
+        wear_throughput = (
+            sum(item.energy_added_kwh for item in charge_allocations)
+            + sum(item.energy_removed_kwh for item in allocations)
+        )
         margin = (exported * (self.sell_price_brl_per_kwh - self.export_fee_brl_per_kwh)
+                  - imported * self.buy_price_brl_per_kwh
                   - wear_throughput * self.wear_brl_per_dc_kwh)
-        return Preview(self.version, tuple(allocations), exported, margin, service_feasible)
+        mode = "charge" if charge_mode else ("export" if service_feasible else "hold")
+        return Preview(self.version, mode, charge, tuple(allocations), tuple(charge_allocations),
+                       import_kw, imported, export_kw, exported, margin, service_feasible)
 
     def commit(self, preview: Preview) -> LedgerEntry:
-        self._ensure_open()
+        if not isinstance(preview, Preview):
+            raise InvalidPreview("expected a preview from this simulation")
+        if self.committed:
+            if preview == self._committed_preview:
+                return self.ledger[0]
+            raise AlreadyCommitted("this step already has a different ledger entry")
         if preview.version != self.version:
             raise StalePreview("state changed after this preview")
-        if preview != self.preview():
+        if preview != self.preview(charge=preview.requested_charge):
             raise InvalidPreview("preview does not match the current validated dispatch")
-        if sum(item.power_kw for item in preview.allocations) > self.site_export_kw + 1e-12:
-            raise InvalidPreview("site export limit exceeded")
-        for allocation in preview.allocations:
-            pack = self.packs[allocation.pack_id]
-            if (allocation.power_kw > pack.max_export_kw + 1e-12
-                    or allocation.energy_after_kwh < pack.min_residual_kwh - 1e-12
-                    or allocation.energy_removed_kwh
-                    != allocation.export_kwh / pack.eta_discharge):
+        if (preview.import_kw > self.site_import_kw + 1e-12
+                or preview.export_kw > self.site_export_kw + 1e-12):
+            raise InvalidPreview("site power limit exceeded")
+        if preview.import_kwh > 1e-12 and preview.export_kwh > 1e-12:
+            raise InvalidPreview("site cannot import and export in the same step")
+        if ({item.pack_id for item in preview.charge_allocations}
+                & {item.pack_id for item in preview.allocations}):
+            raise InvalidPreview("a pack cannot charge and discharge in the same step")
+
+        for item in preview.charge_allocations:
+            pack = self.packs[item.pack_id]
+            if (item.power_kw > pack.max_charge_kw + 1e-12
+                    or pack.max_energy_kwh is None
+                    or item.energy_after_kwh > pack.max_energy_kwh + 1e-12
+                    or not math.isclose(item.import_kwh, item.power_kw * self.step_hours)
+                    or not math.isclose(item.energy_added_kwh,
+                                        item.import_kwh * pack.eta_charge)
+                    or not math.isclose(item.energy_after_kwh,
+                                        pack.energy_kwh + item.energy_added_kwh)):
+                raise InvalidPreview(f"physical limit exceeded for pack {pack.id}")
+        for item in preview.allocations:
+            pack = self.packs[item.pack_id]
+            if (item.power_kw > pack.max_export_kw + 1e-12
+                    or item.energy_after_kwh < pack.min_residual_kwh - 1e-12
+                    or not math.isclose(item.export_kwh, item.power_kw * self.step_hours)
+                    or not math.isclose(item.energy_removed_kwh,
+                                        item.export_kwh / pack.eta_discharge)
+                    or not math.isclose(item.energy_after_kwh,
+                                        pack.energy_kwh - item.energy_removed_kwh)):
                 raise InvalidPreview(f"physical limit exceeded for pack {pack.id}")
 
-        entry = LedgerEntry(preview.version, preview.allocations, preview.export_kwh,
+        entry = LedgerEntry(preview.version, preview.mode, preview.allocations,
+                            preview.charge_allocations, preview.import_kw,
+                            preview.import_kwh, preview.export_kw, preview.export_kwh,
                             preview.margin_brl, preview.service_feasible)
-        for allocation in preview.allocations:
-            self.packs[allocation.pack_id] = replace(
-                self.packs[allocation.pack_id], energy_kwh=allocation.energy_after_kwh
+        for item in preview.charge_allocations:
+            self.packs[item.pack_id] = replace(
+                self.packs[item.pack_id], energy_kwh=item.energy_after_kwh
+            )
+        for item in preview.allocations:
+            self.packs[item.pack_id] = replace(
+                self.packs[item.pack_id], energy_kwh=item.energy_after_kwh
             )
         self.ledger.append(entry)
+        self._committed_preview = preview
         self.committed = True
         self.version += 1
         return entry
