@@ -1,3 +1,12 @@
+export interface TariffProfile {
+  version: string
+  start_at: string
+  buy_prices_brl_per_kwh: number[]
+  sell_prices_brl_per_kwh: number[]
+  interval_minutes: number
+  replay_intervals: number
+}
+
 export interface Scenario {
   id: string
   version: string
@@ -7,6 +16,7 @@ export interface Scenario {
   replay_intervals: number
   interval_minutes: number
   mpc_horizon_intervals: number
+  mpc_tariff_profile: TariffProfile
 }
 
 export interface Pack {

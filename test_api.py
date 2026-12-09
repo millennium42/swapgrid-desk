@@ -125,6 +125,13 @@ class ApiContractTest(unittest.TestCase):
         after = self.client.get(f"/v1/runs/{final_run}").json()
         for key in ("packs", "ledger", "cursor", "virtual_time", "snapshot_version"):
             self.assertEqual(after[key], completed[key])
+        report_response = self.client.get(f"/v1/runs/{final_run}/report")
+        self.assertEqual(report_response.status_code, 200)
+        report = report_response.json()
+        self.assertEqual(report["cursor"], 96)
+        self.assertEqual(report["units"], {"energy": "kWh", "power": "kW", "margin": "BRL"})
+        self.assertEqual(report["trace_id"], final_run)
+        self.assertEqual(len(report["trace"]), 97)
 
     def test_mpc_first_action_replans_and_events_invalidate_candidates(self) -> None:
         run_id = self.create_run()

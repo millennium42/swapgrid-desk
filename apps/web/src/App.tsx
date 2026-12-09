@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   addExampleReservation,
   advanceStep,
@@ -11,10 +11,17 @@ import {
   planMpc,
   setPackAvailability,
 } from './api'
-import type { MpcCandidate, Pack, Reservation, RunSnapshot, Scenario, TraceEvent } from './types'
+import type { MpcCandidate, Pack, Reservation, RunSnapshot, Scenario, TariffProfile, TraceEvent } from './types'
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
+const tariff = (value: number) => `R$${value.toFixed(2)}`
+
+function formatScenarioTime(date: Date, timeZone: string) {
+  return new Intl.DateTimeFormat('en-US', {
+    year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, timeZone,
+  }).format(date)
+}
 
 function friendlyError(error: ApiFailure) {
   if (error.code === 'api_unreachable') return 'The local API is not reachable. Start it on 127.0.0.1:8000 and try again.'
@@ -53,6 +60,45 @@ function App() {
   const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'step' | 'plan' | 'refresh' | 'report' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
+  const [dispatchMode, setDispatchMode] = useState<'baseline' | 'mpc'>('baseline')
+  const [playback, setPlayback] = useState<'paused' | 'playing' | 'pausing'>('paused')
+  const [lastMpcPlan, setLastMpcPlan] = useState<MpcCandidate | null>(null)
+  const runIdRef = useRef<string | null>(null)
+  const runRef = useRef<RunSnapshot | null>(null)
+  const candidateRef = useRef<MpcCandidate | null>(null)
+  const dispatchModeRef = useRef<'baseline' | 'mpc'>('baseline')
+  const playbackRef = useRef(false)
+  const stepInFlightRef = useRef(false)
+  const replayLoopRef = useRef(false)
+  const playbackDelayRef = useRef<{ id: number; resolve: () => void } | null>(null)
+  const focusRestoreRef = useRef<HTMLElement | null>(null)
+
+  function rememberKeyboardFocus() {
+    const active = document.activeElement
+    focusRestoreRef.current = active instanceof HTMLElement && active.matches(':focus-visible') ? active : null
+  }
+
+  function restoreKeyboardFocus() {
+    const target = focusRestoreRef.current
+    focusRestoreRef.current = null
+    if (target?.isConnected) window.requestAnimationFrame(() => {
+      if (document.activeElement === document.body && !target.matches(':disabled')) target.focus()
+    })
+  }
+
+  function keepCandidate(candidate: MpcCandidate | null) {
+    candidateRef.current = candidate
+    setMpcCandidate(candidate)
+  }
+
+  function keepSnapshot(snapshot: RunSnapshot) {
+    runRef.current = snapshot
+    setRun(snapshot)
+    const candidate = candidateRef.current
+    if (candidate && (candidate.snapshot_version !== snapshot.snapshot_version || candidate.cursor !== (snapshot.cursor ?? 0))) {
+      keepCandidate(null)
+    }
+  }
 
   async function loadScenarios() {
     try {
@@ -82,21 +128,31 @@ function App() {
 
   async function syncRun(id: string) {
     const [snapshot, tracePage] = await Promise.all([getRun(id), getTrace(id)])
-    setRun(snapshot)
+    keepSnapshot(snapshot)
     setTrace(tracePage.items)
-    if (snapshot.status === 'completed' || snapshot.status === 'committed') setMpcCandidate(null)
+    if (snapshot.status === 'completed' || snapshot.status === 'committed') keepCandidate(null)
     return snapshot
   }
 
   async function startRun() {
     const scenario = scenarios[0]
-    if (!scenario) return
+    if (!scenario || stepInFlightRef.current) return
+    rememberKeyboardFocus()
+    playbackRef.current = false
+    if (playbackDelayRef.current) {
+      window.clearTimeout(playbackDelayRef.current.id)
+      playbackDelayRef.current.resolve()
+      playbackDelayRef.current = null
+    }
+    setPlayback('paused')
     setBusy('start')
     setFailure(null)
     setNotice('')
-    setMpcCandidate(null)
+    keepCandidate(null)
+    setLastMpcPlan(null)
     try {
       const created = await createRun(scenario)
+      runIdRef.current = created.run_id
       setRunId(created.run_id)
       await syncRun(created.run_id)
       setNotice('Run created and stored by the local API.')
@@ -104,88 +160,102 @@ function App() {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'Could not start this run.'))
     } finally {
       setBusy(null)
+      restoreKeyboardFocus()
     }
   }
 
   async function runCommand(kind: 'reservation' | 'availability' | 'step', action: () => Promise<unknown>, success: string) {
-    if (!run) return
+    const currentRun = runRef.current
+    if (!currentRun || stepInFlightRef.current || playbackRef.current) return
+    rememberKeyboardFocus()
     setBusy(kind)
     setFailure(null)
     setNotice('')
     try {
       await action()
-      setMpcCandidate(null)
-      await syncRun(run.run_id)
+      keepCandidate(null)
+      await syncRun(currentRun.run_id)
       setNotice(success)
     } catch (error) {
       const apiError = error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The action could not be completed.')
       setFailure(apiError)
-      if (apiError.code === 'stale_candidate') setMpcCandidate(null)
+      if (apiError.code === 'stale_candidate') keepCandidate(null)
       if (['version_conflict', 'already_committed', 'idempotency_conflict', 'stale_candidate'].includes(apiError.code)) {
         try {
-          await syncRun(run.run_id)
+          await syncRun(currentRun.run_id)
         } catch {
           // Keep the conflict message visible if the follow-up refresh also fails.
         }
       }
     } finally {
       setBusy(null)
+      restoreKeyboardFocus()
     }
   }
 
   async function planRun() {
-    if (!run || runComplete) return
+    const currentRun = runRef.current
+    if (!currentRun || currentRun.cursor === currentRun.replay_intervals || stepInFlightRef.current || playbackRef.current) return
+    rememberKeyboardFocus()
+    dispatchModeRef.current = 'mpc'
+    setDispatchMode('mpc')
     setBusy('plan')
     setFailure(null)
     setNotice('')
     try {
-      const candidate = await planMpc(run.run_id)
-      const latest = await syncRun(run.run_id)
-      if (latest.snapshot_version !== candidate.snapshot_version || latest.status === 'completed' || latest.status === 'committed') {
+      const candidate = await planMpc(currentRun.run_id)
+      const latest = await syncRun(currentRun.run_id)
+      if (latest.snapshot_version !== candidate.snapshot_version || (latest.cursor ?? 0) !== candidate.cursor || latest.status === 'completed' || latest.status === 'committed') {
         throw new ApiFailure(409, 'stale_candidate', 'The run changed while the MPC plan was being prepared. Replan for the latest snapshot.')
       }
-      setMpcCandidate(candidate)
+      keepCandidate(candidate)
       setNotice('MPC preview ready for 32 synthetic intervals. Only its first 15-minute action can be committed.')
     } catch (error) {
       const apiError = error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'Could not plan this run.')
-      setMpcCandidate(null)
+      keepCandidate(null)
       setFailure(apiError)
       if (apiError.status === 409) {
         try {
-          await syncRun(run.run_id)
+          await syncRun(currentRun.run_id)
         } catch {
           // Keep the planning conflict visible if the follow-up refresh also fails.
         }
       }
     } finally {
       setBusy(null)
+      restoreKeyboardFocus()
     }
   }
 
   async function refreshRun() {
-    if (!runId) return
+    const id = runIdRef.current
+    if (!id || stepInFlightRef.current || playbackRef.current) return
+    rememberKeyboardFocus()
     setBusy('refresh')
     try {
-      await syncRun(runId)
+      await syncRun(id)
       setFailure(null)
       setNotice('Run state refreshed from the local API.')
     } catch (error) {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'Could not refresh this run.'))
     } finally {
       setBusy(null)
+      restoreKeyboardFocus()
     }
   }
 
   async function downloadReport() {
-    if (!run) return
+    const currentRun = runRef.current
+    if (!currentRun) return
+    rememberKeyboardFocus()
     setBusy('report')
     setFailure(null)
     try {
-      const report = await getReport(run.run_id)
+      const report = await getReport(currentRun.run_id)
       const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }))
       const link = document.createElement('a')
       link.href = url
-      link.download = `swapgrid-report-${run.run_id.slice(0, 8)}.json`
+      link.download = `swapgrid-report-${currentRun.run_id.slice(0, 8)}.json`
       document.body.append(link)
       link.click()
       link.remove()
@@ -195,14 +265,140 @@ function App() {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'Could not export this report.'))
     } finally {
       setBusy(null)
+      restoreKeyboardFocus()
     }
+  }
+
+  async function commitOneStep(automatic: boolean): Promise<boolean> {
+    const id = runIdRef.current
+    if (!id || stepInFlightRef.current) return false
+    stepInFlightRef.current = true
+    setFailure(null)
+    setNotice('')
+    let committedCursor = 0
+    try {
+      const snapshot = await getRun(id)
+      keepSnapshot(snapshot)
+      committedCursor = snapshot.cursor ?? snapshot.ledger.length
+      if (committedCursor >= snapshot.replay_intervals || snapshot.status === 'completed') {
+        await syncRun(id)
+        return false
+      }
+
+      const mode = dispatchModeRef.current
+      let candidate: MpcCandidate | null = null
+      if (mode === 'mpc') {
+        setBusy('plan')
+        const cached = !automatic ? candidateRef.current : null
+        candidate = cached && cached.snapshot_version === snapshot.snapshot_version && cached.cursor === committedCursor
+          ? cached
+          : await planMpc(id)
+        const latest = await getRun(id)
+        keepSnapshot(latest)
+        if (latest.snapshot_version !== candidate.snapshot_version || (latest.cursor ?? 0) !== candidate.cursor) {
+          throw new ApiFailure(409, 'stale_candidate', 'The run changed while MPC was planning. Replan for the latest cursor and version.')
+        }
+        if (automatic && !playbackRef.current) {
+          keepCandidate(candidate)
+          await syncRun(id)
+          return false
+        }
+      }
+
+      setBusy('step')
+      await advanceStep(id, snapshot.snapshot_version, candidate?.candidate_id)
+      if (candidate) setLastMpcPlan(candidate)
+      keepCandidate(null)
+      await syncRun(id)
+      setNotice(`Interval ${committedCursor + 1} committed using deterministic-${mode}.`)
+      return true
+    } catch (error) {
+      const apiError = error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The replay step could not be completed.')
+      setFailure(apiError)
+      if (apiError.code === 'stale_candidate') keepCandidate(null)
+      if (['version_conflict', 'already_committed', 'idempotency_conflict', 'stale_candidate'].includes(apiError.code)) {
+        try {
+          await syncRun(id)
+        } catch {
+          // Preserve the conflict message if the refresh also fails.
+        }
+      }
+      if (automatic) playbackRef.current = false
+      return false
+    } finally {
+      stepInFlightRef.current = false
+      setBusy(null)
+      if (!automatic) restoreKeyboardFocus()
+    }
+  }
+
+  function pauseReplay() {
+    playbackRef.current = false
+    if (playbackDelayRef.current) {
+      window.clearTimeout(playbackDelayRef.current.id)
+      playbackDelayRef.current.resolve()
+      playbackDelayRef.current = null
+    }
+    setPlayback(stepInFlightRef.current ? 'pausing' : 'paused')
+  }
+
+  function playReplay() {
+    const snapshot = runRef.current
+    if (!snapshot || (snapshot.cursor ?? snapshot.ledger.length) >= snapshot.replay_intervals) return
+    playbackRef.current = true
+    setPlayback('playing')
+    if (replayLoopRef.current) return
+    replayLoopRef.current = true
+    void (async () => {
+      try {
+        while (playbackRef.current) {
+          const advanced = await commitOneStep(true)
+          if (!advanced || !playbackRef.current) break
+          await new Promise<void>((resolve) => {
+            const id = window.setTimeout(() => {
+              playbackDelayRef.current = null
+              resolve()
+            }, 350)
+            playbackDelayRef.current = { id, resolve }
+          })
+        }
+      } finally {
+        replayLoopRef.current = false
+        playbackRef.current = false
+        setPlayback('paused')
+      }
+    })()
+  }
+
+  function togglePlayback() {
+    if (playbackRef.current) pauseReplay()
+    else playReplay()
+  }
+
+  function selectDispatchMode(mode: 'baseline' | 'mpc') {
+    dispatchModeRef.current = mode
+    setDispatchMode(mode)
+    keepCandidate(null)
+  }
+
+  function stepOnce() {
+    if (playback !== 'paused' || stepInFlightRef.current || busy !== null) return
+    rememberKeyboardFocus()
+    void commitOneStep(false)
   }
 
   const runComplete = run?.status === 'completed' || run?.status === 'committed'
   const ledger = run ? run.ledger[run.ledger.length - 1] : undefined
   const unavailableC = run?.packs.find((pack) => pack.id === 'C')?.available === false
   const exampleReservationAdded = run?.reservations.some((reservation) => reservation.id === 'swap-b') === true
-  const executionStrategy = mpcCandidate?.strategy ?? run?.strategy ?? 'deterministic-baseline'
+  const executionStrategy = dispatchMode === 'mpc' ? 'deterministic-mpc' : 'deterministic-baseline'
+  const activeScenario = scenarios.find((scenario) => scenario.id === run?.scenario_id) ?? scenarios[0]
+  const profile = activeScenario?.mpc_tariff_profile
+  const cursor = run ? run.cursor ?? run.ledger.length : 0
+  const virtualTime = profile ? new Date(Date.parse(profile.start_at) + cursor * profile.interval_minutes * 60_000) : null
+  const localTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time'
+  const cursorBuy = profile && cursor < profile.replay_intervals ? profile.buy_prices_brl_per_kwh[cursor] : undefined
+  const cursorSell = profile && cursor < profile.replay_intervals ? profile.sell_prices_brl_per_kwh[cursor] : undefined
 
   return (
     <div className="app-shell">
@@ -222,15 +418,13 @@ function App() {
           <div>
             <p className="eyebrow"><span className="eyebrow-line" />CONTROL ROOM <span>/</span> APPENDIX A</p>
             <h1 id="page-title">Dispatch control</h1>
-            <p className="intro-copy">Review pack readiness, apply the supported events, then commit one auditable 15-minute step.</p>
+            <p className="intro-copy">Run a 24-hour synthetic dispatch, inspect each 15-minute decision, and compare baseline with rolling MPC.</p>
           </div>
           <div className="intro-actions">
-            {(!run || runComplete) && scenarios.length > 0 && (
-              <button className="button button-primary" type="button" onClick={() => void startRun()} disabled={busy !== null || loadingScenarios}>
-                <span className="button-symbol" aria-hidden="true">{run ? '↻' : '▶'}</span>
-                {busy === 'start' ? 'Starting run…' : run ? 'Start a new run' : 'Run the grid squeeze'}
-              </button>
-            )}
+            {scenarios.length > 0 && <button className="button button-primary" type="button" onClick={() => void startRun()} disabled={busy !== null || loadingScenarios || playback !== 'paused'}>
+              <span className="button-symbol" aria-hidden="true">{run ? '↻' : '▶'}</span>
+              {busy === 'start' ? 'Starting run…' : run ? 'Reset · start a new run' : 'Run the grid squeeze'}
+            </button>}
             {run && <button className="button button-quiet" type="button" onClick={() => void refreshRun()} disabled={busy !== null}>
               {busy === 'refresh' ? 'Refreshing…' : 'Refresh state'}
             </button>}
@@ -240,10 +434,10 @@ function App() {
         <div className="run-strip" aria-live="polite">
           <div className="run-state">
             <span className={`state-light ${run ? runComplete ? 'state-complete' : 'state-open' : loadingScenarios ? 'state-loading' : 'state-ready'}`} />
-            <span className="run-state-label">{loadingScenarios ? 'Connecting to local API' : run ? runComplete ? 'Run complete' : 'Run active' : scenarioError ? 'API unavailable' : 'Ready to run'}</span>
+            <span className="run-state-label">{loadingScenarios ? 'Connecting to local API' : run ? runComplete ? 'Replay complete' : playback === 'playing' ? 'Replay running' : playback === 'pausing' ? 'Pausing after current request' : `Run ${run.status}` : scenarioError ? 'API unavailable' : 'Ready to run'}</span>
             {run && <span className="version-label">VERSION {run.snapshot_version}</span>}
           </div>
-          {run && <span className="strategy-label">{executionStrategy}</span>}
+          {run && <span className="strategy-label">NEXT STEP · {executionStrategy}</span>}
           <span className="run-scope">24 HOUR REPLAY <span>·</span> 96 STEPS <span>·</span> SYNTHETIC DATA</span>
         </div>
 
@@ -268,6 +462,53 @@ function App() {
           <Metric label="AC exported" value={run ? energy(run.metrics.export_kwh) : '—'} unit="kWh" accent="teal" />
           <Metric label="Energy margin" value={run ? brl.format(run.metrics.margin_brl) : '—'} unit="BRL" accent="gold" />
         </section>
+
+        {run && profile && virtualTime && <section className="replay-grid" aria-label="24-hour replay controls and tariff chart">
+          <section className="panel replay-panel" aria-labelledby="replay-title">
+            <PanelHeading id="replay-title" eyebrow="VIRTUAL CLOCK" title="24-hour replay" suffix={<span className="count-chip">{profile.interval_minutes} MIN / STEP</span>} />
+            <div className="cursor-progress">
+              <div className="cursor-progress-label"><span>CURSOR</span><strong><output>{cursor}</output> / {run.replay_intervals}</strong></div>
+              <progress value={Math.min(cursor, run.replay_intervals)} max={run.replay_intervals} aria-label={`Replay cursor ${cursor} of ${run.replay_intervals} intervals`} />
+            </div>
+            <div className="virtual-clock">
+              <div><span>SCENARIO TIME · UTC</span><time dateTime={virtualTime.toISOString()}>{formatScenarioTime(virtualTime, 'UTC')} UTC</time></div>
+              <div><span>LOCAL TIME · {localTimeZone}</span><time dateTime={virtualTime.toISOString()}>{formatScenarioTime(virtualTime, localTimeZone)}</time></div>
+            </div>
+            <div className="cursor-tariffs" aria-label="Tariff for the current interval">
+              <div><span>BUY TARIFF</span><strong>{cursorBuy === undefined ? 'Complete' : tariff(cursorBuy)}<small>{cursorBuy === undefined ? '' : ' / kWh'}</small></strong></div>
+              <div><span>SELL TARIFF</span><strong>{cursorSell === undefined ? 'Complete' : tariff(cursorSell)}<small>{cursorSell === undefined ? '' : ' / kWh'}</small></strong></div>
+              {cursorBuy !== undefined && <p>Prices are synthetic · {profile.version}</p>}
+            </div>
+            <fieldset className="dispatch-mode" disabled={busy !== null || playback !== 'paused'}>
+              <legend>Dispatch strategy</legend>
+              <label className={dispatchMode === 'baseline' ? 'strategy-option strategy-selected' : 'strategy-option'}>
+                <input type="radio" name="dispatch-strategy" value="baseline" checked={dispatchMode === 'baseline'} onChange={() => selectDispatchMode('baseline')} />
+                <span><strong>Baseline</strong><small>Deterministic reference policy</small></span>
+              </label>
+              <label className={dispatchMode === 'mpc' ? 'strategy-option strategy-selected' : 'strategy-option'}>
+                <input type="radio" name="dispatch-strategy" value="mpc" checked={dispatchMode === 'mpc'} onChange={() => selectDispatchMode('mpc')} />
+                <span><strong>Rolling MPC</strong><small>Plan the current state; commit one step</small></span>
+              </label>
+            </fieldset>
+            <div className="replay-actions">
+              <button className="button button-secondary" type="button" onClick={stepOnce} disabled={busy !== null || playback !== 'paused' || runComplete}>
+                {busy === 'plan' ? 'Planning…' : busy === 'step' ? 'Committing…' : 'Advance one step'}
+              </button>
+              <button className="button button-primary" type="button" onClick={togglePlayback} disabled={!run || runComplete || (playback === 'paused' && busy !== null)} aria-label={playback === 'playing' ? 'Pause replay' : playback === 'pausing' ? 'Resume replay' : cursor === 0 ? 'Start replay' : 'Resume replay'}>
+                {playback === 'playing' ? 'Pause replay' : playback === 'pausing' ? 'Resume replay' : cursor === 0 ? 'Start replay' : 'Resume replay'}
+              </button>
+              {dispatchMode === 'mpc' && <button className="button button-quiet" type="button" onClick={() => void planRun()} disabled={busy !== null || playback !== 'paused' || runComplete}>
+                {busy === 'plan' ? 'Planning…' : mpcCandidate ? 'Replan preview' : 'Plan MPC preview'}
+              </button>}
+            </div>
+            <p className="playback-status" role="status" aria-live="polite">{playback === 'playing' ? 'Replay advances serially and refreshes the snapshot after each commit.' : playback === 'pausing' ? 'Waiting for the current API request to finish; no next step will start.' : `Paused at interval ${cursor} of ${run.replay_intervals}.`}</p>
+            <p className="synthetic-note">All prices and results are synthetic. MPC evaluates 32 known intervals (8 hours), but only the current 15-minute action enters this ledger; the other 31 projected steps are not committed.</p>
+            {mpcCandidate && <MpcPlanPreview candidate={mpcCandidate} stale={mpcCandidate.snapshot_version !== run.snapshot_version || mpcCandidate.cursor !== cursor} />}
+            {lastMpcPlan && !mpcCandidate && <p className="horizon-receipt">Last MPC projection from interval {lastMpcPlan.cursor}: {brl.format(lastMpcPlan.plan.horizon_economics.net_margin_brl)} over 32 synthetic intervals. Projection only; actual committed results appear below.</p>}
+            <p className="reset-note">Reset creates a new persisted run. Earlier runs remain stored in the local API history.</p>
+          </section>
+          <TariffChart profile={profile} cursor={cursor} />
+        </section>}
 
         {loadingScenarios && !run && <section className="empty-panel" aria-busy="true"><span className="loading-mark" aria-hidden="true" /><p>Loading the Appendix A scenario…</p></section>}
 
@@ -312,26 +553,10 @@ function App() {
                     {busy === 'availability' ? 'Updating…' : unavailableC ? 'Mark available' : 'Mark unavailable'}
                   </button>
                 </div>
-                {!runComplete && <section className="mpc-planning" aria-labelledby="mpc-title">
-                  <div className="mpc-planning-heading">
-                    <div><h3 id="mpc-title">Deterministic MPC preview</h3><p>Evaluate 32 known synthetic 15-minute intervals (8 hours).</p></div>
-                    <button className="button button-secondary" type="button" onClick={() => void planRun()} disabled={busy !== null}>
-                      {busy === 'plan' ? 'Planning…' : mpcCandidate ? 'Replan MPC' : 'Plan MPC'}
-                    </button>
-                  </div>
-                  <p className="mpc-limit-note">Each commit applies only the first 15-minute action; the next plan uses the updated state.</p>
-                  {mpcCandidate && <MpcPlanPreview candidate={mpcCandidate} stale={mpcCandidate.snapshot_version !== run.snapshot_version} />}
-                </section>}
                 <div className="service-check" aria-live="polite">
                   <div className="service-check-icon" aria-hidden="true">{ledger ? ledger.service_feasible ? '✓' : '!' : '…'}</div>
                   <div><span className="service-label">SERVICE CHECK</span><strong>{ledger ? ledger.service_feasible ? 'Feasible for this step' : 'At risk' : 'Awaiting committed step'}</strong><p>{ledger ? 'Recorded by the deterministic dispatch result.' : 'The API records service feasibility when the step is committed.'}</p></div>
                   {ledger && <span className={`service-pill ${ledger.service_feasible ? 'service-good' : 'service-risk'}`}>{ledger.service_feasible ? 'PASS' : 'RISK'}</span>}
-                </div>
-                <div className="commit-row">
-                  <div><span className="service-label">COMMIT</span><p>{runComplete ? 'The replay has completed all 96 intervals.' : mpcCandidate ? 'Commit the MPC preview’s first action only.' : 'Commit one deterministic-baseline step.'}</p></div>
-                  <button className="button button-primary commit-button" type="button" onClick={() => void runCommand('step', () => advanceStep(run.run_id, run.snapshot_version, mpcCandidate?.candidate_id), 'One 15-minute step committed to the ledger.')} disabled={runComplete || busy !== null}>
-                    {busy === 'step' ? 'Committing…' : runComplete ? 'Replay complete' : mpcCandidate ? 'Commit MPC first action' : 'Commit baseline step'}
-                  </button>
                 </div>
               </section>
 
@@ -346,6 +571,27 @@ function App() {
               </section>
             </div>
           </div>
+
+          <section className="panel ledger-panel" aria-labelledby="ledger-title">
+            <PanelHeading id="ledger-title" eyebrow="COMMITTED STEPS" title="Dispatch ledger" suffix={<span className="count-chip">{run.ledger.length} / {run.replay_intervals} INTERVALS</span>} />
+            {run.ledger.length === 0 ? <p className="subtle-copy">Each committed interval will be recorded here with its synthetic tariff, AC energy, and margin.</p> :
+              <ol className="ledger-list" aria-label="Committed replay intervals">
+                {run.ledger.map((entry, index) => {
+                  const entryCursor = entry.cursor ?? index
+                  const entryTime = new Date(entry.virtual_time ?? Date.parse(profile?.start_at ?? '') + entryCursor * (profile?.interval_minutes ?? 15) * 60_000)
+                  return <li className="ledger-entry" key={`${entryCursor}-${entry.version}`}>
+                    <div className="ledger-entry-heading"><strong>Interval {entryCursor + 1} · {entry.mode}</strong><time dateTime={entryTime.toISOString()}>{formatScenarioTime(entryTime, 'UTC')} UTC</time></div>
+                    <div className="ledger-fields">
+                      <LedgerField label="Buy tariff" value={entry.buy_price_brl_per_kwh === undefined ? '—' : tariff(entry.buy_price_brl_per_kwh)} unit="R$/kWh" />
+                      <LedgerField label="Sell tariff" value={entry.sell_price_brl_per_kwh === undefined ? '—' : tariff(entry.sell_price_brl_per_kwh)} unit="R$/kWh" />
+                      <LedgerField label="AC import" value={energy(entry.import_kwh)} unit="kWh" />
+                      <LedgerField label="AC export" value={energy(entry.export_kwh)} unit="kWh" />
+                      <LedgerField label="Margin" value={brl.format(entry.margin_brl)} unit="BRL" />
+                    </div>
+                  </li>
+                })}
+              </ol>}
+          </section>
 
           <section className="panel trace-panel" aria-labelledby="trace-title">
             <div className="trace-heading">
@@ -397,6 +643,59 @@ function MpcPlanPreview({ candidate, stale }: { candidate: MpcCandidate; stale: 
     </div>
     <p className="mpc-profile">{candidate.profile_version} · commit applies only this first action.</p>
   </section>
+}
+
+function TariffChart({ profile, cursor }: { profile: TariffProfile; cursor: number }) {
+  const intervals = profile.replay_intervals
+  const buy = profile.buy_prices_brl_per_kwh.slice(0, intervals)
+  const sell = profile.sell_prices_brl_per_kwh.slice(0, intervals)
+  const prices = [...buy, ...sell]
+  const minimum = Math.min(...prices)
+  const maximum = Math.max(...prices)
+  const range = Math.max(maximum - minimum, 0.1)
+  const left = 58
+  const top = 20
+  const width = 638
+  const height = 168
+  const x = (index: number) => left + (index / intervals) * width
+  const y = (price: number) => top + ((maximum - price) / range) * height
+  const path = (values: number[]) => values.map((value, index) => `${index === 0 ? 'M' : 'L'} ${x(index).toFixed(1)} ${y(value).toFixed(1)}`).join(' ')
+  const current = Math.min(Math.max(cursor, 0), intervals)
+  const ticks = [0, 1, 2, 3].map((tick) => minimum + range * tick / 3)
+
+  return <section className="panel tariff-panel" aria-labelledby="tariff-title">
+    <PanelHeading id="tariff-title" eyebrow="SCENARIO PROFILE" title="Synthetic tariffs · 24 hours" suffix={<span className="count-chip">{profile.version}</span>} />
+    <div className="chart-legend" aria-label="Tariff series">
+      <span><i className="legend-buy" />Buy · R$/kWh</span>
+      <span><i className="legend-sell" />Sell · R$/kWh</span>
+      <span><i className="legend-cursor" />Current cursor</span>
+    </div>
+    <figure className="tariff-figure">
+      <svg viewBox="0 0 720 232" role="img" aria-labelledby="tariff-chart-title tariff-chart-description">
+        <title id="tariff-chart-title">Buy and sell tariffs for the 24-hour replay</title>
+        <desc id="tariff-chart-description">Synthetic Brazilian real per kilowatt-hour tariffs from scenario profile {profile.version}. The vertical line marks cursor {current} of {intervals}.</desc>
+        <g aria-hidden="true">
+          {ticks.map((value, index) => <g key={index}>
+            <line x1={left} x2={left + width} y1={y(value)} y2={y(value)} className="chart-gridline" />
+            <text x={left - 9} y={y(value) + 4} textAnchor="end" className="chart-axis-label">{tariff(value)}</text>
+          </g>)}
+          <path d={path(buy)} className="chart-line chart-buy" />
+          <path d={path(sell)} className="chart-line chart-sell" />
+          <line x1={x(current)} x2={x(current)} y1={top - 4} y2={top + height + 8} className="chart-cursor-line" />
+          {current < intervals && <>
+            <circle cx={x(current)} cy={y(buy[current])} r="4.5" className="chart-dot chart-dot-buy" />
+            <circle cx={x(current)} cy={y(sell[current])} r="4.5" className="chart-dot chart-dot-sell" />
+          </>}
+          {[0, 24, 48, 72, 96].map((step, index) => <text key={step} x={x(step)} y={top + height + 28} textAnchor={index === 0 ? 'start' : index === 4 ? 'end' : 'middle'} className="chart-axis-label">+{index * 6} h</text>)}
+        </g>
+      </svg>
+      <figcaption>Hours are elapsed from the scenario start. The 96 replay prices come from the scenario API; 31 additional values support MPC planning only.</figcaption>
+    </figure>
+  </section>
+}
+
+function LedgerField({ label, value, unit }: { label: string; value: string; unit: string }) {
+  return <div className="ledger-field"><span>{label}</span><strong>{value}</strong><small>{unit}</small></div>
 }
 
 function PanelHeading({ id, eyebrow, title, suffix }: { id: string; eyebrow: string; title: string; suffix: ReactNode }) {
