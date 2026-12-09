@@ -20,7 +20,7 @@ function friendlyError(error: ApiFailure) {
   if (error.code === 'api_unreachable') return 'The local API is not reachable. Start it on 127.0.0.1:8000 and try again.'
   if (error.code === 'version_conflict') return 'This run changed after the displayed snapshot. The latest state was loaded; review it before continuing.'
   if (error.code === 'stale_candidate') return 'This MPC candidate is stale for the current snapshot. The latest state was loaded; replan before committing.'
-  if (error.code === 'already_committed') return 'This run already has its one step committed. The latest state was loaded.'
+  if (error.code === 'already_committed') return 'This replay has reached its final interval. The latest state was loaded.'
   return error.message
 }
 
@@ -36,7 +36,8 @@ function traceSummary(item: TraceEvent) {
     return `Pack ${String(payload.pack_id)} marked ${payload.available === false ? 'unavailable' : 'available'}.`
   }
   if (item.type === 'step.committed') {
-    return `${String(details.mode)} · ${energy(Number(details.import_kwh ?? 0))} kWh imported · ${energy(Number(details.export_kwh ?? 0))} kWh exported · ${brl.format(Number(details.margin_brl ?? 0))} margin.`
+    const virtualTime = details.virtual_time ? `${String(details.virtual_time)} · ` : ''
+    return `${virtualTime}${String(details.mode)} · ${energy(Number(details.import_kwh ?? 0))} kWh imported · ${energy(Number(details.export_kwh ?? 0))} kWh exported · ${brl.format(Number(details.margin_brl ?? 0))} margin.`
   }
   return item.type
 }
@@ -83,7 +84,7 @@ function App() {
     const [snapshot, tracePage] = await Promise.all([getRun(id), getTrace(id)])
     setRun(snapshot)
     setTrace(tracePage.items)
-    if (snapshot.status === 'committed') setMpcCandidate(null)
+    if (snapshot.status === 'completed' || snapshot.status === 'committed') setMpcCandidate(null)
     return snapshot
   }
 
@@ -133,14 +134,14 @@ function App() {
   }
 
   async function planRun() {
-    if (!run || committed) return
+    if (!run || runComplete) return
     setBusy('plan')
     setFailure(null)
     setNotice('')
     try {
       const candidate = await planMpc(run.run_id)
       const latest = await syncRun(run.run_id)
-      if (latest.snapshot_version !== candidate.snapshot_version || latest.status !== 'open') {
+      if (latest.snapshot_version !== candidate.snapshot_version || latest.status === 'completed' || latest.status === 'committed') {
         throw new ApiFailure(409, 'stale_candidate', 'The run changed while the MPC plan was being prepared. Replan for the latest snapshot.')
       }
       setMpcCandidate(candidate)
@@ -197,8 +198,8 @@ function App() {
     }
   }
 
-  const committed = run?.status === 'committed'
-  const ledger = run?.ledger[0]
+  const runComplete = run?.status === 'completed' || run?.status === 'committed'
+  const ledger = run ? run.ledger[run.ledger.length - 1] : undefined
   const unavailableC = run?.packs.find((pack) => pack.id === 'C')?.available === false
   const exampleReservationAdded = run?.reservations.some((reservation) => reservation.id === 'swap-b') === true
   const executionStrategy = mpcCandidate?.strategy ?? run?.strategy ?? 'deterministic-baseline'
@@ -224,7 +225,7 @@ function App() {
             <p className="intro-copy">Review pack readiness, apply the supported events, then commit one auditable 15-minute step.</p>
           </div>
           <div className="intro-actions">
-            {(!run || committed) && scenarios.length > 0 && (
+            {(!run || runComplete) && scenarios.length > 0 && (
               <button className="button button-primary" type="button" onClick={() => void startRun()} disabled={busy !== null || loadingScenarios}>
                 <span className="button-symbol" aria-hidden="true">{run ? '↻' : '▶'}</span>
                 {busy === 'start' ? 'Starting run…' : run ? 'Start a new run' : 'Run the grid squeeze'}
@@ -238,12 +239,12 @@ function App() {
 
         <div className="run-strip" aria-live="polite">
           <div className="run-state">
-            <span className={`state-light ${run ? committed ? 'state-complete' : 'state-open' : loadingScenarios ? 'state-loading' : 'state-ready'}`} />
-            <span className="run-state-label">{loadingScenarios ? 'Connecting to local API' : run ? committed ? 'Run complete' : 'Run active' : scenarioError ? 'API unavailable' : 'Ready to run'}</span>
+            <span className={`state-light ${run ? runComplete ? 'state-complete' : 'state-open' : loadingScenarios ? 'state-loading' : 'state-ready'}`} />
+            <span className="run-state-label">{loadingScenarios ? 'Connecting to local API' : run ? runComplete ? 'Run complete' : 'Run active' : scenarioError ? 'API unavailable' : 'Ready to run'}</span>
             {run && <span className="version-label">VERSION {run.snapshot_version}</span>}
           </div>
           {run && <span className="strategy-label">{executionStrategy}</span>}
-          <span className="run-scope">ONE STEP <span>·</span> 15 MINUTES <span>·</span> SYNTHETIC DATA</span>
+          <span className="run-scope">24 HOUR REPLAY <span>·</span> 96 STEPS <span>·</span> SYNTHETIC DATA</span>
         </div>
 
         {scenarioError && !run && <section className="notice notice-error" role="alert">
@@ -252,10 +253,10 @@ function App() {
         </section>}
 
         {failure && <section className={`notice ${failure.code === 'version_conflict' || failure.code === 'stale_candidate' ? 'notice-conflict' : 'notice-error'}`} role="alert">
-          <div><strong>{failure.code === 'stale_candidate' ? 'MPC preview is stale' : failure.code === 'version_conflict' ? 'Run version conflict' : failure.code === 'already_committed' ? 'Run already committed' : 'Action needs attention'}</strong>
+          <div><strong>{failure.code === 'stale_candidate' ? 'MPC preview is stale' : failure.code === 'version_conflict' ? 'Run version conflict' : failure.code === 'already_committed' ? 'Replay complete' : 'Action needs attention'}</strong>
             <p>{friendlyError(failure)}{failure.correlation_id && <span className="correlation"> Request {failure.correlation_id}</span>}</p>
           </div>
-          {failure.code === 'stale_candidate' && run && !committed ?
+          {failure.code === 'stale_candidate' && run && !runComplete ?
             <button className="button button-secondary" type="button" onClick={() => void planRun()} disabled={busy !== null}>{busy === 'plan' ? 'Planning…' : 'Replan MPC'}</button> :
             runId && <button className="button button-quiet" type="button" onClick={() => void refreshRun()} disabled={busy !== null}>Refresh state</button>}
         </section>}
@@ -296,29 +297,29 @@ function App() {
 
             <div className="column-stack">
               <section className="panel control-panel" aria-labelledby="controls-title">
-                <PanelHeading id="controls-title" eyebrow="TYPED ACTIONS" title="Dispatch controls" suffix={<span className="single-step-tag">ONE STEP</span>} />
+                <PanelHeading id="controls-title" eyebrow="TYPED ACTIONS" title="Dispatch controls" suffix={<span className="single-step-tag">15 MIN STEP</span>} />
                 <div className="action-block">
                   <div className="action-icon reservation-icon" aria-hidden="true">+</div>
                   <div className="action-copy"><h3>Add the example reservation</h3><p>Family X · due 17:15 · 4.25 kWh minimum · ID swap-b</p></div>
-                  <button className="button button-secondary" type="button" onClick={() => void runCommand('reservation', () => addExampleReservation(run.run_id, run.snapshot_version), 'Example X reservation added.')} disabled={committed || exampleReservationAdded || busy !== null}>
+                  <button className="button button-secondary" type="button" onClick={() => void runCommand('reservation', () => addExampleReservation(run.run_id, run.snapshot_version), 'Example X reservation added.')} disabled={runComplete || exampleReservationAdded || busy !== null}>
                     {busy === 'reservation' ? 'Adding…' : exampleReservationAdded ? 'Reservation added' : 'Add reservation'}
                   </button>
                 </div>
                 <div className="action-block">
                   <div className={`action-icon ${unavailableC ? 'unavailable-icon' : 'availability-icon'}`} aria-hidden="true">C</div>
                   <div className="action-copy"><h3>Pack C availability</h3><p>{unavailableC ? 'Unavailable · export from C is blocked.' : 'Available · eligible for dispatch if constraints allow.'}</p></div>
-                  <button className={`button ${unavailableC ? 'button-secondary' : 'button-warning'}`} type="button" onClick={() => void runCommand('availability', () => setPackAvailability(run.run_id, run.snapshot_version, unavailableC), unavailableC ? 'Pack C marked available.' : 'Pack C marked unavailable.')} disabled={committed || busy !== null}>
+                  <button className={`button ${unavailableC ? 'button-secondary' : 'button-warning'}`} type="button" onClick={() => void runCommand('availability', () => setPackAvailability(run.run_id, run.snapshot_version, unavailableC), unavailableC ? 'Pack C marked available.' : 'Pack C marked unavailable.')} disabled={runComplete || busy !== null}>
                     {busy === 'availability' ? 'Updating…' : unavailableC ? 'Mark available' : 'Mark unavailable'}
                   </button>
                 </div>
-                {!committed && <section className="mpc-planning" aria-labelledby="mpc-title">
+                {!runComplete && <section className="mpc-planning" aria-labelledby="mpc-title">
                   <div className="mpc-planning-heading">
                     <div><h3 id="mpc-title">Deterministic MPC preview</h3><p>Evaluate 32 known synthetic 15-minute intervals (8 hours).</p></div>
                     <button className="button button-secondary" type="button" onClick={() => void planRun()} disabled={busy !== null}>
                       {busy === 'plan' ? 'Planning…' : mpcCandidate ? 'Replan MPC' : 'Plan MPC'}
                     </button>
                   </div>
-                  <p className="mpc-limit-note">SQLite records only one 15-minute action in this phase; it does not simulate or commit all 32 intervals.</p>
+                  <p className="mpc-limit-note">Each commit applies only the first 15-minute action; the next plan uses the updated state.</p>
                   {mpcCandidate && <MpcPlanPreview candidate={mpcCandidate} stale={mpcCandidate.snapshot_version !== run.snapshot_version} />}
                 </section>}
                 <div className="service-check" aria-live="polite">
@@ -327,9 +328,9 @@ function App() {
                   {ledger && <span className={`service-pill ${ledger.service_feasible ? 'service-good' : 'service-risk'}`}>{ledger.service_feasible ? 'PASS' : 'RISK'}</span>}
                 </div>
                 <div className="commit-row">
-                  <div><span className="service-label">COMMIT</span><p>{committed ? 'This run has used its single step.' : mpcCandidate ? 'Commit the MPC preview’s first action only.' : 'Commit one deterministic-baseline step.'}</p></div>
-                  <button className="button button-primary commit-button" type="button" onClick={() => void runCommand('step', () => advanceStep(run.run_id, run.snapshot_version, mpcCandidate?.candidate_id), 'One 15-minute step committed to the ledger.')} disabled={committed || busy !== null}>
-                    {busy === 'step' ? 'Committing…' : committed ? 'Step committed' : mpcCandidate ? 'Commit MPC first action' : 'Commit baseline step'}
+                  <div><span className="service-label">COMMIT</span><p>{runComplete ? 'The replay has completed all 96 intervals.' : mpcCandidate ? 'Commit the MPC preview’s first action only.' : 'Commit one deterministic-baseline step.'}</p></div>
+                  <button className="button button-primary commit-button" type="button" onClick={() => void runCommand('step', () => advanceStep(run.run_id, run.snapshot_version, mpcCandidate?.candidate_id), 'One 15-minute step committed to the ledger.')} disabled={runComplete || busy !== null}>
+                    {busy === 'step' ? 'Committing…' : runComplete ? 'Replay complete' : mpcCandidate ? 'Commit MPC first action' : 'Commit baseline step'}
                   </button>
                 </div>
               </section>

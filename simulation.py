@@ -84,6 +84,11 @@ class LedgerEntry:
     export_kwh: float
     margin_brl: float
     service_feasible: bool
+    cursor: int | None = None
+    virtual_time: str | None = None
+    buy_price_brl_per_kwh: float | None = None
+    sell_price_brl_per_kwh: float | None = None
+    tariff_profile_version: str | None = None
 
 
 class Simulation:

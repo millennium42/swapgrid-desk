@@ -1,10 +1,10 @@
-"""Loopback-only API for isolated, synthetic one-step runs."""
+"""Loopback-only API for isolated, synthetic 24-hour runs."""
 
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import asdict
-from datetime import datetime, timezone
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import json
@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, Stri
 from mpc import (
     Economics,
     FirmReservation,
+    HORIZON_STEPS,
     InvalidPlan,
     MPCInput,
     MPCPlan,
@@ -35,7 +36,7 @@ from mpc import (
     plan_mpc,
     validate_plan,
 )
-from scenarios import APPENDIX_A_MPC_PROFILE, KnownTariffProfile, appendix_a
+from scenarios import APPENDIX_A_MPC_PROFILE, REPLAY_INTERVALS, KnownTariffProfile, appendix_a
 from simulation import (
     AlreadyCommitted,
     Allocation,
@@ -136,19 +137,34 @@ def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _simulation_from_state(state: dict[str, object]) -> Simulation:
-    return Simulation(
+def _virtual_time(profile: KnownTariffProfile, cursor: int) -> str:
+    start = datetime.fromisoformat(profile.start_at.replace("Z", "+00:00"))
+    return (start + timedelta(minutes=cursor * profile.interval_minutes)).isoformat(
+        timespec="seconds"
+    ).replace("+00:00", "Z")
+
+
+def _simulation_from_state(state: dict[str, object], version: int = 0,
+                           cursor: int = 0) -> Simulation:
+    settings = dict(state["settings"])  # type: ignore[arg-type]
+    if cursor < REPLAY_INTERVALS:
+        settings["buy_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[cursor]
+        settings["sell_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[cursor]
+    simulation = Simulation(
         packs=tuple(Pack(**pack) for pack in state["packs"]),  # type: ignore[arg-type]
         reservations=tuple(Reservation(**item) for item in state["reservations"]),  # type: ignore[arg-type]
-        **state["settings"],  # type: ignore[arg-type]
+        **settings,
     )
+    simulation.version = version
+    return simulation
 
 
-def _state_from_simulation(simulation: Simulation) -> dict[str, object]:
+def _state_from_simulation(simulation: Simulation,
+                           prior_ledger: list[dict[str, object]] | None = None) -> dict[str, object]:
     return {
         "packs": [asdict(pack) for pack in simulation.packs.values()],
         "reservations": [asdict(item) for item in simulation.reservations],
-        "ledger": [asdict(item) for item in simulation.ledger],
+        "ledger": [*(prior_ledger or []), *[asdict(item) for item in simulation.ledger]],
         "settings": {
             "step_hours": simulation.step_hours,
             "site_export_kw": simulation.site_export_kw,
@@ -162,35 +178,46 @@ def _state_from_simulation(simulation: Simulation) -> dict[str, object]:
 
 
 def _initial_state() -> dict[str, object]:
-    return {
-        **_state_from_simulation(appendix_a()),
-        "event_count": 0,
-        "execution_strategy": BASELINE_STRATEGY,
-    }
+    state = _state_from_simulation(appendix_a())
+    state["cursor"] = 0
+    state["event_count"] = 0
+    state["execution_strategy"] = BASELINE_STRATEGY
+    state["tariff_profile_version"] = APPENDIX_A_MPC_PROFILE.version
+    state["settings"]["buy_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[0]  # type: ignore[index]
+    state["settings"]["sell_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[0]  # type: ignore[index]
+    return state
 
 
-def _deadline_step(due_at: str, profile: KnownTariffProfile) -> int:
-    # shortcut: deadlines use the synthetic 17:00 anchor; add run clocks when the runtime gains elapsed time.
-    start_hour, start_minute = map(int, profile.start_at.split(":"))
+def _deadline_step(due_at: str, profile: KnownTariffProfile, cursor: int) -> int:
+    start_at = datetime.fromisoformat(profile.start_at.replace("Z", "+00:00"))
+    start_hour, start_minute = start_at.hour, start_at.minute
     due_hour, due_minute = map(int, due_at.split(":"))
     start = start_hour * 60 + start_minute
     due = due_hour * 60 + due_minute
-    offset = (due - start) % (24 * 60)
-    if offset > len(profile.buy_prices_brl_per_kwh) * profile.interval_minutes:
-        raise ValueError("reservation deadline falls outside the synthetic MPC horizon")
-    if offset < profile.interval_minutes:
-        raise ValueError("reservation deadline precedes the first complete MPC interval")
-    step = offset // profile.interval_minutes
+    remaining = (due - start) % (24 * 60) - cursor * profile.interval_minutes
+    if remaining <= 0:
+        return 0
+    if remaining % profile.interval_minutes:
+        raise ValueError("reservation deadline must align with a complete replay interval")
+    step = remaining // profile.interval_minutes
+    if step > HORIZON_STEPS:
+        raise ValueError("reservation deadline falls outside the current MPC horizon")
     return step
 
 
-def _mpc_input(simulation: Simulation, version: int, profile: KnownTariffProfile) -> MPCInput:
+def _mpc_input(simulation: Simulation, version: int, profile: KnownTariffProfile,
+               cursor: int) -> MPCInput:
     reservations = []
     for item in simulation.reservations:
         if item.pack_id is None:
             raise ValueError("MPC requires every firm reservation to have an assigned pack")
+        due_step = _deadline_step(item.due_at, profile, cursor)
+        if due_step == 0:
+            if simulation.packs[item.pack_id].energy_kwh < item.min_energy_kwh:
+                raise ValueError("reservation deadline passed with an outstanding energy shortfall")
+            due_step = 1
         reservations.append(FirmReservation(
-            item.id, item.family, item.pack_id, _deadline_step(item.due_at, profile),
+            item.id, item.family, item.pack_id, due_step,
             item.min_energy_kwh,
         ))
     return MPCInput(
@@ -199,8 +226,8 @@ def _mpc_input(simulation: Simulation, version: int, profile: KnownTariffProfile
         reservations=tuple(reservations),
         site_import_kw=simulation.site_import_kw,
         site_export_kw=simulation.site_export_kw,
-        known_buy_prices_brl_per_kwh=profile.buy_prices_brl_per_kwh,
-        known_sell_prices_brl_per_kwh=profile.sell_prices_brl_per_kwh,
+        known_buy_prices_brl_per_kwh=profile.buy_prices_brl_per_kwh[cursor:cursor + HORIZON_STEPS],
+        known_sell_prices_brl_per_kwh=profile.sell_prices_brl_per_kwh[cursor:cursor + HORIZON_STEPS],
         export_fee_brl_per_kwh=simulation.export_fee_brl_per_kwh,
         wear_brl_per_dc_kwh=simulation.wear_brl_per_dc_kwh,
     )
@@ -293,6 +320,11 @@ def _run_view(row: sqlite3.Row) -> dict[str, object]:
     strategy = state.get("execution_strategy", BASELINE_STRATEGY)
     if strategy not in {BASELINE_STRATEGY, MPC_STRATEGY}:
         strategy = BASELINE_STRATEGY
+    cursor = state.get("cursor")
+    legacy_committed = cursor is None and bool(state["ledger"])
+    status = ("committed" if legacy_committed else "open") if cursor is None else (
+        "completed" if cursor >= REPLAY_INTERVALS else "running" if cursor else "open"
+    )
     return {
         "run_id": row["run_id"],
         "scenario_id": row["scenario_id"],
@@ -300,8 +332,12 @@ def _run_view(row: sqlite3.Row) -> dict[str, object]:
         "created_at": row["created_at"],
         "mode": "baseline",
         "strategy": strategy,
-        "status": "committed" if state["ledger"] else "open",
+        "status": status,
         "snapshot_version": row["snapshot_version"],
+        "cursor": cursor,
+        "replay_intervals": REPLAY_INTERVALS,
+        "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor) if cursor is not None else None,
+        "tariff_profile_version": state.get("tariff_profile_version"),
         "step_hours": state["settings"]["step_hours"],
         "packs": state["packs"],
         "reservations": state["reservations"],
@@ -514,9 +550,12 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             "items": [{
                 "id": SCENARIO_ID,
                 "version": SCENARIO_VERSION,
-                "summary": "Synthetic Appendix A battery dispatch; one 15-minute step.",
+                "summary": "Synthetic Appendix A battery dispatch; 24-hour replay at 15-minute intervals.",
                 "pack_count": 3,
                 "max_events_per_run": MAX_EVENTS,
+                "replay_intervals": REPLAY_INTERVALS,
+                "interval_minutes": APPENDIX_A_MPC_PROFILE.interval_minutes,
+                "mpc_horizon_intervals": HORIZON_STEPS,
                 "mpc_tariff_profile": asdict(APPENDIX_A_MPC_PROFILE),
             }]
         }
@@ -531,7 +570,12 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?)",
                 (run_id, body.scenario_id, body.version, 0, _json(state), now),
             )
-            _trace(connection, run_id, "run.created", 0, {"scenario_id": body.scenario_id})
+            _trace(connection, run_id, "run.created", 0, {
+                "scenario_id": body.scenario_id,
+                "cursor": 0,
+                "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, 0),
+                "tariff_profile_version": APPENDIX_A_MPC_PROFILE.version,
+            })
         return {
             "run_id": run_id,
             "scenario_id": body.scenario_id,
@@ -540,6 +584,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             "strategy": BASELINE_STRATEGY,
             "status": "open",
             "snapshot_version": 0,
+            "cursor": 0,
+            "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, 0),
             "step_hours": state["settings"]["step_hours"],  # type: ignore[index]
         }
 
@@ -554,12 +600,14 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         with store.connection() as connection:
             row = _row_or_404(connection, run_key)
             state = json.loads(row["state_json"])
-            if state["ledger"]:
-                raise ApiError(409, "already_committed", "This run already has its single step committed.")
+            cursor = state.get("cursor")
+            if (cursor is None and state["ledger"]) or (cursor is not None and cursor >= REPLAY_INTERVALS):
+                raise ApiError(409, "already_committed", "This replay has reached its final interval.")
             version = row["snapshot_version"]
-            simulation = _simulation_from_state(state)
+            cursor = cursor or 0
+            simulation = _simulation_from_state(state, version, cursor)
         try:
-            data = _mpc_input(simulation, version, APPENDIX_A_MPC_PROFILE)
+            data = _mpc_input(simulation, version, APPENDIX_A_MPC_PROFILE, cursor)
             plan = plan_mpc(data)
         except (PlanningError, InvalidPlan):
             raise ApiError(503, "planner_unavailable", "The deterministic MPC planner could not produce a validated plan.", True) from None
@@ -574,8 +622,12 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             current = _row_or_404(connection, run_key)
             if current["snapshot_version"] != version:
                 raise ApiError(409, "version_conflict", "The snapshot changed while the plan was being calculated.")
-            if json.loads(current["state_json"])["ledger"]:
-                raise ApiError(409, "already_committed", "This run already has its single step committed.")
+            current_state = json.loads(current["state_json"])
+            if (current_state.get("cursor") is None and current_state["ledger"]) or (
+                current_state.get("cursor") is not None
+                and current_state["cursor"] >= REPLAY_INTERVALS
+            ):
+                raise ApiError(409, "already_committed", "This replay has reached its final interval.")
             connection.execute(
                 "INSERT INTO candidates VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (candidate_id, run_key, version, input_digest,
@@ -585,11 +637,15 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 "candidate_id": candidate_id,
                 "input_hash": input_digest,
                 "profile_version": APPENDIX_A_MPC_PROFILE.version,
+                "cursor": cursor,
+                "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
                 "strategy": MPC_STRATEGY,
             })
         return JSONResponse(status_code=201, content={
             "candidate_id": candidate_id,
             "snapshot_version": version,
+            "cursor": cursor,
+            "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
             "input_hash": input_digest,
             "profile_version": APPENDIX_A_MPC_PROFILE.version,
             "strategy": MPC_STRATEGY,
@@ -613,11 +669,15 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 current = row["snapshot_version"]
                 if body.expected_version != current:
                     raise ApiError(409, "version_conflict", f"Expected version {body.expected_version}; current version is {current}.")
-                if state["ledger"]:
-                    raise ApiError(409, "already_committed", "This run already has its single step committed.")
+                cursor = state.get("cursor")
+                if (cursor is None and state["ledger"]) or (
+                    cursor is not None and cursor >= REPLAY_INTERVALS
+                ):
+                    raise ApiError(409, "already_committed", "This replay has reached its final interval.")
+                cursor = cursor or 0
                 if state["event_count"] >= MAX_EVENTS:
                     raise ApiError(429, "event_limit_reached", "A run accepts at most 96 events.")
-                simulation = _simulation_from_state(state)
+                simulation = _simulation_from_state(state, current, cursor)
                 try:
                     if isinstance(body, ReservationEvent):
                         simulation.add_reservation(Reservation(
@@ -628,7 +688,9 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                         simulation.set_pack_available(body.pack_id, body.available)
                 except ValueError as error:
                     raise ApiError(422, "invalid_event", str(error)) from None
-                state.update(_state_from_simulation(simulation))
+                state.update(_state_from_simulation(simulation, state["ledger"]))
+                state["cursor"] = cursor
+                state["tariff_profile_version"] = APPENDIX_A_MPC_PROFILE.version
                 state["event_count"] += 1
                 connection.execute(
                     "UPDATE candidates SET status = 'invalidated' "
@@ -640,6 +702,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                     "accepted": True,
                     "snapshot_version": version,
                     "event_type": body.type,
+                    "cursor": cursor,
+                    "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
                 }
                 status = 200
                 connection.execute(
@@ -653,6 +717,9 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 _trace(connection, run_key, body.type, version, {
                     "event_type": body.type,
                     "payload": payload,
+                    "cursor": cursor,
+                    "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
+                    "tariff_profile_version": APPENDIX_A_MPC_PROFILE.version,
                 })
                 _save_command(connection, run_key, "event", body.idempotency_key,
                               request_hash, status, response)
@@ -675,9 +742,13 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 current = row["snapshot_version"]
                 if body.expected_version != current:
                     raise ApiError(409, "version_conflict", f"Expected version {body.expected_version}; current version is {current}.")
-                if state["ledger"]:
-                    raise ApiError(409, "already_committed", "This run already has its single step committed.")
-                simulation = _simulation_from_state(state)
+                cursor = state.get("cursor")
+                if (cursor is None and state["ledger"]) or (
+                    cursor is not None and cursor >= REPLAY_INTERVALS
+                ):
+                    raise ApiError(409, "already_committed", "This replay has reached its final interval.")
+                cursor = cursor or 0
+                simulation = _simulation_from_state(state, current, cursor)
                 candidate = None
                 strategy = BASELINE_STRATEGY
                 if body.candidate_id is None:
@@ -692,7 +763,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                             or candidate["profile_version"] != APPENDIX_A_MPC_PROFILE.version):
                         raise ApiError(409, "stale_candidate", "The MPC candidate is missing or no longer matches this snapshot.")
                     try:
-                        data = _mpc_input(simulation, current, APPENDIX_A_MPC_PROFILE)
+                        data = _mpc_input(simulation, current, APPENDIX_A_MPC_PROFILE, cursor)
                         plan = _candidate_from_json(json.loads(candidate["candidate_json"]))
                         if candidate["input_hash"] != input_hash(data):
                             raise StalePlan("candidate input hash differs from the current snapshot")
@@ -707,12 +778,29 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                     except ValueError as error:
                         raise ApiError(409, "mpc_input_invalid", str(error)) from None
                     strategy = MPC_STRATEGY
-                state.update(_state_from_simulation(simulation))
+                entry = replace(
+                    entry,
+                    cursor=cursor,
+                    virtual_time=_virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
+                    buy_price_brl_per_kwh=simulation.buy_price_brl_per_kwh,
+                    sell_price_brl_per_kwh=simulation.sell_price_brl_per_kwh,
+                    tariff_profile_version=APPENDIX_A_MPC_PROFILE.version,
+                )
+                simulation.ledger[-1] = entry
+                next_cursor = cursor + 1
+                state.update(_state_from_simulation(simulation, state["ledger"]))
+                state["cursor"] = next_cursor
+                state["tariff_profile_version"] = APPENDIX_A_MPC_PROFILE.version
+                if next_cursor < REPLAY_INTERVALS:
+                    state["settings"]["buy_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[next_cursor]  # type: ignore[index]
+                    state["settings"]["sell_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[next_cursor]  # type: ignore[index]
                 state["execution_strategy"] = strategy
                 version = current + 1
                 response = {
                     "run_id": run_key,
-                    "status": "committed",
+                    "status": "completed" if next_cursor == REPLAY_INTERVALS else "running",
+                    "cursor": next_cursor,
+                    "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, next_cursor),
                     "strategy": strategy,
                     "snapshot_version": version,
                     "ledger_entry": asdict(entry),
@@ -727,6 +815,11 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                     "strategy": strategy,
                     "candidate_id": body.candidate_id,
                     "mode": entry.mode,
+                    "cursor": cursor,
+                    "virtual_time": entry.virtual_time,
+                    "tariff_profile_version": APPENDIX_A_MPC_PROFILE.version,
+                    "buy_price_brl_per_kwh": entry.buy_price_brl_per_kwh,
+                    "sell_price_brl_per_kwh": entry.sell_price_brl_per_kwh,
                     "import_kwh": entry.import_kwh,
                     "export_kwh": entry.export_kwh,
                     "margin_brl": entry.margin_brl,

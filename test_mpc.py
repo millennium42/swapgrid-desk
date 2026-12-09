@@ -9,7 +9,7 @@ from mpc import (
     plan_mpc,
     validate_plan,
 )
-from scenarios import appendix_a
+from scenarios import APPENDIX_A_MPC_PROFILE, appendix_a
 from simulation import Pack
 
 
@@ -51,7 +51,6 @@ class MPCTest(unittest.TestCase):
         self.assertIn("HiGHS Status", plan.solver_message)
         self.assertRegex(plan.scipy_version, r"^\d+\.\d+")
         self.assertRegex(plan.highs_version, r"^\d+\.\d+\.\d+$")
-
         low_sell = replace(
             data, known_sell_prices_brl_per_kwh=(0.0, 0.50) + (0.0,) * 30
         )
@@ -59,6 +58,29 @@ class MPCTest(unittest.TestCase):
         self.assertAlmostEqual(rejected.horizon_economics.net_margin_brl, 0.0)
         self.assertEqual(rejected.action.import_kw, 0.0)
         self.assertEqual(rejected.action.export_kw, 0.0)
+
+    def test_variant_profile_covers_s01_profitable_buy_and_s02_hold(self) -> None:
+        profile = APPENDIX_A_MPC_PROFILE
+        source = round_trip_input()
+
+        s01 = replace(
+            source,
+            known_buy_prices_brl_per_kwh=profile.buy_prices_brl_per_kwh[:32],
+            known_sell_prices_brl_per_kwh=profile.sell_prices_brl_per_kwh[:32],
+        )
+        buy = plan_mpc(s01)
+        self.assertGreater(buy.action.import_kw, 0.0)
+        self.assertEqual(buy.action.export_kw, 0.0)
+        self.assertGreater(buy.horizon_economics.net_margin_brl, 0.0)
+
+        s02 = replace(
+            source,
+            known_buy_prices_brl_per_kwh=profile.buy_prices_brl_per_kwh[48:80],
+            known_sell_prices_brl_per_kwh=profile.sell_prices_brl_per_kwh[48:80],
+        )
+        hold = plan_mpc(s02)
+        self.assertEqual(hold.action.import_kw, 0.0)
+        self.assertEqual(hold.action.export_kw, 0.0)
 
     def test_appendix_a_limits_and_reservation_map_to_mpc_input(self) -> None:
         sim = appendix_a()

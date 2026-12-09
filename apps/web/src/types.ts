@@ -4,6 +4,9 @@ export interface Scenario {
   summary: string
   pack_count: number
   max_events_per_run: number
+  replay_intervals: number
+  interval_minutes: number
+  mpc_horizon_intervals: number
 }
 
 export interface Pack {
@@ -29,6 +32,11 @@ export interface Reservation {
 
 export interface LedgerEntry {
   version: number
+  cursor?: number
+  virtual_time?: string
+  buy_price_brl_per_kwh?: number
+  sell_price_brl_per_kwh?: number
+  tariff_profile_version?: string
   mode: 'charge' | 'export' | 'hold'
   allocations: { pack_id: string; power_kw: number; export_kwh: number; energy_removed_kwh: number; energy_after_kwh: number }[]
   charge_allocations: { pack_id: string; power_kw: number; import_kwh: number; energy_added_kwh: number; energy_after_kwh: number }[]
@@ -53,6 +61,8 @@ export interface MpcEconomics {
 export interface MpcCandidate {
   candidate_id: string
   snapshot_version: number
+  cursor: number
+  virtual_time: string
   input_hash: string
   profile_version: string
   strategy: 'deterministic-mpc'
@@ -90,8 +100,12 @@ export interface RunSnapshot {
   created_at: string
   mode: 'baseline'
   strategy: ExecutionStrategy
-  status: 'open' | 'committed'
+  status: 'open' | 'running' | 'completed' | 'committed'
   snapshot_version: number
+  cursor: number | null
+  replay_intervals: number
+  virtual_time: string | null
+  tariff_profile_version?: string
   step_hours: number
   packs: Pack[]
   reservations: Reservation[]
