@@ -1,3 +1,5 @@
+import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,11 +32,16 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(self.client.get("/readyz").json(), {"status": "ready"})
         scenario = self.client.get("/v1/scenarios").json()["items"][0]
         self.assertEqual((scenario["id"], scenario["version"]), ("appendix-a", "2.0"))
+        self.assertEqual(
+            scenario["mpc_tariff_profile"]["version"], "appendix-a-flat-synthetic-v1"
+        )
 
         run_id = self.create_run()
         snapshot = self.client.get(f"/v1/runs/{run_id}").json()
         self.assertEqual(snapshot["snapshot_version"], 0)
         self.assertEqual(snapshot["status"], "open")
+        self.assertEqual(snapshot["mode"], "baseline")
+        self.assertEqual(snapshot["strategy"], "deterministic-baseline")
         self.assertEqual(len(snapshot["packs"]), 3)
         self.assertNotIn("credentials", snapshot)
 
@@ -63,6 +70,128 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(second_key.status_code, 409)
         self.assertEqual(second_key.json()["code"], "already_committed")
         self.assertEqual(len(self.client.get(f"/v1/runs/{run_id}").json()["ledger"]), 1)
+
+    def test_mpc_plan_invalidation_and_single_step_commit(self) -> None:
+        run_id = self.create_run()
+        invalid_profile = self.client.post(
+            f"/v1/runs/{run_id}/plan", json={"known_sell_prices_brl_per_kwh": [0.01] * 32}
+        )
+        self.assertEqual(invalid_profile.status_code, 422)
+
+        first_plan = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(first_plan.status_code, 201, first_plan.text)
+        first_candidate = first_plan.json()
+        self.assertEqual(first_candidate["strategy"], "deterministic-mpc")
+        self.assertEqual(first_candidate["snapshot_version"], 0)
+        self.assertEqual(first_candidate["plan"]["action"]["export_kw"], 0.0)
+
+        event = {
+            "type": "reservation.created",
+            "expected_version": 0,
+            "idempotency_key": "mpc-event-1",
+            "reservation_id": "swap-b",
+            "family": "X",
+            "due_at": "17:15",
+            "min_energy_kwh": 4.25,
+        }
+        accepted = self.client.post(f"/v1/runs/{run_id}/events", json=event)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
+        stale = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 1,
+            "idempotency_key": "mpc-stale-step",
+            "candidate_id": first_candidate["candidate_id"],
+        })
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json()["code"], "stale_candidate")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+
+        current_plan = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(current_plan.status_code, 201, current_plan.text)
+        self.client.__exit__(None, None, None)
+        self.client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+        self.client.__enter__()
+        committed = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 1,
+            "idempotency_key": "mpc-current-step",
+            "candidate_id": current_plan.json()["candidate_id"],
+        })
+        self.assertEqual(committed.status_code, 200, committed.text)
+        retry = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 1,
+            "idempotency_key": "mpc-current-step",
+            "candidate_id": current_plan.json()["candidate_id"],
+        })
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual(retry.json(), committed.json())
+        self.assertEqual(committed.json()["strategy"], "deterministic-mpc")
+        self.assertEqual(committed.json()["ledger_entry"]["export_kwh"], 0.0)
+        self.assertEqual(
+            self.client.get(f"/v1/runs/{run_id}").json()["strategy"], "deterministic-mpc"
+        )
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/report").json()["strategy"],
+                         "deterministic-mpc")
+
+        baseline_run = self.create_run()
+        baseline_event = dict(event, idempotency_key="baseline-event-1")
+        self.assertEqual(
+            self.client.post(f"/v1/runs/{baseline_run}/events", json=baseline_event).status_code,
+            200,
+        )
+        baseline = self.client.post(f"/v1/runs/{baseline_run}/step", json={
+            "expected_version": 1, "idempotency_key": "baseline-current-step",
+        })
+        self.assertEqual(baseline.status_code, 200, baseline.text)
+        self.assertEqual(baseline.json()["strategy"], "deterministic-baseline")
+        self.assertAlmostEqual(baseline.json()["ledger_entry"]["export_kwh"], 0.25)
+        self.assertEqual(
+            self.client.get(f"/v1/runs/{baseline_run}").json()["mode"], "baseline"
+        )
+        self.assertEqual(self.client.get(f"/v1/runs/{baseline_run}/report").json()["strategy"],
+                         "deterministic-baseline")
+
+    def test_mpc_candidate_json_is_revalidated_before_commit(self) -> None:
+        run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate_id = planned.json()["candidate_id"]
+        payload = planned.json()["plan"]
+        payload["action"]["packs"][0]["discharge_kw"] = 0.1
+        payload["action"]["export_kw"] = 0.1
+        connection = sqlite3.connect(self.db_path)
+        try:
+            connection.execute(
+                "UPDATE candidates SET candidate_json = ? WHERE candidate_id = ?",
+                (json.dumps(payload), candidate_id),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        rejected = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0,
+            "idempotency_key": "tampered-candidate",
+            "candidate_id": candidate_id,
+        })
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(rejected.json()["code"], "invalid_candidate")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+
+    def test_mpc_rejects_reservation_deadline_before_first_interval(self) -> None:
+        run_id = self.create_run()
+        event = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "reservation.created",
+            "expected_version": 0,
+            "idempotency_key": "early-deadline",
+            "reservation_id": "swap-early",
+            "family": "X",
+            "due_at": "17:10",
+            "min_energy_kwh": 4.25,
+        })
+        self.assertEqual(event.status_code, 200, event.text)
+        plan = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(plan.status_code, 409)
+        self.assertEqual(plan.json()["code"], "mpc_input_invalid")
 
     def test_events_advance_version_and_reject_stale_step(self) -> None:
         run_id = self.create_run()

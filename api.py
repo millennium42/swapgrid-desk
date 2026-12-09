@@ -20,13 +20,40 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, StringConstraints
 
-from scenarios import appendix_a
-from simulation import Pack, Reservation, Simulation
+from mpc import (
+    Economics,
+    FirmReservation,
+    InvalidPlan,
+    MPCInput,
+    MPCPlan,
+    PackPower,
+    PlanningError,
+    ReserveStatus,
+    StalePlan,
+    StepAction,
+    input_hash,
+    plan_mpc,
+    validate_plan,
+)
+from scenarios import APPENDIX_A_MPC_PROFILE, KnownTariffProfile, appendix_a
+from simulation import (
+    AlreadyCommitted,
+    Allocation,
+    ChargeAllocation,
+    InvalidPreview,
+    Pack,
+    Preview,
+    Reservation,
+    Simulation,
+    StalePreview,
+)
 
 
 SCENARIO_ID = "appendix-a"
 SCENARIO_VERSION = "2.0"
 MAX_EVENTS = 96
+BASELINE_STRATEGY = "deterministic-baseline"
+MPC_STRATEGY = "deterministic-mpc"
 LOCAL_WEB_ORIGINS = [
     "http://127.0.0.1:5173",
     "http://localhost:5173",
@@ -68,6 +95,17 @@ class CreateRunRequest(StrictRequest):
 class StepRequest(StrictRequest):
     expected_version: ExpectedVersion
     idempotency_key: IdempotencyKey
+    candidate_id: Annotated[
+        StrictStr,
+        StringConstraints(
+            min_length=36, max_length=36,
+            pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        ),
+    ] | None = None
+
+
+class PlanRequest(StrictRequest):
+    pass
 
 
 class ReservationEvent(StrictRequest):
@@ -124,7 +162,121 @@ def _state_from_simulation(simulation: Simulation) -> dict[str, object]:
 
 
 def _initial_state() -> dict[str, object]:
-    return {**_state_from_simulation(appendix_a()), "event_count": 0}
+    return {
+        **_state_from_simulation(appendix_a()),
+        "event_count": 0,
+        "execution_strategy": BASELINE_STRATEGY,
+    }
+
+
+def _deadline_step(due_at: str, profile: KnownTariffProfile) -> int:
+    # shortcut: deadlines use the synthetic 17:00 anchor; add run clocks when the runtime gains elapsed time.
+    start_hour, start_minute = map(int, profile.start_at.split(":"))
+    due_hour, due_minute = map(int, due_at.split(":"))
+    start = start_hour * 60 + start_minute
+    due = due_hour * 60 + due_minute
+    offset = (due - start) % (24 * 60)
+    if offset > len(profile.buy_prices_brl_per_kwh) * profile.interval_minutes:
+        raise ValueError("reservation deadline falls outside the synthetic MPC horizon")
+    if offset < profile.interval_minutes:
+        raise ValueError("reservation deadline precedes the first complete MPC interval")
+    step = offset // profile.interval_minutes
+    return step
+
+
+def _mpc_input(simulation: Simulation, version: int, profile: KnownTariffProfile) -> MPCInput:
+    reservations = []
+    for item in simulation.reservations:
+        if item.pack_id is None:
+            raise ValueError("MPC requires every firm reservation to have an assigned pack")
+        reservations.append(FirmReservation(
+            item.id, item.family, item.pack_id, _deadline_step(item.due_at, profile),
+            item.min_energy_kwh,
+        ))
+    return MPCInput(
+        version=version,
+        packs=tuple(simulation.packs.values()),
+        reservations=tuple(reservations),
+        site_import_kw=simulation.site_import_kw,
+        site_export_kw=simulation.site_export_kw,
+        known_buy_prices_brl_per_kwh=profile.buy_prices_brl_per_kwh,
+        known_sell_prices_brl_per_kwh=profile.sell_prices_brl_per_kwh,
+        export_fee_brl_per_kwh=simulation.export_fee_brl_per_kwh,
+        wear_brl_per_dc_kwh=simulation.wear_brl_per_dc_kwh,
+    )
+
+
+def _candidate_from_json(value: object) -> MPCPlan:
+    try:
+        if not isinstance(value, dict):
+            raise TypeError("candidate must be an object")
+        action = value["action"]
+        if not isinstance(action, dict):
+            raise TypeError("candidate action must be an object")
+        return MPCPlan(
+            input_version=value["input_version"],
+            input_hash=value["input_hash"],
+            action=StepAction(
+                packs=tuple(PackPower(**item) for item in action["packs"]),
+                import_kw=action["import_kw"],
+                export_kw=action["export_kw"],
+            ),
+            action_economics=Economics(**value["action_economics"]),
+            horizon_economics=Economics(**value["horizon_economics"]),
+            reservations=tuple(ReserveStatus(**item) for item in value["reservations"]),
+            hold_reserves_feasible=value["hold_reserves_feasible"],
+            solver=value["solver"],
+            scipy_version=value["scipy_version"],
+            highs_version=value["highs_version"],
+            solver_message=value["solver_message"],
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise InvalidPlan("stored candidate is malformed") from error
+
+
+def _preview_mpc_action(simulation: Simulation, action: StepAction) -> Preview:
+    powers = {item.pack_id: item for item in action.packs}
+    projected = {pack_id: pack.energy_kwh for pack_id, pack in simulation.packs.items()}
+    charges: list[ChargeAllocation] = []
+    exports: list[Allocation] = []
+    for pack_id, pack in simulation.packs.items():
+        power = powers[pack_id]
+        if power.charge_kw > 1e-12:
+            imported = power.charge_kw * simulation.step_hours
+            added = imported * pack.eta_charge
+            projected[pack_id] += added
+            charges.append(ChargeAllocation(
+                pack_id, power.charge_kw, imported, added, projected[pack_id]
+            ))
+        if power.discharge_kw > 1e-12:
+            exported = power.discharge_kw * simulation.step_hours
+            removed = exported / pack.eta_discharge
+            projected[pack_id] -= removed
+            exports.append(Allocation(
+                pack_id, power.discharge_kw, exported, removed, projected[pack_id]
+            ))
+
+    import_kw = sum(item.power_kw for item in charges)
+    import_kwh = sum(item.import_kwh for item in charges)
+    export_kw = sum(item.power_kw for item in exports)
+    export_kwh = sum(item.export_kwh for item in exports)
+    service_feasible = all(
+        item.pack_id is not None
+        and simulation.packs[item.pack_id].available
+        and projected[item.pack_id] >= item.min_energy_kwh
+        for item in simulation.reservations
+    )
+    wear = simulation.wear_brl_per_dc_kwh * (
+        sum(item.energy_added_kwh for item in charges)
+        + sum(item.energy_removed_kwh for item in exports)
+    )
+    margin = (export_kwh * (simulation.sell_price_brl_per_kwh - simulation.export_fee_brl_per_kwh)
+              - import_kwh * simulation.buy_price_brl_per_kwh - wear)
+    mode = "charge" if import_kw > 1e-12 else "export" if export_kw > 1e-12 else "hold"
+    return Preview(
+        simulation.version, mode, False, tuple(exports), tuple(charges),
+        import_kw, import_kwh, export_kw, export_kwh, margin, service_feasible,
+    )
 
 
 def _metrics(state: dict[str, object]) -> dict[str, float]:
@@ -138,12 +290,16 @@ def _metrics(state: dict[str, object]) -> dict[str, float]:
 
 def _run_view(row: sqlite3.Row) -> dict[str, object]:
     state = json.loads(row["state_json"])
+    strategy = state.get("execution_strategy", BASELINE_STRATEGY)
+    if strategy not in {BASELINE_STRATEGY, MPC_STRATEGY}:
+        strategy = BASELINE_STRATEGY
     return {
         "run_id": row["run_id"],
         "scenario_id": row["scenario_id"],
         "scenario_version": row["scenario_version"],
         "created_at": row["created_at"],
         "mode": "baseline",
+        "strategy": strategy,
         "status": "committed" if state["ledger"] else "open",
         "snapshot_version": row["snapshot_version"],
         "step_hours": state["settings"]["step_hours"],
@@ -210,13 +366,25 @@ class Store:
                     event_json TEXT NOT NULL,
                     PRIMARY KEY (run_id, seq)
                 );
+                CREATE TABLE IF NOT EXISTS candidates (
+                    candidate_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    snapshot_version INTEGER NOT NULL,
+                    input_hash TEXT NOT NULL,
+                    profile_version TEXT NOT NULL,
+                    candidate_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('valid', 'invalidated', 'consumed')),
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS candidates_for_run
+                    ON candidates(run_id, snapshot_version);
                 """
             )
             connection.commit()
 
     def ready(self) -> bool:
         with self.connection() as connection:
-            for table in ("runs", "commands", "trace"):
+            for table in ("runs", "commands", "trace", "candidates"):
                 connection.execute(f"SELECT 1 FROM {table} LIMIT 0")
             return True
 
@@ -349,6 +517,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 "summary": "Synthetic Appendix A battery dispatch; one 15-minute step.",
                 "pack_count": 3,
                 "max_events_per_run": MAX_EVENTS,
+                "mpc_tariff_profile": asdict(APPENDIX_A_MPC_PROFILE),
             }]
         }
 
@@ -368,6 +537,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             "scenario_id": body.scenario_id,
             "scenario_version": body.version,
             "mode": "baseline",
+            "strategy": BASELINE_STRATEGY,
             "status": "open",
             "snapshot_version": 0,
             "step_hours": state["settings"]["step_hours"],  # type: ignore[index]
@@ -377,6 +547,54 @@ def create_app(db_path: Path | None = None) -> FastAPI:
     def get_run(run_id: uuid.UUID):
         with store.connection() as connection:
             return _run_view(_row_or_404(connection, str(run_id)))
+
+    @app.post("/v1/runs/{run_id}/plan", status_code=201)
+    def post_plan(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):
+        run_key = str(run_id)
+        with store.connection() as connection:
+            row = _row_or_404(connection, run_key)
+            state = json.loads(row["state_json"])
+            if state["ledger"]:
+                raise ApiError(409, "already_committed", "This run already has its single step committed.")
+            version = row["snapshot_version"]
+            simulation = _simulation_from_state(state)
+        try:
+            data = _mpc_input(simulation, version, APPENDIX_A_MPC_PROFILE)
+            plan = plan_mpc(data)
+        except (PlanningError, InvalidPlan):
+            raise ApiError(503, "planner_unavailable", "The deterministic MPC planner could not produce a validated plan.", True) from None
+        except ValueError as error:
+            raise ApiError(409, "mpc_input_invalid", str(error)) from None
+
+        candidate_id = str(uuid.uuid4())
+        plan_data = asdict(plan)
+        input_digest = input_hash(data)
+        created_at = datetime.now(timezone.utc).isoformat()
+        with store.transaction() as connection:
+            current = _row_or_404(connection, run_key)
+            if current["snapshot_version"] != version:
+                raise ApiError(409, "version_conflict", "The snapshot changed while the plan was being calculated.")
+            if json.loads(current["state_json"])["ledger"]:
+                raise ApiError(409, "already_committed", "This run already has its single step committed.")
+            connection.execute(
+                "INSERT INTO candidates VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (candidate_id, run_key, version, input_digest,
+                 APPENDIX_A_MPC_PROFILE.version, _json(plan_data), "valid", created_at),
+            )
+            _trace(connection, run_key, "plan.created", version, {
+                "candidate_id": candidate_id,
+                "input_hash": input_digest,
+                "profile_version": APPENDIX_A_MPC_PROFILE.version,
+                "strategy": MPC_STRATEGY,
+            })
+        return JSONResponse(status_code=201, content={
+            "candidate_id": candidate_id,
+            "snapshot_version": version,
+            "input_hash": input_digest,
+            "profile_version": APPENDIX_A_MPC_PROFILE.version,
+            "strategy": MPC_STRATEGY,
+            "plan": plan_data,
+        })
 
     @app.post("/v1/runs/{run_id}/events")
     def post_event(run_id: uuid.UUID, body: EventRequest):
@@ -412,6 +630,10 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                     raise ApiError(422, "invalid_event", str(error)) from None
                 state.update(_state_from_simulation(simulation))
                 state["event_count"] += 1
+                connection.execute(
+                    "UPDATE candidates SET status = 'invalidated' "
+                    "WHERE run_id = ? AND status = 'valid'", (run_key,)
+                )
                 version = current + 1
                 response = {
                     "run_id": run_key,
@@ -456,12 +678,42 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 if state["ledger"]:
                     raise ApiError(409, "already_committed", "This run already has its single step committed.")
                 simulation = _simulation_from_state(state)
-                entry = simulation.commit(simulation.preview())
+                candidate = None
+                strategy = BASELINE_STRATEGY
+                if body.candidate_id is None:
+                    entry = simulation.commit(simulation.preview())
+                else:
+                    candidate = connection.execute(
+                        "SELECT * FROM candidates WHERE candidate_id = ? AND run_id = ?",
+                        (body.candidate_id, run_key),
+                    ).fetchone()
+                    if (candidate is None or candidate["status"] != "valid"
+                            or candidate["snapshot_version"] != current
+                            or candidate["profile_version"] != APPENDIX_A_MPC_PROFILE.version):
+                        raise ApiError(409, "stale_candidate", "The MPC candidate is missing or no longer matches this snapshot.")
+                    try:
+                        data = _mpc_input(simulation, current, APPENDIX_A_MPC_PROFILE)
+                        plan = _candidate_from_json(json.loads(candidate["candidate_json"]))
+                        if candidate["input_hash"] != input_hash(data):
+                            raise StalePlan("candidate input hash differs from the current snapshot")
+                        validate_plan(data, plan)
+                        preview = _preview_mpc_action(simulation, plan.action)
+                        entry = simulation.commit(preview, planned=True)
+                    except StalePlan:
+                        raise ApiError(409, "stale_candidate", "The MPC candidate no longer matches this snapshot.") from None
+                    except (json.JSONDecodeError, InvalidPlan, InvalidPreview,
+                            StalePreview, AlreadyCommitted) as error:
+                        raise ApiError(409, "invalid_candidate", str(error)) from None
+                    except ValueError as error:
+                        raise ApiError(409, "mpc_input_invalid", str(error)) from None
+                    strategy = MPC_STRATEGY
                 state.update(_state_from_simulation(simulation))
+                state["execution_strategy"] = strategy
                 version = current + 1
                 response = {
                     "run_id": run_key,
                     "status": "committed",
+                    "strategy": strategy,
                     "snapshot_version": version,
                     "ledger_entry": asdict(entry),
                     "metrics": _metrics(state),
@@ -472,6 +724,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                     (version, _json(state), run_key),
                 )
                 _trace(connection, run_key, "step.committed", version, {
+                    "strategy": strategy,
+                    "candidate_id": body.candidate_id,
                     "mode": entry.mode,
                     "import_kwh": entry.import_kwh,
                     "export_kwh": entry.export_kwh,
@@ -479,6 +733,16 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 })
                 _save_command(connection, run_key, "step", body.idempotency_key,
                               request_hash, status, response)
+                if candidate is not None:
+                    connection.execute(
+                        "UPDATE candidates SET status = 'consumed' "
+                        "WHERE candidate_id = ? AND status = 'valid'", (body.candidate_id,)
+                    )
+                connection.execute(
+                    "UPDATE candidates SET status = 'invalidated' "
+                    "WHERE run_id = ? AND status = 'valid' AND candidate_id != ?",
+                    (run_key, body.candidate_id or ""),
+                )
         return JSONResponse(status_code=status, content=response)
 
     @app.get("/v1/runs/{run_id}/trace")
@@ -503,7 +767,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             ).fetchall()
         return {
             **run,
-            "strategy": "deterministic-baseline",
+            "strategy": run["strategy"],
             "units": {"energy": "kWh", "power": "kW", "margin": "BRL"},
             "trace_id": run_key,
             "trace": [json.loads(row["event_json"]) for row in rows],

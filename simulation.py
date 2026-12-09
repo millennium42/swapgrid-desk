@@ -288,7 +288,7 @@ class Simulation:
         return Preview(self.version, mode, charge, tuple(allocations), tuple(charge_allocations),
                        import_kw, imported, export_kw, exported, margin, service_feasible)
 
-    def commit(self, preview: Preview) -> LedgerEntry:
+    def commit(self, preview: Preview, *, planned: bool = False) -> LedgerEntry:
         if not isinstance(preview, Preview):
             raise InvalidPreview("expected a preview from this simulation")
         if self.committed:
@@ -297,9 +297,13 @@ class Simulation:
             raise AlreadyCommitted("this step already has a different ledger entry")
         if preview.version != self.version:
             raise StalePreview("state changed after this preview")
-        if preview != self.preview(charge=preview.requested_charge):
+        if not planned and preview != self.preview(charge=preview.requested_charge):
             raise InvalidPreview("preview does not match the current validated dispatch")
-        if (preview.import_kw > self.site_import_kw + 1e-12
+        if type(preview.requested_charge) is not bool:
+            raise InvalidPreview("charge request must be a boolean")
+        if (preview.import_kw < -1e-12 or preview.export_kw < -1e-12
+                or preview.import_kwh < -1e-12 or preview.export_kwh < -1e-12
+                or preview.import_kw > self.site_import_kw + 1e-12
                 or preview.export_kw > self.site_export_kw + 1e-12):
             raise InvalidPreview("site power limit exceeded")
         if preview.import_kwh > 1e-12 and preview.export_kwh > 1e-12:
@@ -307,28 +311,74 @@ class Simulation:
         if ({item.pack_id for item in preview.charge_allocations}
                 & {item.pack_id for item in preview.allocations}):
             raise InvalidPreview("a pack cannot charge and discharge in the same step")
+        if planned:
+            charge_ids = [item.pack_id for item in preview.charge_allocations]
+            export_ids = [item.pack_id for item in preview.allocations]
+            if (len(set(charge_ids)) != len(charge_ids)
+                    or len(set(export_ids)) != len(export_ids)):
+                raise InvalidPreview("a planned action may include each pack only once")
+            if set(export_ids) & {item.pack_id for item in self.reservations
+                                  if item.pack_id is not None}:
+                raise InvalidPreview("a reserved pack cannot export")
+            if (not math.isclose(preview.import_kw, sum(item.power_kw for item in preview.charge_allocations))
+                    or not math.isclose(preview.import_kwh, sum(item.import_kwh for item in preview.charge_allocations))
+                    or not math.isclose(preview.export_kw, sum(item.power_kw for item in preview.allocations))
+                    or not math.isclose(preview.export_kwh, sum(item.export_kwh for item in preview.allocations))):
+                raise InvalidPreview("planned site totals do not match pack allocations")
 
+        projected = {pack_id: pack.energy_kwh for pack_id, pack in self.packs.items()}
         for item in preview.charge_allocations:
-            pack = self.packs[item.pack_id]
-            if (item.power_kw > pack.max_charge_kw + 1e-12
+            pack = self.packs.get(item.pack_id)
+            if (pack is None or not pack.available
+                    or item.power_kw < -1e-12 or item.import_kwh < -1e-12
+                    or item.energy_added_kwh < -1e-12
+                    or item.power_kw > pack.max_charge_kw + 1e-12
                     or pack.max_energy_kwh is None
+                    or item.energy_after_kwh < pack.energy_kwh - 1e-12
+                    or item.energy_after_kwh < pack.min_residual_kwh - 1e-12
                     or item.energy_after_kwh > pack.max_energy_kwh + 1e-12
                     or not math.isclose(item.import_kwh, item.power_kw * self.step_hours)
                     or not math.isclose(item.energy_added_kwh,
                                         item.import_kwh * pack.eta_charge)
                     or not math.isclose(item.energy_after_kwh,
                                         pack.energy_kwh + item.energy_added_kwh)):
-                raise InvalidPreview(f"physical limit exceeded for pack {pack.id}")
+                raise InvalidPreview(f"physical limit exceeded for pack {item.pack_id}")
+            projected[item.pack_id] = item.energy_after_kwh
         for item in preview.allocations:
-            pack = self.packs[item.pack_id]
-            if (item.power_kw > pack.max_export_kw + 1e-12
+            pack = self.packs.get(item.pack_id)
+            if (pack is None or not pack.available
+                    or item.power_kw < -1e-12 or item.export_kwh < -1e-12
+                    or item.energy_removed_kwh < -1e-12
+                    or item.power_kw > pack.max_export_kw + 1e-12
+                    or item.energy_after_kwh > pack.energy_kwh + 1e-12
                     or item.energy_after_kwh < pack.min_residual_kwh - 1e-12
                     or not math.isclose(item.export_kwh, item.power_kw * self.step_hours)
                     or not math.isclose(item.energy_removed_kwh,
                                         item.export_kwh / pack.eta_discharge)
                     or not math.isclose(item.energy_after_kwh,
                                         pack.energy_kwh - item.energy_removed_kwh)):
-                raise InvalidPreview(f"physical limit exceeded for pack {pack.id}")
+                raise InvalidPreview(f"physical limit exceeded for pack {item.pack_id}")
+            projected[item.pack_id] = item.energy_after_kwh
+
+        if planned:
+            service_feasible = all(
+                item.pack_id is not None
+                and self.packs[item.pack_id].available
+                and projected[item.pack_id] >= item.min_energy_kwh
+                for item in self.reservations
+            )
+            wear = self.wear_brl_per_dc_kwh * (
+                sum(item.energy_added_kwh for item in preview.charge_allocations)
+                + sum(item.energy_removed_kwh for item in preview.allocations)
+            )
+            margin = (preview.export_kwh * (self.sell_price_brl_per_kwh - self.export_fee_brl_per_kwh)
+                      - preview.import_kwh * self.buy_price_brl_per_kwh - wear)
+            expected_mode = ("charge" if preview.import_kw > 1e-12 else
+                             "export" if preview.export_kw > 1e-12 else "hold")
+            if (preview.mode != expected_mode
+                    or preview.service_feasible != service_feasible
+                    or not math.isclose(preview.margin_brl, margin)):
+                raise InvalidPreview("planned service or accounting does not match the simulation")
 
         entry = LedgerEntry(preview.version, preview.mode, preview.allocations,
                             preview.charge_allocations, preview.import_kw,
