@@ -6,12 +6,31 @@ SwapGrid Desk is a synthetic battery swap station (BSS) dispatch simulator. All 
 
 - The original product specification is preserved at [`docs/spec/SwapGrid-Desk-Spec-Zyrelyx.md`](docs/spec/SwapGrid-Desk-Spec-Zyrelyx.md).
 - A standard-library Python simulation covers the single 15-minute dispatch in Appendix A, AC import and pack charging, and AC export with DC pack depletion. An undercharged firm reservation is charged before any export; stale previews are rejected and an identical commit retry returns the original ledger entry.
-- The reproducible checks use Python 3.10+ and its built-in `unittest` runner; no third-party packages are required.
+- A thin FastAPI service exposes the synthetic Appendix A scenario, isolated runs, enumerated events, a one-step commit, trace, and report. SQLite stores runs and idempotency receipts in the local user profile.
+- The checks use Python 3.10+ and `unittest`; the API runtime uses FastAPI, Pydantic, and Uvicorn, and its contract tests use HTTPX2.
 - Initial implementation baseline: 2026-12-09, using the fixture from specification version 2.0 dated 2026-12-08.
 
-Run from the repository root:
+Install and run the local API from the repository root in PowerShell:
 
-```sh
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python api.py
+```
+
+The service listens only on `127.0.0.1:8000`. Check it in another terminal:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/healthz
+Invoke-RestMethod http://127.0.0.1:8000/readyz
+Invoke-RestMethod http://127.0.0.1:8000/v1/scenarios
+```
+
+The SQLite database is created at `%USERPROFILE%\.swapgrid-desk\runs.sqlite3` (or `~/.swapgrid-desk/runs.sqlite3` on Unix). It survives API restarts. To run the contract and recovery checks:
+
+```powershell
+python -m pip install -r requirements-dev.txt
 python -m unittest discover -v
 ```
 
@@ -25,11 +44,15 @@ python -m unittest discover -v
 | C becomes unavailable after B is reserved | Export is zero and A/B reservations remain assigned | `test_losing_c_blocks_export_and_preserves_reservations` |
 | Undercharged firm reservation | Imports only enough AC to meet its DC energy target; no pack exports in that step | `test_undercharged_reservation_imports_before_any_export` |
 | Section 5 round trip | 1.00 kWh bought at R$0.35 yields 0.90 kWh DC; selling 0.81 kWh at R$1.20 gives R$0.514 total, while R$0.50 gives −R$0.053 | `test_section_five_round_trip_arithmetic` |
+| API step retry | An identical idempotency key returns the original receipt; a new key cannot create a second ledger entry | `test_step_is_idempotent_and_only_commits_once` |
+| API stale version and events | An accepted reservation increments the snapshot version; a stale step is rejected and a current step replans | `test_events_advance_version_and_reject_stale_step` |
+| Local recovery | A new app instance reads persisted packs and trace from SQLite | `test_run_state_and_trace_recover_after_app_restart` |
+| Loopback and input contract | Non-loopback clients, free-text commands, and steps without idempotency keys are rejected | `test_api_rejects_non_loopback_clients`, `test_validation_rejects_free_text_commands_and_missing_idempotency` |
 
 ## Scope and limits
 
-This is a one-step, deterministic fixture. It models either AC import or AC export over 0.25 hours, per-pack power limits, charge/discharge efficiencies, pack-side DC energy changes, capacity/residual limits, and a synthetic wear charge of R$0.06 per DC kWh of throughput. Margin includes synthetic sale revenue, purchase cost, the configured per-kWh export fee (zero for this fixture), and wear. Import and export cannot occur in the same step. The section 5 arithmetic test runs a charging step and a separate selling step to preserve that constraint; it is not a multi-step simulation or a demo benchmark.
+This is a one-step, deterministic fixture. It models either AC import or AC export over 0.25 hours, per-pack power limits, charge/discharge efficiencies, pack-side DC energy changes, capacity/residual limits, and a synthetic wear charge of R$0.06 per DC kWh of throughput. Margin includes synthetic sale revenue, purchase cost, the configured per-kWh export fee (zero for this fixture), and wear. Import and export cannot occur in the same step. Each API run commits at most one step; accepted reservation and pack-availability events must arrive before it. The section 5 arithmetic test runs a charging step and a separate selling step to preserve that constraint; it is not a multi-step simulation or a demo benchmark.
 
 Calculations retain Python floating-point precision; the tests compare derived values with tolerances instead of rounding money or energy to display units.
 
-The values are not measurements or calibrated hardware parameters. This slice does not establish electrical equivalence, battery-life accuracy, operational performance, or market profitability. It has no multi-step clock, solver/MILP, agents/LLM, API, UI, database, or hardware connection. The complete product described by the specification remains unimplemented.
+The values are not measurements or calibrated hardware parameters. This slice does not establish electrical equivalence, battery-life accuracy, operational performance, or market profitability. The API uses synthetic data only, accepts no credentials, binds to loopback, and supports enumerated event types rather than free-text optimization commands. SQLite is a development-profile persistence check; it does not prove publication-profile concurrency and does not replace PostgreSQL. This slice still has no multi-step clock, solver/MILP, agents/LLM, UI, or hardware connection. The complete product described by the specification remains unimplemented.
