@@ -1,0 +1,208 @@
+import unittest
+from dataclasses import replace
+
+from mpc import (
+    FirmReservation,
+    InvalidPlan,
+    MPCInput,
+    StalePlan,
+    plan_mpc,
+    validate_plan,
+)
+from scenarios import appendix_a
+from simulation import Pack
+
+
+def round_trip_input(version: int = 4) -> MPCInput:
+    return MPCInput(
+        version=version,
+        packs=(Pack(
+            "P", "X", 0.0, 0.0, 3.24, eta_discharge=0.90,
+            max_charge_kw=4.0, eta_charge=0.90, max_energy_kwh=0.90,
+        ),),
+        reservations=(),
+        site_import_kw=4.0,
+        site_export_kw=3.24,
+        known_buy_prices_brl_per_kwh=(0.35, 10.0) + (10.0,) * 30,
+        known_sell_prices_brl_per_kwh=(0.0, 1.20) + (0.0,) * 30,
+        wear_brl_per_dc_kwh=0.06,
+    )
+
+
+class MPCTest(unittest.TestCase):
+    def test_round_trip_objective_and_hold_comparison(self) -> None:
+        data = round_trip_input()
+        plan = plan_mpc(data)
+        validate_plan(data, plan)
+
+        self.assertAlmostEqual(plan.action.import_kw, 4.0)
+        self.assertEqual(plan.action.export_kw, 0.0)
+        self.assertAlmostEqual(plan.action.packs[0].charge_kw, 4.0)
+        self.assertEqual(plan.action.packs[0].discharge_kw, 0.0)
+        self.assertAlmostEqual(plan.horizon_economics.purchase_cost_brl, 0.350)
+        self.assertAlmostEqual(plan.horizon_economics.sale_revenue_brl, 0.972)
+        self.assertAlmostEqual(plan.horizon_economics.export_fees_brl, 0.0)
+        self.assertAlmostEqual(plan.horizon_economics.synthetic_wear_brl, 0.108)
+        self.assertAlmostEqual(plan.horizon_economics.net_margin_brl, 0.514)
+        self.assertEqual(plan.action_economics.net_margin_brl, -0.404)
+        self.assertEqual(plan.hold_reserves_feasible, True)
+        self.assertGreater(plan.horizon_economics.net_margin_brl, 0.0)  # HOLD margin is R$0.
+        self.assertEqual(plan.solver, "scipy.optimize.milp / HiGHS")
+        self.assertIn("HiGHS Status", plan.solver_message)
+        self.assertRegex(plan.scipy_version, r"^\d+\.\d+")
+        self.assertRegex(plan.highs_version, r"^\d+\.\d+\.\d+$")
+
+        low_sell = replace(
+            data, known_sell_prices_brl_per_kwh=(0.0, 0.50) + (0.0,) * 30
+        )
+        rejected = plan_mpc(low_sell)
+        self.assertAlmostEqual(rejected.horizon_economics.net_margin_brl, 0.0)
+        self.assertEqual(rejected.action.import_kw, 0.0)
+        self.assertEqual(rejected.action.export_kw, 0.0)
+
+    def test_appendix_a_limits_and_reservation_map_to_mpc_input(self) -> None:
+        sim = appendix_a()
+        data = MPCInput(
+            version=sim.version,
+            packs=tuple(sim.packs.values()),
+            reservations=(FirmReservation("swap-a", "X", "A", 2, 4.25),),
+            site_import_kw=sim.site_import_kw,
+            site_export_kw=sim.site_export_kw,
+            known_buy_prices_brl_per_kwh=(sim.buy_price_brl_per_kwh,) * 32,
+            known_sell_prices_brl_per_kwh=(sim.sell_price_brl_per_kwh,) * 32,
+            export_fee_brl_per_kwh=sim.export_fee_brl_per_kwh,
+            wear_brl_per_dc_kwh=sim.wear_brl_per_dc_kwh,
+        )
+        plan = plan_mpc(data)
+        self.assertTrue(plan.reservations[0].feasible)
+        self.assertEqual(plan.action.import_kw, 0.0)
+        self.assertEqual(plan.action.export_kw, 0.0)
+
+    def test_firm_reserve_is_met_or_reported_infeasible(self) -> None:
+        base = MPCInput(
+            version=1,
+            packs=(Pack("A", "X", 0.20, 0.10, 2.0, max_charge_kw=2.0,
+                        eta_charge=0.90, max_energy_kwh=0.60),),
+            reservations=(FirmReservation("swap-a", "X", "A", 1, 0.60),),
+            site_import_kw=2.0,
+            site_export_kw=2.0,
+            known_buy_prices_brl_per_kwh=(1.60,) * 32,
+            known_sell_prices_brl_per_kwh=(1.20,) * 32,
+        )
+        feasible = plan_mpc(base)
+        self.assertTrue(feasible.reservations[0].feasible)
+        self.assertAlmostEqual(feasible.reservations[0].energy_at_deadline_kwh, 0.60)
+        self.assertAlmostEqual(feasible.action.import_kw, 1.7777777778, places=7)
+        self.assertEqual(feasible.action.export_kw, 0.0)
+        broken_reserve = replace(
+            feasible,
+            action=replace(
+                feasible.action,
+                packs=(replace(feasible.action.packs[0], charge_kw=0.0),),
+                import_kw=0.0,
+            ),
+        )
+        with self.assertRaisesRegex(InvalidPlan, "first action does not match reserve"):
+            validate_plan(base, broken_reserve)
+
+        impossible_input = replace(
+            base, reservations=(FirmReservation("swap-a", "X", "A", 1, 0.70),)
+        )
+        impossible = plan_mpc(impossible_input)
+        self.assertFalse(impossible.reservations[0].feasible)
+        self.assertAlmostEqual(impossible.reservations[0].energy_at_deadline_kwh, 0.60)
+        self.assertAlmostEqual(impossible.reservations[0].shortfall_kwh, 0.10)
+        validate_plan(impossible_input, impossible)
+
+    def test_plan_rejects_stale_snapshot_and_simultaneous_pack_modes(self) -> None:
+        data = round_trip_input()
+        plan = plan_mpc(data)
+
+        with self.assertRaises(StalePlan):
+            validate_plan(replace(data, version=data.version + 1), plan)
+        changed_price = replace(
+            data, known_buy_prices_brl_per_kwh=(0.36, 10.0) + (10.0,) * 30
+        )
+        with self.assertRaises(StalePlan):
+            validate_plan(changed_price, plan)
+
+        over_pack_limit = replace(
+            plan,
+            action=replace(
+                plan.action,
+                packs=(replace(plan.action.packs[0], charge_kw=4.1),),
+                import_kw=4.1,
+            ),
+        )
+        with self.assertRaisesRegex(InvalidPlan, "pack power"):
+            validate_plan(data, over_pack_limit)
+
+        mixed = replace(plan.action.packs[0], discharge_kw=0.2)
+        invalid_plan = replace(
+            plan,
+            action=replace(plan.action, packs=(mixed,), export_kw=0.2),
+        )
+        with self.assertRaisesRegex(InvalidPlan, "cannot charge and discharge"):
+            validate_plan(data, invalid_plan)
+
+    def test_site_limits_and_site_exclusivity_are_checked(self) -> None:
+        import_limited = replace(round_trip_input(), site_import_kw=2.0)
+        charge_plan = plan_mpc(import_limited)
+        self.assertAlmostEqual(charge_plan.action.import_kw, 2.0)
+        self.assertLessEqual(charge_plan.action.packs[0].charge_kw,
+                             import_limited.packs[0].max_charge_kw)
+        excessive_import = replace(
+            charge_plan,
+            action=replace(
+                charge_plan.action,
+                packs=(replace(charge_plan.action.packs[0], charge_kw=2.5),),
+                import_kw=2.5,
+            ),
+        )
+        with self.assertRaisesRegex(InvalidPlan, "site power limit"):
+            validate_plan(import_limited, excessive_import)
+
+        export_input = MPCInput(
+            version=1,
+            packs=(Pack("P", "X", 0.90, 0.0, 3.24, max_charge_kw=4.0,
+                        eta_charge=0.90, max_energy_kwh=0.90),),
+            reservations=(),
+            site_import_kw=4.0,
+            site_export_kw=2.0,
+            known_buy_prices_brl_per_kwh=(0.35, 0.35) + (10.0,) * 30,
+            known_sell_prices_brl_per_kwh=(1.20,) + (0.0,) * 31,
+        )
+        sale_plan = plan_mpc(export_input)
+        self.assertAlmostEqual(sale_plan.action.export_kw, 2.0)
+        excessive_export = replace(
+            sale_plan,
+            action=replace(
+                sale_plan.action,
+                packs=(replace(sale_plan.action.packs[0], discharge_kw=2.5),),
+                export_kw=2.5,
+            ),
+        )
+        with self.assertRaisesRegex(InvalidPlan, "site power limit"):
+            validate_plan(export_input, excessive_export)
+
+        second_pack = Pack("Q", "Y", 0.90, 0.0, 3.24, max_charge_kw=4.0,
+                           eta_charge=0.90, max_energy_kwh=1.80)
+        base = round_trip_input()
+        two_pack_input = replace(base, packs=(base.packs[0], second_pack))
+        two_pack_plan = plan_mpc(two_pack_input)
+        mixed_site_action = replace(
+            two_pack_plan.action,
+            packs=(two_pack_plan.action.packs[0],
+                   replace(two_pack_plan.action.packs[1], discharge_kw=0.2)),
+            export_kw=0.2,
+        )
+        with self.assertRaisesRegex(InvalidPlan, "site cannot import and export"):
+            validate_plan(two_pack_input, replace(two_pack_plan, action=mixed_site_action))
+
+    def test_known_tariff_vector_must_cover_the_supported_horizon(self) -> None:
+        with self.assertRaisesRegex(ValueError, "exactly 32"):
+            replace(round_trip_input(), known_sell_prices_brl_per_kwh=(1.20,) * 31)
+
+
+if __name__ == "__main__":
+    unittest.main()
