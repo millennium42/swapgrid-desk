@@ -8,9 +8,10 @@ import {
   getRun,
   getScenarios,
   getTrace,
+  planMpc,
   setPackAvailability,
 } from './api'
-import type { Pack, Reservation, RunSnapshot, Scenario, TraceEvent } from './types'
+import type { MpcCandidate, Pack, Reservation, RunSnapshot, Scenario, TraceEvent } from './types'
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
@@ -18,6 +19,7 @@ const energy = (value: number) => value.toFixed(2)
 function friendlyError(error: ApiFailure) {
   if (error.code === 'api_unreachable') return 'The local API is not reachable. Start it on 127.0.0.1:8000 and try again.'
   if (error.code === 'version_conflict') return 'This run changed after the displayed snapshot. The latest state was loaded; review it before continuing.'
+  if (error.code === 'stale_candidate') return 'This MPC candidate is stale for the current snapshot. The latest state was loaded; replan before committing.'
   if (error.code === 'already_committed') return 'This run already has its one step committed. The latest state was loaded.'
   return error.message
 }
@@ -45,8 +47,9 @@ function App() {
   const [scenarioError, setScenarioError] = useState<ApiFailure | null>(null)
   const [runId, setRunId] = useState<string | null>(null)
   const [run, setRun] = useState<RunSnapshot | null>(null)
+  const [mpcCandidate, setMpcCandidate] = useState<MpcCandidate | null>(null)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'step' | 'refresh' | 'report' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'step' | 'plan' | 'refresh' | 'report' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
 
@@ -80,6 +83,8 @@ function App() {
     const [snapshot, tracePage] = await Promise.all([getRun(id), getTrace(id)])
     setRun(snapshot)
     setTrace(tracePage.items)
+    if (snapshot.status === 'committed') setMpcCandidate(null)
+    return snapshot
   }
 
   async function startRun() {
@@ -88,6 +93,7 @@ function App() {
     setBusy('start')
     setFailure(null)
     setNotice('')
+    setMpcCandidate(null)
     try {
       const created = await createRun(scenario)
       setRunId(created.run_id)
@@ -107,16 +113,47 @@ function App() {
     setNotice('')
     try {
       await action()
+      setMpcCandidate(null)
       await syncRun(run.run_id)
       setNotice(success)
     } catch (error) {
       const apiError = error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The action could not be completed.')
       setFailure(apiError)
-      if (['version_conflict', 'already_committed', 'idempotency_conflict'].includes(apiError.code)) {
+      if (apiError.code === 'stale_candidate') setMpcCandidate(null)
+      if (['version_conflict', 'already_committed', 'idempotency_conflict', 'stale_candidate'].includes(apiError.code)) {
         try {
           await syncRun(run.run_id)
         } catch {
           // Keep the conflict message visible if the follow-up refresh also fails.
+        }
+      }
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function planRun() {
+    if (!run || committed) return
+    setBusy('plan')
+    setFailure(null)
+    setNotice('')
+    try {
+      const candidate = await planMpc(run.run_id)
+      const latest = await syncRun(run.run_id)
+      if (latest.snapshot_version !== candidate.snapshot_version || latest.status !== 'open') {
+        throw new ApiFailure(409, 'stale_candidate', 'The run changed while the MPC plan was being prepared. Replan for the latest snapshot.')
+      }
+      setMpcCandidate(candidate)
+      setNotice('MPC preview ready for 32 synthetic intervals. Only its first 15-minute action can be committed.')
+    } catch (error) {
+      const apiError = error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'Could not plan this run.')
+      setMpcCandidate(null)
+      setFailure(apiError)
+      if (apiError.status === 409) {
+        try {
+          await syncRun(run.run_id)
+        } catch {
+          // Keep the planning conflict visible if the follow-up refresh also fails.
         }
       }
     } finally {
@@ -164,6 +201,7 @@ function App() {
   const ledger = run?.ledger[0]
   const unavailableC = run?.packs.find((pack) => pack.id === 'C')?.available === false
   const exampleReservationAdded = run?.reservations.some((reservation) => reservation.id === 'swap-b') === true
+  const executionStrategy = mpcCandidate?.strategy ?? run?.strategy ?? 'deterministic-baseline'
 
   return (
     <div className="app-shell">
@@ -204,6 +242,7 @@ function App() {
             <span className="run-state-label">{loadingScenarios ? 'Connecting to local API' : run ? committed ? 'Run complete' : 'Run active' : scenarioError ? 'API unavailable' : 'Ready to run'}</span>
             {run && <span className="version-label">VERSION {run.snapshot_version}</span>}
           </div>
+          {run && <span className="strategy-label">{executionStrategy}</span>}
           <span className="run-scope">ONE STEP <span>·</span> 15 MINUTES <span>·</span> SYNTHETIC DATA</span>
         </div>
 
@@ -212,11 +251,13 @@ function App() {
           <button className="button button-quiet" type="button" onClick={() => { setLoadingScenarios(true); void loadScenarios() }} disabled={loadingScenarios}>Retry connection</button>
         </section>}
 
-        {failure && <section className={`notice ${failure.code === 'version_conflict' ? 'notice-conflict' : 'notice-error'}`} role="alert">
-          <div><strong>{failure.code === 'version_conflict' ? 'Run version conflict' : failure.code === 'already_committed' ? 'Run already committed' : 'Action needs attention'}</strong>
+        {failure && <section className={`notice ${failure.code === 'version_conflict' || failure.code === 'stale_candidate' ? 'notice-conflict' : 'notice-error'}`} role="alert">
+          <div><strong>{failure.code === 'stale_candidate' ? 'MPC preview is stale' : failure.code === 'version_conflict' ? 'Run version conflict' : failure.code === 'already_committed' ? 'Run already committed' : 'Action needs attention'}</strong>
             <p>{friendlyError(failure)}{failure.correlation_id && <span className="correlation"> Request {failure.correlation_id}</span>}</p>
           </div>
-          {runId && <button className="button button-quiet" type="button" onClick={() => void refreshRun()} disabled={busy !== null}>Refresh state</button>}
+          {failure.code === 'stale_candidate' && run && !committed ?
+            <button className="button button-secondary" type="button" onClick={() => void planRun()} disabled={busy !== null}>{busy === 'plan' ? 'Planning…' : 'Replan MPC'}</button> :
+            runId && <button className="button button-quiet" type="button" onClick={() => void refreshRun()} disabled={busy !== null}>Refresh state</button>}
         </section>}
 
         {notice && <p className="success-message" role="status">{notice}</p>}
@@ -270,15 +311,25 @@ function App() {
                     {busy === 'availability' ? 'Updating…' : unavailableC ? 'Mark available' : 'Mark unavailable'}
                   </button>
                 </div>
+                {!committed && <section className="mpc-planning" aria-labelledby="mpc-title">
+                  <div className="mpc-planning-heading">
+                    <div><h3 id="mpc-title">Deterministic MPC preview</h3><p>Evaluate 32 known synthetic 15-minute intervals (8 hours).</p></div>
+                    <button className="button button-secondary" type="button" onClick={() => void planRun()} disabled={busy !== null}>
+                      {busy === 'plan' ? 'Planning…' : mpcCandidate ? 'Replan MPC' : 'Plan MPC'}
+                    </button>
+                  </div>
+                  <p className="mpc-limit-note">SQLite records only one 15-minute action in this phase; it does not simulate or commit all 32 intervals.</p>
+                  {mpcCandidate && <MpcPlanPreview candidate={mpcCandidate} stale={mpcCandidate.snapshot_version !== run.snapshot_version} />}
+                </section>}
                 <div className="service-check" aria-live="polite">
                   <div className="service-check-icon" aria-hidden="true">{ledger ? ledger.service_feasible ? '✓' : '!' : '…'}</div>
                   <div><span className="service-label">SERVICE CHECK</span><strong>{ledger ? ledger.service_feasible ? 'Feasible for this step' : 'At risk' : 'Awaiting committed step'}</strong><p>{ledger ? 'Recorded by the deterministic dispatch result.' : 'The API records service feasibility when the step is committed.'}</p></div>
                   {ledger && <span className={`service-pill ${ledger.service_feasible ? 'service-good' : 'service-risk'}`}>{ledger.service_feasible ? 'PASS' : 'RISK'}</span>}
                 </div>
                 <div className="commit-row">
-                  <div><span className="service-label">COMMIT</span><p>{committed ? 'This run has used its single step.' : 'Events are accepted before the one-step commit.'}</p></div>
-                  <button className="button button-primary commit-button" type="button" onClick={() => void runCommand('step', () => advanceStep(run.run_id, run.snapshot_version), 'One step committed to the ledger.')} disabled={committed || busy !== null}>
-                    {busy === 'step' ? 'Committing…' : committed ? 'Step committed' : 'Advance one step'}
+                  <div><span className="service-label">COMMIT</span><p>{committed ? 'This run has used its single step.' : mpcCandidate ? 'Commit the MPC preview’s first action only.' : 'Commit one deterministic-baseline step.'}</p></div>
+                  <button className="button button-primary commit-button" type="button" onClick={() => void runCommand('step', () => advanceStep(run.run_id, run.snapshot_version, mpcCandidate?.candidate_id), 'One 15-minute step committed to the ledger.')} disabled={committed || busy !== null}>
+                    {busy === 'step' ? 'Committing…' : committed ? 'Step committed' : mpcCandidate ? 'Commit MPC first action' : 'Commit baseline step'}
                   </button>
                 </div>
               </section>
@@ -327,6 +378,24 @@ function Metric({ label, value, unit, accent }: { label: string; value: string; 
     <div className="metric-value">{value}<small>{unit}</small></div>
     <span className="metric-note">{value === '—' ? 'Run required' : 'Current run total'}</span>
   </article>
+}
+
+function MpcPlanPreview({ candidate, stale }: { candidate: MpcCandidate; stale: boolean }) {
+  const action = candidate.plan.action
+  const mode = action.import_kw > 0 ? 'Import' : action.export_kw > 0 ? 'Export' : 'Hold'
+  const flowKwh = Math.max(action.import_kw, action.export_kw) * 0.25
+  const activePacks = action.packs.filter((pack) => pack.charge_kw > 0 || pack.discharge_kw > 0)
+  return <section className={`mpc-preview ${stale ? 'mpc-preview-stale' : ''}`} aria-label="MPC plan preview">
+    {stale && <p className="mpc-stale-note" role="status">This preview is from version {candidate.snapshot_version}; the run is now at a newer version. Replan before committing.</p>}
+    <div className="mpc-economics">
+      <div className="mpc-first-action"><span>First action · 15 minutes</span><strong>{brl.format(candidate.plan.action_economics.net_margin_brl)}</strong><small>{mode} · {flowKwh.toFixed(2)} kWh AC</small></div>
+      <div className="mpc-horizon"><span>Projected horizon · 32 intervals / 8 hours</span><strong>{brl.format(candidate.plan.horizon_economics.net_margin_brl)}</strong><small>Projection only · not written to the ledger</small></div>
+    </div>
+    <div className="mpc-action-detail"><strong>First action by pack</strong>
+      {activePacks.length ? <ul>{activePacks.map((pack) => <li key={pack.pack_id}>Pack {pack.pack_id}: {pack.charge_kw > 0 ? `charge ${pack.charge_kw.toFixed(2)} kW` : `export ${pack.discharge_kw.toFixed(2)} kW`}</li>)}</ul> : <p>All packs hold for this interval.</p>}
+    </div>
+    <p className="mpc-profile">{candidate.profile_version} · commit applies only this first action.</p>
+  </section>
 }
 
 function PanelHeading({ id, eyebrow, title, suffix }: { id: string; eyebrow: string; title: string; suffix: ReactNode }) {

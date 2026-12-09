@@ -40,12 +40,56 @@ export interface LedgerEntry {
   service_feasible: boolean
 }
 
+export type ExecutionStrategy = 'deterministic-baseline' | 'deterministic-mpc'
+
+export interface MpcEconomics {
+  purchase_cost_brl: number
+  sale_revenue_brl: number
+  export_fees_brl: number
+  synthetic_wear_brl: number
+  net_margin_brl: number
+}
+
+export interface MpcCandidate {
+  candidate_id: string
+  snapshot_version: number
+  input_hash: string
+  profile_version: string
+  strategy: 'deterministic-mpc'
+  plan: {
+    input_version: number
+    input_hash: string
+    action: {
+      packs: { pack_id: string; charge_kw: number; discharge_kw: number }[]
+      import_kw: number
+      export_kw: number
+    }
+    action_economics: MpcEconomics
+    horizon_economics: MpcEconomics
+    reservations: {
+      reservation_id: string
+      pack_id: string
+      due_step: number
+      required_energy_kwh: number
+      energy_at_deadline_kwh: number
+      shortfall_kwh: number
+      feasible: boolean
+    }[]
+    hold_reserves_feasible: boolean
+    solver: string
+    scipy_version: string
+    highs_version: string
+    solver_message: string
+  }
+}
+
 export interface RunSnapshot {
   run_id: string
   scenario_id: string
   scenario_version: string
   created_at: string
   mode: 'baseline'
+  strategy: ExecutionStrategy
   status: 'open' | 'committed'
   snapshot_version: number
   step_hours: number
@@ -64,7 +108,6 @@ export interface TraceEvent {
 }
 
 export interface Report extends RunSnapshot {
-  strategy: string
   units: { energy: string; power: string; margin: string }
   trace_id: string
   trace: TraceEvent[]

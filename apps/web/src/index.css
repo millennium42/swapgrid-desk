@@ -61,6 +61,25 @@ button:focus-visible { outline:3px solid var(--gold); outline-offset:3px; }
 .action-copy h3 { margin:0 0 4px; color:#dfe8e9; font-size:11px; font-weight:600; }
 .action-copy p { margin:0; color:#a3b2b6; font-size:9px; line-height:1.45; }
 .action-block .button { min-height:34px; padding:0 10px; font-size:10px; }
+.mpc-planning { margin-top:15px; padding:14px; border:1px solid #3a555e; border-radius:4px; background:#0d171e; }
+.mpc-planning-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
+.mpc-planning-heading h3 { margin:0 0 4px; color:#e4eeee; font-size:12px; }
+.mpc-planning-heading p { margin:0; color:#b1c0c5; font-size:11px; line-height:1.45; }
+.mpc-planning-heading .button { min-height:34px; padding-inline:11px; font-size:10px; }
+.mpc-limit-note { margin:11px 0 0; color:#d0dcde; font-size:11px; line-height:1.5; }
+.mpc-preview { margin-top:12px; padding-top:12px; border-top:1px solid var(--line-soft); }
+.mpc-stale-note { margin:0 0 10px; padding:9px 10px; border-left:3px solid var(--gold); background:rgba(92,65,21,.22); color:#ffe2ab; font-size:11px; line-height:1.5; }
+.mpc-economics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.mpc-economics > div { min-width:0; display:grid; gap:7px; padding:11px; border:1px solid #34474f; border-radius:4px; background:#101c23; }
+.mpc-economics .mpc-first-action { border-color:rgba(118,224,206,.48); }
+.mpc-economics .mpc-horizon { border-color:rgba(130,186,255,.45); }
+.mpc-economics span { color:#c0cdd1; font-size:11px; line-height:1.4; }
+.mpc-economics strong { color:var(--text); font:600 16px ui-monospace,Consolas,monospace; }
+.mpc-economics small { color:#b4c2c6; font-size:10px; line-height:1.4; }
+.mpc-action-detail { margin-top:11px; color:#d6e2e4; font-size:11px; }
+.mpc-action-detail ul { display:flex; flex-wrap:wrap; gap:5px 14px; margin:7px 0 0; padding-left:17px; color:#c3d0d3; }
+.mpc-action-detail p { margin:7px 0 0; color:#c3d0d3; }
+.mpc-profile { margin:10px 0 0; color:#aebfc4; font:10px/1.45 ui-monospace,Consolas,monospace; overflow-wrap:anywhere; }
 .service-check { display:flex; align-items:center; gap:12px; margin:15px 0 0; padding:13px; border:1px solid #34474f; border-radius:4px; background:#0e181f; }
 .service-check-icon { width:28px; height:28px; flex:0 0 auto; display:grid; place-items:center; border:1px solid #54676d; border-radius:50%; color:var(--gold); font:600 13px ui-monospace,Consolas,monospace; }
 .service-check:has(.service-good) .service-check-icon { color:var(--teal); border-color:rgba(118,224,206,.55); }
@@ -124,6 +143,7 @@ h1 { margin:13px 0 8px; font-size:clamp(31px,3.2vw,44px); font-weight:550; lette
 .state-loading { background:var(--gold); animation:pulse 1.2s ease-in-out infinite; }
 .run-state-label { color:#d6e1e3; font-size:11px; font-weight:600; }
 .version-label { margin-left:5px; padding-left:13px; border-left:1px solid var(--line); color:var(--subtle); font:600 9px ui-monospace,Consolas,monospace; letter-spacing:.8px; }
+.strategy-label { color:#b8c9ce; font:600 10px ui-monospace,Consolas,monospace; letter-spacing:.35px; }
 .run-scope { color:var(--subtle); font:600 9px ui-monospace,Consolas,monospace; letter-spacing:.75px; white-space:nowrap; }
 .run-scope span { padding:0 5px; color:#71868e; }
 .notice { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:16px; padding:14px 16px; border:1px solid; border-radius:4px; }
@@ -206,6 +226,11 @@ h1 { margin-top:11px; font-size:33px; }
 .action-icon { width:27px; height:27px; }
 .action-block .button { grid-column:2; justify-self:start; margin-top:2px; }
 .action-copy h3 { font-size:10px; }
+.mpc-planning { padding:12px; }
+.mpc-planning-heading { align-items:flex-start; flex-direction:column; }
+.mpc-planning-heading .button { width:100%; }
+.mpc-economics { grid-template-columns:minmax(0,1fr); }
+.mpc-action-detail ul { display:grid; gap:5px; }
 .service-check { align-items:flex-start; gap:9px; padding:11px; }
 .service-check-icon { width:25px; height:25px; }
 .service-pill { align-self:center; }

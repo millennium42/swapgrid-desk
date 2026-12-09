@@ -1,4 +1,4 @@
-import type { Scenario, RunSnapshot, TraceEvent, Report } from './types'
+import type { MpcCandidate, Scenario, RunSnapshot, TraceEvent, Report } from './types'
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
 
@@ -96,11 +96,23 @@ export function setPackAvailability(runId: string, expectedVersion: number, avai
   })
 }
 
-export function advanceStep(runId: string, expectedVersion: number) {
+export function planMpc(runId: string) {
+  return request<MpcCandidate>(`/v1/runs/${encodeURIComponent(runId)}/plan`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  })
+}
+
+export function advanceStep(runId: string, expectedVersion: number, candidateId?: string) {
   return request(`/v1/runs/${encodeURIComponent(runId)}/step`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ expected_version: expectedVersion, idempotency_key: key() }),
+    body: JSON.stringify({
+      expected_version: expectedVersion,
+      idempotency_key: key(),
+      ...(candidateId ? { candidate_id: candidateId } : {}),
+    }),
   })
 }
 
