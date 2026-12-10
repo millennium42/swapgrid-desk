@@ -17,6 +17,7 @@
     "test:e2e:advance24": "node e2e/advance24-routing-budgets.mjs",
     "test:e2e:advance25": "node e2e/advance25-release-prep.mjs",
     "test:e2e:advance26": "node e2e/advance26-recorded-replay.mjs",
+    "test:e2e:advance27": "node e2e/advance27-provider-continuity.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

@@ -1,0 +1,130 @@
+{
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "api_origin": "http://127.0.0.1:4191",
+  "readiness_profile": "sqlite",
+  "provider_transport": "in-process local fake; no provider network requests",
+  "cases": {
+    "R01": {
+      "market_and_service_initial_provider": "groq",
+      "failing_market_attempt": "groq 429",
+      "fallback_provider": "cloudflare",
+      "input_hash_preserved": true,
+      "snapshot_version": 0,
+      "saved_round_unchanged": true
+    },
+    "R02": {
+      "late_response_after_timeout": true,
+      "accepted_by_api": false,
+      "fallback_provider": "cloudflare",
+      "saved_decision_unchanged": true,
+      "run_and_trace_unchanged": true
+    },
+    "R03": {
+      "same_session_quota_result": "live_quota_exhausted",
+      "provider_outcomes": {
+        "groq": "previous 429; not called again while unavailable",
+        "cloudflare": "http_503",
+        "gemini": "http_503"
+      },
+      "fallback": "DETERMINISTIC",
+      "reason": "provider_unavailable",
+      "snapshot_and_trace_unchanged": true,
+      "replay_navigated_and_played": true
+    }
+  },
+  "one_step_commit": {
+    "post_requests": 1,
+    "cursor": 1,
+    "snapshot_version": 1,
+    "new_trace_events": 1
+  },
+  "keyboard": {
+    "start_visible": true,
+    "evaluation_round_visible": true,
+    "market_fallback_visible": true,
+    "service_timeout_visible": true,
+    "quota_fallback_visible": true,
+    "deterministic_fallback_visible": true,
+    "new_session_visible": true,
+    "step_visible": true,
+    "replay_skip_link_visible": true,
+    "replay_next_visible": true,
+    "activation": "Tab and Enter"
+  },
+  "viewports": [
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentWidth": 1280,
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "horizontalOverflow": false,
+      "capture_target": "Groq checkpoints and provider fallback results",
+      "scroll_y": 2991
+    },
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentWidth": 1280,
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    },
+    {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    }
+  ],
+  "browser_requests": [
+    "/",
+    "/assets/index-CdbrHeZc.js",
+    "/assets/index-BjIL0MiY.css",
+    "/v1/scenarios",
+    "/favicon.svg",
+    "/v1/runs",
+    "/v1/runs/04cdcca1-fab4-4ebc-b8b9-c34928ed7243",
+    "/v1/runs/04cdcca1-fab4-4ebc-b8b9-c34928ed7243/trace",
+    "/v1/runs/04cdcca1-fab4-4ebc-b8b9-c34928ed7243/evaluation-round",
+    "/v1/runs/04cdcca1-fab4-4ebc-b8b9-c34928ed7243/market-assessment",
+    "/v1/runs/04cdcca1-fab4-4ebc-b8b9-c34928ed7243/service-assessment",
+    "/v1/runs/04cdcca1-fab4-4ebc-b8b9-c34928ed7243/step",
+    "/v1/runs/04cdcca1-fab4-4ebc-b8b9-c34928ed7243/commands/fbaff3e5-d28a-4a8d-bf6e-0ee22b060ad3",
+    "/v1/runs/b5242e54-0c59-4a28-89ff-a6af7b61f14d",
+    "/v1/runs/b5242e54-0c59-4a28-89ff-a6af7b61f14d/trace",
+    "/v1/runs/b5242e54-0c59-4a28-89ff-a6af7b61f14d/evaluation-round",
+    "/v1/runs/b5242e54-0c59-4a28-89ff-a6af7b61f14d/market-assessment",
+    "/replay/",
+    "/replay/replay.js",
+    "/replay/recorded.v1.json"
+  ],
+  "browser_external_requests": [],
+  "page_errors": [],
+  "console_errors": [],
+  "response_failures": []
+}
