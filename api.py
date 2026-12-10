@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import csv
@@ -19,6 +19,7 @@ import sqlite3
 import threading
 from typing import Annotated, Callable, Literal, Union
 from urllib.request import Request as UrlRequest, urlopen
+from urllib.parse import urlsplit
 import uuid
 
 from fastapi import BackgroundTasks, FastAPI, Query, Request
@@ -95,6 +96,68 @@ class ApiError(Exception):
 
 class CommandLeaseLost(Exception):
     pass
+
+
+class SchemaVersionError(RuntimeError):
+    pass
+
+
+class _PostgresRow(dict):
+    """Mapping row with sqlite.Row-compatible integer indexing."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return tuple(self.values())[key]
+        return super().__getitem__(key)
+
+
+class _PostgresCursor:
+    def __init__(self, cursor) -> None:
+        self._cursor = cursor
+
+    @property
+    def rowcount(self) -> int:
+        return self._cursor.rowcount
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        return _PostgresRow(row) if row is not None else None
+
+    def fetchall(self):
+        return [_PostgresRow(row) for row in self._cursor.fetchall()]
+
+
+class _PostgresConnection:
+    """Small DB-API bridge for the existing parameterized SQLite query layer."""
+
+    dialect = "postgres"
+
+    def __init__(self, raw) -> None:
+        self.raw = raw
+
+    def execute(self, statement: str, parameters=()):
+        # Application SQL uses bound `?` placeholders and never interpolates values.
+        return _PostgresCursor(self.raw.execute(statement.replace("?", "%s"), parameters))
+
+    def executemany(self, statement: str, parameters):
+        return _PostgresCursor(self.raw.executemany(statement.replace("?", "%s"), parameters))
+
+    def commit(self) -> None:
+        self.raw.commit()
+
+    def rollback(self) -> None:
+        self.raw.rollback()
+
+    def close(self) -> None:
+        self.raw.close()
+
+
+SCHEMA_VERSION = 3
+POSTGRES_MIGRATIONS = (
+    (1, "001_core_tables"),
+    (2, "002_command_receipts_and_fencing"),
+    (3, "003_candidate_sets_and_session_scope"),
+)
 
 
 class StrictRequest(BaseModel):
@@ -1873,17 +1936,50 @@ def _report_csv(report: dict[str, object]) -> str:
 
 
 class Store:
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    def __init__(self, path: Path | None = None, *, profile: str = "sqlite",
+                 database_url: str | None = None) -> None:
+        normalized = profile.strip().lower()
+        if normalized == "postgresql":
+            normalized = "postgres"
+        if normalized not in {"sqlite", "postgres"}:
+            raise ValueError("APP_PROFILE must be 'sqlite' or 'postgres'.")
+        if normalized == "postgres" and not database_url:
+            raise ValueError("DATABASE_URL is required for APP_PROFILE=postgres.")
+        if normalized == "postgres" and urlsplit(database_url).scheme.lower() not in {"postgres", "postgresql"}:
+            raise ValueError("DATABASE_URL must use the postgres or postgresql scheme.")
+        if normalized == "sqlite" and database_url:
+            raise ValueError("DATABASE_URL requires APP_PROFILE=postgres; storage profiles cannot be mixed.")
+        self.profile = normalized
+        self.database_url = database_url
+        self.path = (path or (Path.home() / ".swapgrid-desk" / "runs.sqlite3")) if normalized == "sqlite" else None
+        self.initialization_error: Exception | None = None
         self._lock = threading.RLock()
         self.instance_id = str(uuid.uuid4())
 
     @contextmanager
     def connection(self):
-        connection = sqlite3.connect(self.path, timeout=5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
+        if self.profile == "sqlite":
+            assert self.path is not None
+            connection = sqlite3.connect(self.path, timeout=5)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 5000")
+            try:
+                yield connection
+            finally:
+                connection.close()
+            return
+
+        import psycopg
+        from psycopg.rows import dict_row
+
+        raw = psycopg.connect(
+            self.database_url,
+            connect_timeout=3,
+            autocommit=True,
+            row_factory=dict_row,
+        )
+        connection = _PostgresConnection(raw)
         try:
             yield connection
         finally:
@@ -1891,14 +1987,19 @@ class Store:
 
     @contextmanager
     def transaction(self):
-        with self._lock, self.connection() as connection:
-            try:
-                connection.execute("BEGIN IMMEDIATE")
-                yield connection
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
+        lock = self._lock if self.profile == "sqlite" else nullcontext()
+        with lock, self.connection() as connection:
+            if self.profile == "sqlite":
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    yield connection
+                    connection.commit()
+                except Exception:
+                    connection.rollback()
+                    raise
+            else:
+                with connection.raw.transaction():
+                    yield connection
 
     def session_for_token(self, token: str | None, now: str) -> tuple[str, str] | None:
         if not token or len(token) > 128:
@@ -1927,8 +2028,29 @@ class Store:
             )
 
     def initialize(self) -> None:
+        self.initialization_error = None
+        try:
+            if self.profile == "postgres":
+                self._initialize_postgres()
+            else:
+                self._initialize_sqlite()
+        except Exception as error:
+            self.initialization_error = error
+            raise
+
+    def _initialize_sqlite(self) -> None:
+        assert self.path is not None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock, self.connection() as connection:
+            has_migrations = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+            ).fetchone()
+            if has_migrations:
+                latest = connection.execute(
+                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
+                ).fetchone()[0]
+                if latest > SCHEMA_VERSION:
+                    raise SchemaVersionError("SQLite schema is newer than this application.")
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(
                 """
@@ -2121,10 +2243,10 @@ class Store:
                     candidate["input_hash"], candidate_ids, candidate_hashes,
                 )
                 connection.execute(
-                    "INSERT OR IGNORE INTO candidate_sets "
+                    "INSERT INTO candidate_sets "
                     "(candidate_set_id, run_id, snapshot_version, input_hash, profile_version, "
                     "candidate_ids_json, candidate_set_hash, omissions_json, status, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?) ON CONFLICT DO NOTHING",
                     (set_id, candidate["run_id"], candidate["snapshot_version"],
                      candidate["input_hash"], candidate["profile_version"],
                      _json(candidate_ids), set_hash, candidate["status"], candidate["created_at"]),
@@ -2143,29 +2265,314 @@ class Store:
             connection.execute(
                 "UPDATE decision_quotes SET status = 'invalidated' WHERE status = 'issued'"
             )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+            )
+            migration_time = datetime.now(timezone.utc).isoformat()
+            for version, name in POSTGRES_MIGRATIONS:
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                    (version, name, migration_time),
+                )
             connection.commit()
 
-    def ready(self) -> bool:
+    def _initialize_postgres(self) -> None:
         with self.connection() as connection:
-            for table in (
-                "runs", "commands", "trace", "candidate_sets", "candidates",
-                "decision_quotes", "session_credentials",
-            ):
-                connection.execute(f"SELECT 1 FROM {table} LIMIT 0")
-            command_columns = {
-                row["name"] for row in connection.execute("PRAGMA table_info(commands)")
+            # The advisory lock serializes migrations across concurrently starting API processes.
+            with connection.raw.transaction():
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                    "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+                )
+                connection.execute("SELECT pg_advisory_xact_lock(?)", (814038821,))
+                existing = connection.execute(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                ).fetchall()
+                applied = {int(row["version"]) for row in existing}
+                if applied and max(applied) > SCHEMA_VERSION:
+                    raise SchemaVersionError("PostgreSQL schema is newer than this application.")
+
+                for version, name in POSTGRES_MIGRATIONS:
+                    if version in applied:
+                        continue
+                    if version == 1:
+                        self._postgres_migration_1(connection)
+                    elif version == 2:
+                        self._postgres_migration_2(connection)
+                    elif version == 3:
+                        self._postgres_migration_3(connection)
+                    connection.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                        (version, name, datetime.now(timezone.utc).isoformat()),
+                    )
+
+    @staticmethod
+    def _postgres_migration_1(connection) -> None:
+        statements = """
+        CREATE TABLE IF NOT EXISTS runs (
+            run_id TEXT PRIMARY KEY,
+            scenario_id TEXT NOT NULL,
+            scenario_version TEXT NOT NULL,
+            snapshot_version INTEGER NOT NULL,
+            state_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            session_id TEXT
+        );
+        CREATE TABLE IF NOT EXISTS session_credentials (
+            session_id TEXT PRIMARY KEY,
+            credential_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS commands (
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            idempotency_key TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            status_code INTEGER NOT NULL,
+            response_json TEXT NOT NULL,
+            command_id TEXT,
+            expected_version INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'applied',
+            attempt INTEGER NOT NULL DEFAULT 0,
+            lease_until TEXT,
+            fencing_token INTEGER NOT NULL DEFAULT 0,
+            worker_id TEXT,
+            request_json TEXT NOT NULL DEFAULT '{}',
+            receipt_json TEXT,
+            last_error_json TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            PRIMARY KEY (run_id, idempotency_key)
+        );
+        CREATE TABLE IF NOT EXISTS trace (
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            seq INTEGER NOT NULL,
+            event_json TEXT NOT NULL,
+            PRIMARY KEY (run_id, seq)
+        );
+        CREATE TABLE IF NOT EXISTS candidate_sets (
+            candidate_set_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            snapshot_version INTEGER NOT NULL,
+            input_hash TEXT NOT NULL,
+            profile_version TEXT NOT NULL,
+            candidate_ids_json TEXT NOT NULL,
+            candidate_set_hash TEXT NOT NULL,
+            omissions_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('valid', 'invalidated', 'consumed')),
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS candidates (
+            candidate_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            candidate_set_id TEXT REFERENCES candidate_sets(candidate_set_id),
+            snapshot_version INTEGER NOT NULL,
+            input_hash TEXT NOT NULL,
+            profile_version TEXT NOT NULL,
+            candidate_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('valid', 'invalidated', 'consumed')),
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS decision_quotes (
+            decision_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            snapshot_version INTEGER NOT NULL,
+            cursor INTEGER NOT NULL,
+            input_hash TEXT NOT NULL,
+            candidate_set_id TEXT REFERENCES candidate_sets(candidate_set_id),
+            candidate_set_hash TEXT NOT NULL,
+            candidate_hash TEXT NOT NULL,
+            candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
+            status TEXT NOT NULL CHECK (status IN ('issued', 'committed', 'invalidated')),
+            step_idempotency_key TEXT,
+            response_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(run_id, snapshot_version, cursor, candidate_set_hash)
+        );
+        CREATE INDEX IF NOT EXISTS session_credentials_expiration ON session_credentials(expires_at);
+        CREATE INDEX IF NOT EXISTS candidate_sets_for_run ON candidate_sets(run_id, snapshot_version);
+        CREATE INDEX IF NOT EXISTS candidates_for_run ON candidates(run_id, snapshot_version);
+        CREATE INDEX IF NOT EXISTS decision_quotes_for_run ON decision_quotes(run_id, snapshot_version, cursor, status);
+        """
+        for statement in statements.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+
+    def _postgres_migration_2(self, connection) -> None:
+        command_additions = {
+            "command_id": "TEXT",
+            "expected_version": "INTEGER NOT NULL DEFAULT 0",
+            "status": "TEXT NOT NULL DEFAULT 'applied'",
+            "attempt": "INTEGER NOT NULL DEFAULT 0",
+            "lease_until": "TEXT",
+            "fencing_token": "INTEGER NOT NULL DEFAULT 0",
+            "worker_id": "TEXT",
+            "request_json": "TEXT NOT NULL DEFAULT '{}'",
+            "receipt_json": "TEXT",
+            "last_error_json": "TEXT",
+            "created_at": "TEXT",
+            "updated_at": "TEXT",
+        }
+        for name, definition in command_additions.items():
+            connection.execute(
+                f"ALTER TABLE commands ADD COLUMN IF NOT EXISTS {name} {definition}"
+            )
+        migration_time = datetime.now(timezone.utc).isoformat()
+        command_rows = connection.execute(
+            "SELECT * FROM commands WHERE command_id IS NULL OR created_at IS NULL "
+            "OR updated_at IS NULL OR (status = 'applied' AND receipt_json IS NULL)"
+        ).fetchall()
+        for command in command_rows:
+            command_id = command["command_id"] or str(uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"swapgrid-command:{command['run_id']}:{command['operation']}:{command['idempotency_key']}",
+            ))
+            response = json.loads(command["response_json"])
+            response_version = response.get("snapshot_version") if isinstance(response, dict) else None
+            expected_version = command["expected_version"]
+            if expected_version == 0 and isinstance(response_version, int) and response_version > 0:
+                expected_version = response_version - 1
+            receipt_json = command["receipt_json"]
+            if receipt_json is None and command["status"] == "applied":
+                receipt_json = command["response_json"]
+            created_at = command["created_at"] or migration_time
+            updated_at = command["updated_at"] or created_at
+            connection.execute(
+                "UPDATE commands SET command_id = ?, expected_version = ?, request_json = ?, "
+                "receipt_json = ?, created_at = ?, updated_at = ?, attempt = CASE WHEN attempt = 0 "
+                "AND status = 'applied' THEN 1 ELSE attempt END WHERE run_id = ? AND idempotency_key = ?",
+                (command_id, expected_version, command["request_json"] or "{}", receipt_json,
+                 created_at, updated_at, command["run_id"], command["idempotency_key"]),
+            )
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS commands_by_id ON commands(command_id)")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS commands_for_run_status ON commands(run_id, status, updated_at)"
+        )
+
+    def _postgres_migration_3(self, connection) -> None:
+        connection.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS session_id TEXT")
+        connection.execute(
+            "ALTER TABLE candidates ADD COLUMN IF NOT EXISTS candidate_set_id TEXT "
+            "REFERENCES candidate_sets(candidate_set_id)"
+        )
+        connection.execute(
+            "ALTER TABLE decision_quotes ADD COLUMN IF NOT EXISTS candidate_set_id TEXT "
+            "REFERENCES candidate_sets(candidate_set_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS runs_for_session_created ON runs(session_id, created_at DESC)"
+        )
+        legacy_candidates = connection.execute(
+            "SELECT candidate_id, run_id, snapshot_version, input_hash, profile_version, "
+            "candidate_json, status, created_at FROM candidates WHERE candidate_set_id IS NULL"
+        ).fetchall()
+        for candidate in legacy_candidates:
+            set_id = str(uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"swapgrid-candidate-set:{candidate['run_id']}:{candidate['candidate_id']}",
+            ))
+            candidate_ids = [candidate["candidate_id"]]
+            candidate_hashes = {
+                candidate["candidate_id"]: _candidate_digest(candidate["candidate_json"]),
             }
-            if not {
-                "command_id", "expected_version", "status", "attempt", "lease_until",
-                "fencing_token", "request_json", "receipt_json", "created_at", "updated_at",
-            }.issubset(command_columns):
-                return False
-            run_columns = {
-                row["name"] for row in connection.execute("PRAGMA table_info(runs)")
-            }
-            if "session_id" not in run_columns:
-                return False
-            return True
+            set_hash = _decision_candidate_set_hash(
+                set_id, int(candidate["snapshot_version"]),
+                candidate["input_hash"], candidate_ids, candidate_hashes,
+            )
+            connection.execute(
+                "INSERT INTO candidate_sets "
+                "(candidate_set_id, run_id, snapshot_version, input_hash, profile_version, "
+                "candidate_ids_json, candidate_set_hash, omissions_json, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?) ON CONFLICT DO NOTHING",
+                (set_id, candidate["run_id"], candidate["snapshot_version"],
+                 candidate["input_hash"], candidate["profile_version"],
+                 _json(candidate_ids), set_hash, candidate["status"], candidate["created_at"]),
+            )
+            connection.execute(
+                "UPDATE candidates SET candidate_set_id = ? WHERE candidate_id = ?",
+                (set_id, candidate["candidate_id"]),
+            )
+        connection.execute(
+            "UPDATE decision_quotes SET candidate_set_id = "
+            "(SELECT candidate_set_id FROM candidates "
+            " WHERE candidates.candidate_id = decision_quotes.candidate_id) "
+            "WHERE candidate_set_id IS NULL"
+        )
+        connection.execute(
+            "UPDATE decision_quotes SET status = 'invalidated' WHERE status = 'issued'"
+        )
+
+    def readiness_info(self) -> dict[str, object] | None:
+        if self.initialization_error is not None:
+            try:
+                self.initialize()
+            except Exception:
+                return None
+        try:
+            with self.connection() as connection:
+                if self.profile == "postgres":
+                    version_num = int(connection.execute("SHOW server_version_num").fetchone()[0])
+                    if version_num < 140000:
+                        return None
+                    database_version = str(connection.execute("SHOW server_version").fetchone()[0])
+                else:
+                    database_version = str(connection.execute("SELECT sqlite_version()").fetchone()[0])
+                    try:
+                        sqlite_version = tuple(int(part) for part in database_version.split(".")[:3])
+                    except ValueError:
+                        return None
+                    if sqlite_version < (3, 24, 0):
+                        return None
+
+                versions = {
+                    int(row["version"])
+                    for row in connection.execute("SELECT version FROM schema_migrations").fetchall()
+                }
+                if versions != set(range(1, SCHEMA_VERSION + 1)):
+                    return None
+                for table in (
+                    "runs", "commands", "trace", "candidate_sets", "candidates",
+                    "decision_quotes", "session_credentials",
+                ):
+                    connection.execute(f"SELECT 1 FROM {table} LIMIT 0")
+
+                if self.profile == "postgres":
+                    columns = lambda table: {
+                        row["column_name"] for row in connection.execute(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema = current_schema() AND table_name = ?",
+                            (table,),
+                        ).fetchall()
+                    }
+                else:
+                    columns = lambda table: {
+                        row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+                    }
+                command_columns = columns("commands")
+                if not {
+                    "command_id", "expected_version", "status", "attempt", "lease_until",
+                    "fencing_token", "request_json", "receipt_json", "created_at", "updated_at",
+                }.issubset(command_columns):
+                    return None
+                if "session_id" not in columns("runs"):
+                    return None
+                if "candidate_set_id" not in columns("candidates"):
+                    return None
+                if "candidate_set_id" not in columns("decision_quotes"):
+                    return None
+                return {
+                    "status": "ready",
+                    "profile": self.profile,
+                    "database_version": database_version,
+                    "schema_version": SCHEMA_VERSION,
+                }
+        except Exception:
+            return None
+
+    def ready(self) -> bool:
+        return self.readiness_info() is not None
 
     def enqueue_command(self, run_id: str, operation: str, idempotency_key: str,
                         expected_version: int, request_data: dict[str, object]) -> tuple[sqlite3.Row, bool]:
@@ -2174,32 +2581,28 @@ class Store:
         now = datetime.now(timezone.utc).isoformat()
         with self.transaction() as connection:
             _row_or_404(connection, run_id)
-            existing = connection.execute(
-                "SELECT * FROM commands WHERE run_id = ? AND idempotency_key = ?",
-                (run_id, idempotency_key),
-            ).fetchone()
-            if existing is not None:
-                if existing["operation"] != operation or existing["request_hash"] != request_hash:
-                    raise ApiError(
-                        409, "idempotency_conflict",
-                        "Idempotency key was already used for a different request.",
-                    )
-                return existing, False
             command_id = str(uuid.uuid4())
             accepted = {"command_id": command_id, "run_id": run_id, "status": "pending"}
             connection.execute(
                 "INSERT INTO commands (run_id, idempotency_key, operation, request_hash, status_code, "
                 "response_json, command_id, expected_version, status, attempt, lease_until, fencing_token, "
                 "worker_id, request_json, receipt_json, last_error_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 202, ?, ?, ?, 'pending', 0, NULL, 0, NULL, ?, NULL, NULL, ?, ?)",
+                "VALUES (?, ?, ?, ?, 202, ?, ?, ?, 'pending', 0, NULL, 0, NULL, ?, NULL, NULL, ?, ?) "
+                "ON CONFLICT(run_id, idempotency_key) DO NOTHING",
                 (run_id, idempotency_key, operation, request_hash, _json(accepted), command_id,
                  expected_version, request_json, now, now),
             )
             row = connection.execute(
-                "SELECT * FROM commands WHERE command_id = ?", (command_id,)
+                "SELECT * FROM commands WHERE run_id = ? AND idempotency_key = ?",
+                (run_id, idempotency_key),
             ).fetchone()
             assert row is not None
-            return row, True
+            if row["operation"] != operation or row["request_hash"] != request_hash:
+                raise ApiError(
+                    409, "idempotency_conflict",
+                    "Idempotency key was already used for a different request.",
+                )
+            return row, row["command_id"] == command_id
 
     def command_for_run(self, run_id: str, command_id: str) -> sqlite3.Row | None:
         with self.connection() as connection:
@@ -2213,22 +2616,17 @@ class Store:
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         with self.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM commands WHERE command_id = ?", (command_id,)
-            ).fetchone()
-            if row is None or row["status"] in {"applied", "rejected"}:
-                return None
-            if row["status"] == "running" and row["lease_until"] and row["lease_until"] > now:
-                return None
-            attempt = int(row["attempt"]) + 1
-            fencing_token = int(row["fencing_token"]) + 1
             lease_until = (now_dt + timedelta(seconds=COMMAND_LEASE_SECONDS)).isoformat()
-            connection.execute(
-                "UPDATE commands SET status = 'running', attempt = ?, fencing_token = ?, "
-                "lease_until = ?, worker_id = ?, last_error_json = NULL, updated_at = ? "
-                "WHERE command_id = ?",
-                (attempt, fencing_token, lease_until, self.instance_id, now, command_id),
+            changed = connection.execute(
+                "UPDATE commands SET status = 'running', attempt = attempt + 1, "
+                "fencing_token = fencing_token + 1, lease_until = ?, worker_id = ?, "
+                "last_error_json = NULL, updated_at = ? WHERE command_id = ? "
+                "AND status NOT IN ('applied', 'rejected') "
+                "AND (status != 'running' OR lease_until IS NULL OR lease_until <= ?)",
+                (lease_until, self.instance_id, now, command_id, now),
             )
+            if changed.rowcount != 1:
+                return None
             return connection.execute(
                 "SELECT * FROM commands WHERE command_id = ?", (command_id,)
             ).fetchone()
@@ -2237,11 +2635,13 @@ class Store:
                               error: ApiError) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         with self.transaction() as connection:
-            row = connection.execute(
+            statement = (
                 "SELECT run_id FROM commands WHERE command_id = ? AND status = 'running' "
-                "AND fencing_token = ? AND lease_until > ?",
-                (command_id, fencing_token, now),
-            ).fetchone()
+                "AND fencing_token = ? AND lease_until > ?"
+            )
+            if getattr(connection, "dialect", "sqlite") == "postgres":
+                statement += " FOR UPDATE"
+            row = connection.execute(statement, (command_id, fencing_token, now)).fetchone()
             if row is None:
                 return False
             receipt = {
@@ -2251,13 +2651,13 @@ class Store:
                 "correlation_id": command_id,
             }
             encoded = _json(receipt)
-            connection.execute(
+            changed = connection.execute(
                 "UPDATE commands SET status = 'rejected', status_code = ?, response_json = ?, "
                 "receipt_json = ?, lease_until = NULL, worker_id = NULL, last_error_json = NULL, updated_at = ? "
                 "WHERE command_id = ? AND fencing_token = ? AND status = 'running' AND lease_until > ?",
                 (error.status, encoded, encoded, now, command_id, fencing_token, now),
-            )
-            return True
+            ).rowcount
+            return changed == 1
 
     def mark_command_retry(self, command_id: str, fencing_token: int,
                            message: str = "Command processing was interrupted; retry is safe.") -> bool:
@@ -2280,6 +2680,8 @@ class Store:
 
 def _trace(connection: sqlite3.Connection, run_id: str, kind: str,
            version: int, details: dict[str, object]) -> dict[str, object]:
+    # PostgreSQL serializes sequence allocation on the owning run row.
+    _row_or_404(connection, run_id, for_update=True)
     seq = connection.execute(
         "SELECT COALESCE(MAX(seq), 0) + 1 FROM trace WHERE run_id = ?", (run_id,)
     ).fetchone()[0]
@@ -2297,8 +2699,12 @@ def _trace(connection: sqlite3.Connection, run_id: str, kind: str,
     return item
 
 
-def _row_or_404(connection: sqlite3.Connection, run_id: str) -> sqlite3.Row:
-    row = connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+def _row_or_404(connection: sqlite3.Connection, run_id: str,
+                *, for_update: bool = False) -> sqlite3.Row:
+    statement = "SELECT * FROM runs WHERE run_id = ?"
+    if for_update and getattr(connection, "dialect", "sqlite") == "postgres":
+        statement += " FOR UPDATE"
+    row = connection.execute(statement, (run_id,)).fetchone()
     if row is None:
         raise ApiError(404, "run_not_found", "Run not found.")
     return row
@@ -2361,11 +2767,13 @@ def _command_needs_worker(row: sqlite3.Row) -> bool:
 def _assert_command_lease(connection: sqlite3.Connection, command_id: str,
                            fencing_token: int) -> None:
     now = datetime.now(timezone.utc).isoformat()
-    row = connection.execute(
+    statement = (
         "SELECT 1 FROM commands WHERE command_id = ? AND status = 'running' "
-        "AND fencing_token = ? AND lease_until > ?",
-        (command_id, fencing_token, now),
-    ).fetchone()
+        "AND fencing_token = ? AND lease_until > ?"
+    )
+    if getattr(connection, "dialect", "sqlite") == "postgres":
+        statement += " FOR UPDATE"
+    row = connection.execute(statement, (command_id, fencing_token, now)).fetchone()
     if row is None:
         raise CommandLeaseLost()
 
@@ -2400,15 +2808,34 @@ def _error_response(request: Request, status: int, code: str, message: str,
 
 def create_app(db_path: Path | None = None,
                market_completion: MarketCompletion | None = None,
-               service_completion: MarketCompletion | None = None) -> FastAPI:
+               service_completion: MarketCompletion | None = None, *,
+               app_profile: str | None = None,
+               database_url: str | None = None) -> FastAPI:
+    if db_path is not None and app_profile is None and database_url is None:
+        profile = "sqlite"
+        configured_database_url = None
+    else:
+        profile = (app_profile or os.environ.get("APP_PROFILE", "sqlite")).strip().lower()
+        configured_database_url = (
+            database_url if database_url is not None else os.environ.get("DATABASE_URL")
+        )
     path = db_path or (Path.home() / ".swapgrid-desk" / "runs.sqlite3")
-    store = Store(path)
+    store = Store(
+        path if profile in {"sqlite", ""} else None,
+        profile=profile or "sqlite",
+        database_url=configured_database_url,
+    )
     complete_market = market_completion if market_completion is not None else _groq_market_completion
     complete_service = service_completion if service_completion is not None else _groq_service_completion
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        store.initialize()
+        try:
+            store.initialize()
+        except Exception:
+            # Keep health/readiness available during a database outage or an incompatible schema.
+            # Data operations still use only the configured database and fail closed.
+            pass
         yield
 
     app = FastAPI(title="SwapGrid Desk Local API", docs_url=None, redoc_url=None,
@@ -2425,6 +2852,12 @@ def create_app(db_path: Path | None = None,
             return _error_response(request, 403, "loopback_only", "This API accepts loopback requests only.")
         if request.method == "OPTIONS":
             return await call_next(request)
+        if (store.initialization_error is not None
+                and request.url.path not in {"/healthz", "/readyz"}):
+            return _error_response(
+                request, 503, "storage_unavailable",
+                "Run storage is unavailable or has an incompatible schema.", True,
+            )
 
         new_session = False
         session_token: str | None = None
@@ -2499,7 +2932,14 @@ def create_app(db_path: Path | None = None,
 
     @app.exception_handler(sqlite3.Error)
     async def database_error_handler(request: Request, _: sqlite3.Error):
-        return _error_response(request, 503, "storage_unavailable", "Local run storage is unavailable.", True)
+        return _error_response(request, 503, "storage_unavailable", "Run storage is unavailable.", True)
+
+    try:
+        import psycopg
+    except ImportError:
+        psycopg = None
+    if psycopg is not None:
+        app.add_exception_handler(psycopg.Error, database_error_handler)
 
     @app.exception_handler(Exception)
     async def internal_error_handler(request: Request, _: Exception):
@@ -2511,9 +2951,10 @@ def create_app(db_path: Path | None = None,
 
     @app.get("/readyz")
     def readyz():
-        if not store.ready():
-            raise ApiError(503, "not_ready", "Local run storage is unavailable.", True)
-        return {"status": "ready"}
+        readiness = store.readiness_info()
+        if readiness is None:
+            raise ApiError(503, "not_ready", "Run storage is unavailable or has an incompatible schema.", True)
+        return readiness
 
     @app.get("/v1/scenarios")
     def scenarios():
@@ -3416,7 +3857,7 @@ def create_app(db_path: Path | None = None,
             if cached:
                 status, response = cached
             else:
-                row = _row_or_404(connection, run_key)
+                row = _row_or_404(connection, run_key, for_update=True)
                 state = json.loads(row["state_json"])
                 current = row["snapshot_version"]
                 if body.expected_version != current:
@@ -3537,7 +3978,7 @@ def create_app(db_path: Path | None = None,
             if cached:
                 status, response = cached
             else:
-                row = _row_or_404(connection, run_key)
+                row = _row_or_404(connection, run_key, for_update=True)
                 state = json.loads(row["state_json"])
                 current = row["snapshot_version"]
                 if body.expected_version != current:

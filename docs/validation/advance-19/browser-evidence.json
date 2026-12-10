@@ -1,0 +1,60 @@
+{
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "app_url": "http://127.0.0.1:5173",
+  "api_url": "http://127.0.0.1:8000",
+  "run_id": "bf66c9b5-d32b-4db7-a907-8c97c1e27963",
+  "storage": {
+    "status": "ready",
+    "profile": "postgres",
+    "database_version": "17.11",
+    "schema_version": 3
+  },
+  "desktop": {
+    "viewport": {
+      "width": 1280,
+      "height": 720
+    },
+    "documentWidth": 1280,
+    "bodyWidth": 1280,
+    "horizontalOverflow": false
+  },
+  "mobile": {
+    "viewport": {
+      "width": 360,
+      "height": 800
+    },
+    "documentWidth": 360,
+    "bodyWidth": 360,
+    "horizontalOverflow": false
+  },
+  "keyboard": {
+    "initial_action_focus_visible": true,
+    "initial_focus_outline": "solid",
+    "step_action_focus_visible": true,
+    "recovery_action_focus_visible": true,
+    "step_focus_restored_after_recovery": true,
+    "event_action_focus_visible": true,
+    "activation": "Enter"
+  },
+  "interruption_retry": {
+    "first_post_response_dropped_after_persisted_commit": true,
+    "first_http_status": 202,
+    "second_http_status": 200,
+    "same_command_id": true,
+    "same_idempotency_key": true,
+    "same_receipt": true,
+    "cursor_after_retry": 1,
+    "ledger_rows_after_retry": 1
+  },
+  "event": {
+    "type": "reservation.created",
+    "snapshot_version_after_event": 2,
+    "ledger_rows_after_event": 1,
+    "reservation_visible": true
+  },
+  "session_isolation": {
+    "fresh_session_run_status": 404
+  },
+  "uncaught_page_errors": []
+}

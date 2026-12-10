@@ -1,0 +1,28 @@
+{
+  "profile": "postgres",
+  "database_version": "17.11",
+  "schema_version": 3,
+  "r09": {
+    "ready_before_stop": 200,
+    "ready_during_database_outage": 503,
+    "ready_after_database_restart": 200,
+    "in_memory_fallback_observed": false
+  },
+  "r11": {
+    "run_id": "c6c28046-fb6d-4587-b31b-bfbfe2d7ffeb",
+    "command_id": "3f6521e5-0b95-455c-bdf3-e57a30d5d546",
+    "snapshot_version": 2,
+    "cursor": 1,
+    "ledger_rows": 1,
+    "trace_sequences": [
+      1,
+      2,
+      3
+    ],
+    "same_receipt_after_restart": true,
+    "same_run_after_restart": true,
+    "same_report_after_restart": true,
+    "repeated_step_command_id": "3f6521e5-0b95-455c-bdf3-e57a30d5d546"
+  },
+  "observed_at": "2026-12-10T15:45:26.968505+00:00"
+}

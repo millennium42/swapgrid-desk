@@ -75,6 +75,14 @@ class ApiContractTest(unittest.TestCase):
         self.client.__exit__(None, None, None)
         self.temp_dir.cleanup()
 
+    def test_storage_profile_rejects_missing_or_mixed_database_configuration(self) -> None:
+        with self.assertRaises(ValueError):
+            Store(profile="postgres")
+        with self.assertRaises(ValueError):
+            Store(profile="postgres", database_url="sqlite:///runs.sqlite3")
+        with self.assertRaises(ValueError):
+            Store(profile="sqlite", database_url="postgresql://localhost/swapgrid")
+
     def create_run(self) -> str:
         response = self.client.post(
             "/v1/runs", json={"scenario_id": "appendix-a", "version": "2.0"}
@@ -557,7 +565,11 @@ class ApiContractTest(unittest.TestCase):
 
     def test_health_scenario_and_run_contract(self) -> None:
         self.assertEqual(self.client.get("/healthz").json(), {"status": "ok"})
-        self.assertEqual(self.client.get("/readyz").json(), {"status": "ready"})
+        readiness = self.client.get("/readyz").json()
+        self.assertEqual(readiness["status"], "ready")
+        self.assertEqual(readiness["profile"], "sqlite")
+        self.assertGreaterEqual(readiness["schema_version"], 3)
+        self.assertTrue(readiness["database_version"])
         scenario = self.client.get("/v1/scenarios").json()["items"][0]
         self.assertEqual((scenario["id"], scenario["version"]), ("appendix-a", "2.0"))
         self.assertEqual(scenario["replay_intervals"], 96)

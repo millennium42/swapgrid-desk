@@ -1116,7 +1116,7 @@ function App() {
       </main>
 
       <footer className="footer">
-        <span><span className="footer-dot" />LOCAL API · SQLITE-BACKED RUNS</span>
+        <span><span className="footer-dot" />LOCAL API · PERSISTED RUNS</span>
         <span>ILLUSTRATIVE VALUES · NO LIVE CONTROL</span>
       </footer>
     </div>
