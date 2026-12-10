@@ -5,6 +5,86 @@ from scenarios import appendix_a
 
 
 class AppendixATest(unittest.TestCase):
+    def test_swap_fulfillment_replaces_stock_and_quarantines_return(self) -> None:
+        sim = appendix_a()
+        preview = sim.preview()
+        energy_before = sum(pack.energy_kwh for pack in sim.packs.values())
+
+        entry = sim.fulfill_swap("swap-a", "A", "return-swap-a", 1.5)
+
+        self.assertEqual(entry.version, 1)
+        self.assertEqual(entry.delivered_energy_kwh, 4.40)
+        self.assertEqual(entry.returned_energy_kwh, 1.5)
+        self.assertNotIn("A", sim.packs)
+        self.assertEqual(set(sim.packs), {"B", "C", "return-swap-a"})
+        self.assertEqual(sim.reservations, [])
+        returned = sim.packs["return-swap-a"]
+        self.assertEqual(returned.family, "X")
+        self.assertFalse(returned.available)
+        self.assertTrue(returned.quarantined)
+        self.assertAlmostEqual(
+            sum(pack.energy_kwh for pack in sim.packs.values()),
+            energy_before - entry.delivered_energy_kwh + entry.returned_energy_kwh,
+        )
+        self.assertEqual([item.pack_id for item in sim.preview().allocations], ["B", "C"])
+        self.assertEqual(sim.ledger, [])
+        with self.assertRaises(StalePreview):
+            sim.commit(preview)
+        with self.assertRaisesRegex(ValueError, "inspection"):
+            sim.set_pack_available("return-swap-a", True)
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            sim.set_pack_available("B", "false")
+        self.assertFalse(sim.packs["return-swap-a"].available)
+        self.assertTrue(sim.packs["B"].available)
+        self.assertEqual(sim.version, 1)
+
+    def test_swap_rejects_wrong_family_energy_and_duplicate_return_atomically(self) -> None:
+        sim = appendix_a()
+        before = (dict(sim.packs), list(sim.reservations), sim.version)
+        with self.assertRaisesRegex(ValueError, "compatible"):
+            sim.fulfill_swap("swap-a", "C", "return-swap-a", 1.5)
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            sim.fulfill_swap("swap-a", "A", "B", 1.5)
+        self.assertEqual((sim.packs, sim.reservations, sim.version), before)
+
+        undercharged = Simulation(
+            packs=(Pack("A", "X", 4.0, 3.9, 2.0),),
+            reservations=(Reservation("swap-a", "X", "17:30", 4.25, "A"),),
+        )
+        undercharged_before = (
+            dict(undercharged.packs), list(undercharged.reservations), undercharged.version,
+        )
+        with self.assertRaisesRegex(ValueError, "energy"):
+            undercharged.fulfill_swap("swap-a", "A", "return-swap-a", 1.5)
+        self.assertEqual(
+            (undercharged.packs, undercharged.reservations, undercharged.version),
+            undercharged_before,
+        )
+
+    def test_swap_preserves_the_24_pack_limit_without_false_rejection(self) -> None:
+        packs = (Pack("A", "X", 1.0, 0.0, 1.0),) + tuple(
+            Pack(f"P-{index}", "X", 1.0, 0.0, 1.0) for index in range(1, 24)
+        )
+        sim = Simulation(
+            packs=packs,
+            reservations=(Reservation("swap-a", "X", "17:30", 1.0, "A"),),
+        )
+        sim.fulfill_swap("swap-a", "A", "return-swap-a", 0.5)
+        self.assertEqual(len(sim.packs), 24)
+
+    def test_swap_history_prevents_reservation_and_pack_identity_reuse(self) -> None:
+        sim = appendix_a()
+        sim.fulfill_swap("swap-a", "A", "return-swap-a", 1.5)
+        with self.assertRaisesRegex(ValueError, "duplicate reservation"):
+            sim.add_reservation(Reservation("swap-a", "X", "17:30", 4.25))
+        sim.add_reservation(Reservation("swap-b", "X", "17:30", 4.0, "B"))
+        before = (dict(sim.packs), list(sim.reservations), sim.version, list(sim.swap_ledger))
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            sim.fulfill_swap("swap-b", "B", "A", 1.0)
+        self.assertEqual(
+            (sim.packs, sim.reservations, sim.version, sim.swap_ledger), before,
+        )
+
     def test_reservation_replans_and_commits_once(self) -> None:
         sim = appendix_a()
         first = sim.preview()

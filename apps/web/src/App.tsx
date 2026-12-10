@@ -3,6 +3,7 @@ import {
   addExampleReservation,
   advanceStep,
   ApiFailure,
+  completeExampleSwap,
   createRun,
   getReport,
   getRun,
@@ -42,11 +43,25 @@ function traceSummary(item: TraceEvent) {
     const payload = (details.payload ?? {}) as Record<string, unknown>
     return `Pack ${String(payload.pack_id)} marked ${payload.available === false ? 'unavailable' : 'available'}.`
   }
+  if (item.type === 'swap.fulfilled') {
+    const payload = (details.payload ?? {}) as Record<string, unknown>
+    return `${String(payload.reservation_id)} · family ${String(payload.family)} · Pack ${String(payload.delivered_pack_id)} delivered with ${energy(Number(payload.delivered_energy_kwh))} kWh; ${String(payload.returned_pack_id)} returned with ${energy(Number(payload.returned_energy_kwh))} kWh and quarantined for inspection.`
+  }
   if (item.type === 'step.committed') {
     const virtualTime = details.virtual_time ? `${String(details.virtual_time)} · ` : ''
     return `${virtualTime}${String(details.mode)} · ${energy(Number(details.import_kwh ?? 0))} kWh imported · ${energy(Number(details.export_kwh ?? 0))} kWh exported · ${brl.format(Number(details.margin_brl ?? 0))} margin.`
   }
   return item.type
+}
+
+function canCompleteSwap(reservation: Reservation, packs: Pack[], profile: TariffProfile | undefined, cursor: number) {
+  const pack = packs.find((item) => item.id === reservation.pack_id)
+  if (!profile) return false
+  const start = new Date(profile.start_at)
+  const startMinutes = start.getUTCHours() * 60 + start.getUTCMinutes()
+  const [dueHour, dueMinute] = reservation.due_at.split(':').map(Number)
+  const deadlineCursor = ((dueHour * 60 + dueMinute - startMinutes + 1440) % 1440) / profile.interval_minutes
+  return Boolean(Number.isInteger(deadlineCursor) && cursor <= deadlineCursor && pack && pack.available && !pack.quarantined && pack.family === reservation.family && pack.energy_kwh >= reservation.min_energy_kwh)
 }
 
 function App() {
@@ -57,7 +72,7 @@ function App() {
   const [run, setRun] = useState<RunSnapshot | null>(null)
   const [mpcCandidate, setMpcCandidate] = useState<MpcCandidate | null>(null)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'step' | 'plan' | 'refresh' | 'report' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
   const [dispatchMode, setDispatchMode] = useState<'baseline' | 'mpc'>('baseline')
@@ -72,6 +87,7 @@ function App() {
   const replayLoopRef = useRef(false)
   const playbackDelayRef = useRef<{ id: number; resolve: () => void } | null>(null)
   const focusRestoreRef = useRef<HTMLElement | null>(null)
+  const swapLedgerSectionRef = useRef<HTMLElement | null>(null)
 
   function rememberKeyboardFocus() {
     const active = document.activeElement
@@ -164,7 +180,7 @@ function App() {
     }
   }
 
-  async function runCommand(kind: 'reservation' | 'availability' | 'step', action: () => Promise<unknown>, success: string) {
+  async function runCommand(kind: 'reservation' | 'availability' | 'swap' | 'step', action: () => Promise<unknown>, success: string) {
     const currentRun = runRef.current
     if (!currentRun || stepInFlightRef.current || playbackRef.current) return
     rememberKeyboardFocus()
@@ -174,7 +190,10 @@ function App() {
     try {
       await action()
       keepCandidate(null)
-      await syncRun(currentRun.run_id)
+      const latest = await syncRun(currentRun.run_id)
+      if (kind === 'swap' && !latest.reservations.some((reservation) => canCompleteSwap(reservation, latest.packs, profile, latest.cursor ?? latest.ledger.length))) {
+        focusRestoreRef.current = swapLedgerSectionRef.current
+      }
       setNotice(success)
     } catch (error) {
       const apiError = error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The action could not be completed.')
@@ -390,11 +409,13 @@ function App() {
   const runComplete = run?.status === 'completed' || run?.status === 'committed'
   const ledger = run ? run.ledger[run.ledger.length - 1] : undefined
   const unavailableC = run?.packs.find((pack) => pack.id === 'C')?.available === false
-  const exampleReservationAdded = run?.reservations.some((reservation) => reservation.id === 'swap-b') === true
+  const exampleReservationAdded = run?.reservations.some((reservation) => reservation.id === 'swap-b') === true || run?.swap_ledger.some((swap) => swap.reservation_id === 'swap-b') === true
   const executionStrategy = dispatchMode === 'mpc' ? 'deterministic-mpc' : 'deterministic-baseline'
   const activeScenario = scenarios.find((scenario) => scenario.id === run?.scenario_id) ?? scenarios[0]
   const profile = activeScenario?.mpc_tariff_profile
   const cursor = run ? run.cursor ?? run.ledger.length : 0
+  const swappableReservation = run?.reservations.find((reservation) => canCompleteSwap(reservation, run.packs, profile, cursor))
+  const swappablePack = run?.packs.find((pack) => pack.id === swappableReservation?.pack_id)
   const virtualTime = profile ? new Date(Date.parse(profile.start_at) + cursor * profile.interval_minutes * 60_000) : null
   const localTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time'
   const cursorBuy = profile && cursor < profile.replay_intervals ? profile.buy_prices_brl_per_kwh[cursor] : undefined
@@ -531,8 +552,18 @@ function App() {
 
               <section className="panel reservations-panel" aria-labelledby="reservations-title">
                 <PanelHeading id="reservations-title" eyebrow="SERVICE COMMITMENTS" title="Reservations" suffix={<span className="count-chip">{run.reservations.length} ACTIVE</span>} />
-                {run.reservations.length === 0 ? <p className="subtle-copy">No reservations are recorded for this run.</p> :
+                {run.reservations.length === 0 ? <p className="subtle-copy">No active reservations remain.</p> :
                   <ul className="reservation-list">{run.reservations.map((reservation) => <ReservationRow key={reservation.id} reservation={reservation} />)}</ul>}
+              </section>
+
+              <section className="panel swap-panel" aria-labelledby="swap-ledger-title" tabIndex={-1} ref={swapLedgerSectionRef}>
+                <PanelHeading id="swap-ledger-title" eyebrow="SERVICE HISTORY" title="Swap ledger" suffix={<span className="count-chip">{run.swap_ledger.length} SWAPS</span>} />
+                {run.swap_ledger.length === 0 ? <p className="subtle-copy">Completed swaps are recorded separately from energy margin.</p> :
+                  <ol className="swap-list" aria-label="Completed synthetic swaps">{run.swap_ledger.map((swap) => <li className="swap-entry" key={`${swap.reservation_id}-${swap.version}`}>
+                    <div><strong>{swap.reservation_id} · Family {swap.family}</strong><span>Version {swap.version} · {swap.virtual_time}</span></div>
+                    <p>Delivered Pack {swap.delivered_pack_id} · {energy(swap.delivered_energy_kwh)} kWh</p>
+                    <p>Returned Pack {swap.returned_pack_id} · {energy(swap.returned_energy_kwh)} kWh · quarantine pending inspection</p>
+                  </li>)}</ol>}
               </section>
             </div>
 
@@ -544,6 +575,13 @@ function App() {
                   <div className="action-copy"><h3>Add the example reservation</h3><p>Family X · due 17:15 · 4.25 kWh minimum · ID swap-b</p></div>
                   <button className="button button-secondary" type="button" onClick={() => void runCommand('reservation', () => addExampleReservation(run.run_id, run.snapshot_version), 'Example X reservation added.')} disabled={runComplete || exampleReservationAdded || busy !== null}>
                     {busy === 'reservation' ? 'Adding…' : exampleReservationAdded ? 'Reservation added' : 'Add reservation'}
+                  </button>
+                </div>
+                <div className="action-block">
+                  <div className="action-icon reservation-icon" aria-hidden="true">↔</div>
+                  <div className="action-copy"><h3>Complete a synthetic swap</h3><p>{swappableReservation && swappablePack ? `${swappableReservation.id} · Pack ${swappablePack.id} leaves stock; a distinct return enters quarantine with 1.50 kWh.` : 'No assigned compatible pack is ready before its reservation deadline.'}</p></div>
+                  <button className="button button-secondary" type="button" onClick={() => { if (swappableReservation && swappablePack) void runCommand('swap', () => completeExampleSwap(run.run_id, run.snapshot_version, swappableReservation.id, swappablePack.id), `Swap ${swappableReservation.id} completed; the returned pack is quarantined for inspection.`) }} disabled={runComplete || !swappableReservation || !swappablePack || busy !== null}>
+                    {busy === 'swap' ? 'Completing…' : 'Complete synthetic swap'}
                   </button>
                 </div>
                 <div className="action-block">
@@ -704,15 +742,15 @@ function PanelHeading({ id, eyebrow, title, suffix }: { id: string; eyebrow: str
 
 function PackCard({ pack, reservations }: { pack: Pack; reservations: Reservation[] }) {
   const reservation = reservations.find((item) => item.pack_id === pack.id)
-  return <li className={`pack-card ${pack.available ? '' : 'pack-card-unavailable'}`}>
-    <div className="pack-card-top"><span className="pack-id">{pack.id}</span><span className={`availability-label ${pack.available ? 'available' : 'unavailable'}`}><span className="availability-dot" />{pack.available ? 'Available' : 'Unavailable'}</span></div>
+  return <li className={`pack-card ${pack.quarantined ? 'pack-card-quarantined' : pack.available ? '' : 'pack-card-unavailable'}`}>
+    <div className="pack-card-top"><span className="pack-id">{pack.id}</span><span className={`availability-label ${pack.available ? 'available' : 'unavailable'}`}><span className="availability-dot" />{pack.quarantined ? 'Quarantine' : pack.available ? 'Available' : 'Unavailable'}</span></div>
     <p className="pack-family">FAMILY <strong>{pack.family}</strong></p>
     <dl className="pack-details">
       <div><dt>Pack energy</dt><dd>{energy(pack.energy_kwh)} <small>kWh</small></dd></div>
       <div><dt>Residual floor</dt><dd>{energy(pack.min_residual_kwh)} <small>kWh</small></dd></div>
       <div><dt>Export limit</dt><dd>{energy(pack.max_export_kw)} <small>kW</small></dd></div>
     </dl>
-    <p className={`pack-reserve ${reservation ? 'pack-reserved' : ''}`}>{reservation ? `Reserved · ${reservation.id}` : 'No active reservation'}</p>
+    <p className={`pack-reserve ${reservation ? 'pack-reserved' : pack.quarantined ? 'pack-quarantined' : ''}`}>{reservation ? `Reserved · ${reservation.id}` : pack.quarantined ? 'Pending inspection · not dispatchable' : 'No active reservation'}</p>
   </li>
 }
 

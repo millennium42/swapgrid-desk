@@ -30,6 +30,7 @@ export interface Pack {
   max_charge_kw: number
   eta_charge: number
   max_energy_kwh: number | null
+  quarantined: boolean
 }
 
 export interface Reservation {
@@ -56,6 +57,18 @@ export interface LedgerEntry {
   export_kwh: number
   margin_brl: number
   service_feasible: boolean
+}
+
+export interface SwapLedgerEntry {
+  version: number
+  reservation_id: string
+  family: string
+  delivered_pack_id: string
+  delivered_energy_kwh: number
+  returned_pack_id: string
+  returned_energy_kwh: number
+  cursor: number
+  virtual_time: string
 }
 
 export type ExecutionStrategy = 'deterministic-baseline' | 'deterministic-mpc'
@@ -120,6 +133,7 @@ export interface RunSnapshot {
   packs: Pack[]
   reservations: Reservation[]
   ledger: LedgerEntry[]
+  swap_ledger: SwapLedgerEntry[]
   metrics: { import_kwh: number; export_kwh: number; margin_brl: number }
 }
 

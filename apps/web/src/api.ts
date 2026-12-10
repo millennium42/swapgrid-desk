@@ -96,6 +96,22 @@ export function setPackAvailability(runId: string, expectedVersion: number, avai
   })
 }
 
+export function completeExampleSwap(runId: string, expectedVersion: number, reservationId: string, deliveredPackId: string) {
+  return request(`/v1/runs/${encodeURIComponent(runId)}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 'swap.fulfilled',
+      expected_version: expectedVersion,
+      idempotency_key: key(),
+      reservation_id: reservationId,
+      delivered_pack_id: deliveredPackId,
+      returned_pack_id: `return-${reservationId}`,
+      returned_energy_kwh: 1.5,
+    }),
+  })
+}
+
 export function planMpc(runId: string) {
   return request<MpcCandidate>(`/v1/runs/${encodeURIComponent(runId)}/plan`, {
     method: 'POST',

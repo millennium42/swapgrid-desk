@@ -47,6 +47,7 @@ from simulation import (
     Reservation,
     Simulation,
     StalePreview,
+    SwapLedgerEntry,
 )
 
 
@@ -128,8 +129,19 @@ class PackAvailabilityEvent(StrictRequest):
     available: StrictBool
 
 
+class SwapFulfilledEvent(StrictRequest):
+    type: Literal["swap.fulfilled"]
+    expected_version: ExpectedVersion
+    idempotency_key: IdempotencyKey
+    reservation_id: ReservationId
+    delivered_pack_id: Literal["A", "B", "C"]
+    returned_pack_id: ReservationId
+    returned_energy_kwh: EnergyKwh
+
+
 EventRequest = Annotated[
-    Union[ReservationEvent, PackAvailabilityEvent], Field(discriminator="type")
+    Union[ReservationEvent, PackAvailabilityEvent, SwapFulfilledEvent],
+    Field(discriminator="type"),
 ]
 
 
@@ -153,6 +165,9 @@ def _simulation_from_state(state: dict[str, object], version: int = 0,
     simulation = Simulation(
         packs=tuple(Pack(**pack) for pack in state["packs"]),  # type: ignore[arg-type]
         reservations=tuple(Reservation(**item) for item in state["reservations"]),  # type: ignore[arg-type]
+        swap_ledger=tuple(
+            SwapLedgerEntry(**item) for item in state.get("swap_ledger", [])
+        ),  # type: ignore[arg-type]
         **settings,
     )
     simulation.version = version
@@ -165,6 +180,7 @@ def _state_from_simulation(simulation: Simulation,
         "packs": [asdict(pack) for pack in simulation.packs.values()],
         "reservations": [asdict(item) for item in simulation.reservations],
         "ledger": [*(prior_ledger or []), *[asdict(item) for item in simulation.ledger]],
+        "swap_ledger": [asdict(item) for item in simulation.swap_ledger],
         "settings": {
             "step_hours": simulation.step_hours,
             "site_export_kw": simulation.site_export_kw,
@@ -188,17 +204,22 @@ def _initial_state() -> dict[str, object]:
     return state
 
 
-def _deadline_step(due_at: str, profile: KnownTariffProfile, cursor: int) -> int:
+def _deadline_cursor(due_at: str, profile: KnownTariffProfile) -> int:
     start_at = datetime.fromisoformat(profile.start_at.replace("Z", "+00:00"))
     start_hour, start_minute = start_at.hour, start_at.minute
     due_hour, due_minute = map(int, due_at.split(":"))
     start = start_hour * 60 + start_minute
     due = due_hour * 60 + due_minute
-    remaining = (due - start) % (24 * 60) - cursor * profile.interval_minutes
+    offset = (due - start) % (24 * 60)
+    if offset % profile.interval_minutes:
+        raise ValueError("reservation deadline must align with a complete replay interval")
+    return offset // profile.interval_minutes
+
+
+def _deadline_step(due_at: str, profile: KnownTariffProfile, cursor: int) -> int:
+    remaining = (_deadline_cursor(due_at, profile) - cursor) * profile.interval_minutes
     if remaining <= 0:
         return 0
-    if remaining % profile.interval_minutes:
-        raise ValueError("reservation deadline must align with a complete replay interval")
     step = remaining // profile.interval_minutes
     if step > HORIZON_STEPS:
         raise ValueError("reservation deadline falls outside the current MPC horizon")
@@ -222,7 +243,7 @@ def _mpc_input(simulation: Simulation, version: int, profile: KnownTariffProfile
         ))
     return MPCInput(
         version=version,
-        packs=tuple(simulation.packs.values()),
+        packs=tuple(pack for pack in simulation.packs.values() if not pack.quarantined),
         reservations=tuple(reservations),
         site_import_kw=simulation.site_import_kw,
         site_export_kw=simulation.site_export_kw,
@@ -339,9 +360,13 @@ def _run_view(row: sqlite3.Row) -> dict[str, object]:
         "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor) if cursor is not None else None,
         "tariff_profile_version": state.get("tariff_profile_version"),
         "step_hours": state["settings"]["step_hours"],
-        "packs": state["packs"],
+        "packs": [
+            {**pack, "quarantined": pack.get("quarantined", False)}
+            for pack in state["packs"]
+        ],
         "reservations": state["reservations"],
         "ledger": state["ledger"],
+        "swap_ledger": state.get("swap_ledger", []),
         "metrics": _metrics(state),
     }
 
@@ -678,17 +703,39 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 if state["event_count"] >= MAX_EVENTS:
                     raise ApiError(429, "event_limit_reached", "A run accepts at most 96 events.")
                 simulation = _simulation_from_state(state, current, cursor)
+                swap_entry: SwapLedgerEntry | None = None
                 try:
                     if isinstance(body, ReservationEvent):
                         simulation.add_reservation(Reservation(
                             body.reservation_id, body.family, body.due_at,
                             float(body.min_energy_kwh), body.pack_id,
                         ))
+                    elif isinstance(body, SwapFulfilledEvent):
+                        reservation = next(
+                            (item for item in simulation.reservations
+                             if item.id == body.reservation_id), None
+                        )
+                        if reservation is None:
+                            raise ValueError("reservation is not active")
+                        if cursor > _deadline_cursor(reservation.due_at, APPENDIX_A_MPC_PROFILE):
+                            raise ValueError("reservation deadline has passed")
+                        swap_entry = simulation.fulfill_swap(
+                            body.reservation_id, body.delivered_pack_id,
+                            body.returned_pack_id, float(body.returned_energy_kwh),
+                        )
+                        swap_entry = replace(
+                            swap_entry,
+                            cursor=cursor,
+                            virtual_time=_virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
+                        )
+                        simulation.swap_ledger[-1] = swap_entry
                     else:
                         simulation.set_pack_available(body.pack_id, body.available)
                 except ValueError as error:
                     raise ApiError(422, "invalid_event", str(error)) from None
                 state.update(_state_from_simulation(simulation, state["ledger"]))
+                if swap_entry is not None:
+                    swap_record = asdict(swap_entry)
                 state["cursor"] = cursor
                 state["tariff_profile_version"] = APPENDIX_A_MPC_PROFILE.version
                 state["event_count"] += 1
@@ -714,13 +761,21 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                     key: value for key, value in request_data.items()
                     if key not in {"type", "expected_version", "idempotency_key"}
                 }
-                _trace(connection, run_key, body.type, version, {
+                trace_details: dict[str, object] = {
                     "event_type": body.type,
                     "payload": payload,
                     "cursor": cursor,
                     "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
                     "tariff_profile_version": APPENDIX_A_MPC_PROFILE.version,
-                })
+                }
+                if swap_entry is not None:
+                    payload.update({
+                        "family": swap_entry.family,
+                        "delivered_energy_kwh": swap_entry.delivered_energy_kwh,
+                        "completed_on_time": True,
+                    })
+                    trace_details["swap_ledger_entry"] = swap_record
+                _trace(connection, run_key, body.type, version, trace_details)
                 _save_command(connection, run_key, "event", body.idempotency_key,
                               request_hash, status, response)
         return JSONResponse(status_code=status, content=response)

@@ -312,6 +312,209 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(committed.status_code, 200, committed.text)
         self.assertAlmostEqual(committed.json()["metrics"]["export_kwh"], 0.25)
 
+    def test_swap_is_on_time_separate_from_energy_margin_and_recovers_idempotently(self) -> None:
+        run_id = self.create_run()
+        for cursor in range(2):
+            step = self.client.post(f"/v1/runs/{run_id}/step", json={
+                "expected_version": cursor,
+                "idempotency_key": f"before-swap-{cursor}",
+            })
+            self.assertEqual(step.status_code, 200, step.text)
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(before["cursor"], 2)
+        energy_before = sum(pack["energy_kwh"] for pack in before["packs"])
+        candidate_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(candidate_response.status_code, 201, candidate_response.text)
+        candidate = candidate_response.json()
+
+        event = {
+            "type": "swap.fulfilled",
+            "expected_version": before["snapshot_version"],
+            "idempotency_key": "fulfill-swap-a",
+            "reservation_id": "swap-a",
+            "delivered_pack_id": "A",
+            "returned_pack_id": "return-swap-a",
+            "returned_energy_kwh": 1.5,
+        }
+        accepted = self.client.post(f"/v1/runs/{run_id}/events", json=event)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(accepted.json()["snapshot_version"], 3)
+        snapshot = self.client.get(f"/v1/runs/{run_id}").json()
+        packs = {pack["id"]: pack for pack in snapshot["packs"]}
+        self.assertEqual(snapshot["cursor"], 2)
+        self.assertNotIn("A", packs)
+        self.assertEqual(set(packs), {"B", "C", "return-swap-a"})
+        self.assertEqual(packs["return-swap-a"]["energy_kwh"], 1.5)
+        self.assertEqual(packs["return-swap-a"]["family"], "X")
+        self.assertFalse(packs["return-swap-a"]["available"])
+        self.assertTrue(packs["return-swap-a"]["quarantined"])
+        self.assertEqual(snapshot["reservations"], [])
+        self.assertEqual(snapshot["ledger"], before["ledger"])
+        self.assertEqual(snapshot["metrics"], before["metrics"])
+        self.assertAlmostEqual(
+            sum(pack["energy_kwh"] for pack in snapshot["packs"]),
+            energy_before - next(pack["energy_kwh"] for pack in before["packs"] if pack["id"] == "A") + 1.5,
+        )
+        swap_record = snapshot["swap_ledger"][0]
+        self.assertEqual(swap_record["version"], 3)
+        self.assertEqual(swap_record["cursor"], 2)
+        self.assertEqual(swap_record["virtual_time"], "2026-01-01T17:30:00Z")
+        self.assertTrue(next(
+            item for item in self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+            if item["type"] == "swap.fulfilled"
+        )["details"]["payload"]["completed_on_time"])
+
+        stale = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 3,
+            "idempotency_key": "stale-before-swap",
+            "candidate_id": candidate["candidate_id"],
+        })
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json()["code"], "stale_candidate")
+        replanned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(replanned.status_code, 201, replanned.text)
+        new_plan = replanned.json()["plan"]
+        self.assertEqual(new_plan["reservations"], [])
+        self.assertNotIn("return-swap-a", {item["pack_id"] for item in new_plan["action"]["packs"]})
+
+        self.client.__exit__(None, None, None)
+        self.client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+        self.client.__enter__()
+        recovered = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(recovered["swap_ledger"], snapshot["swap_ledger"])
+        self.assertTrue(next(pack for pack in recovered["packs"] if pack["id"] == "return-swap-a")["quarantined"])
+        trace_count = len(self.client.get(f"/v1/runs/{run_id}/trace").json()["items"])
+        retried = self.client.post(f"/v1/runs/{run_id}/events", json=event)
+        self.assertEqual(retried.json(), accepted.json())
+        self.assertEqual(len(self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]), trace_count)
+
+        reused_reservation = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "reservation.created",
+            "expected_version": 3,
+            "idempotency_key": "reuse-fulfilled-reservation",
+            "reservation_id": "swap-a",
+            "family": "X",
+            "due_at": "17:45",
+            "min_energy_kwh": 4.0,
+        })
+        self.assertEqual(reused_reservation.status_code, 422)
+        self.assertEqual(reused_reservation.json()["code"], "invalid_event")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), recovered)
+
+        cannot_release = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "pack.availability_changed",
+            "expected_version": 3,
+            "idempotency_key": "no-quarantine-bypass",
+            "pack_id": "return-swap-a",
+            "available": True,
+        })
+        self.assertEqual(cannot_release.status_code, 422)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["swap_ledger"], snapshot["swap_ledger"])
+
+        report = self.client.get(f"/v1/runs/{run_id}/report").json()
+        self.assertEqual(report["swap_ledger"], snapshot["swap_ledger"])
+        self.assertIn("swap.fulfilled", [item["type"] for item in report["trace"]])
+
+    def test_swap_rejects_incompatible_family_energy_and_invalid_payload_atomically(self) -> None:
+        run_id = self.create_run()
+        event = {
+            "type": "swap.fulfilled",
+            "expected_version": 0,
+            "idempotency_key": "wrong-family",
+            "reservation_id": "swap-a",
+            "delivered_pack_id": "C",
+            "returned_pack_id": "return-swap-a",
+            "returned_energy_kwh": 1.5,
+        }
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        wrong_family = self.client.post(f"/v1/runs/{run_id}/events", json=event)
+        self.assertEqual(wrong_family.status_code, 422)
+        self.assertEqual(wrong_family.json()["code"], "invalid_event")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+
+        with sqlite3.connect(self.db_path) as connection:
+            state = json.loads(connection.execute(
+                "SELECT state_json FROM runs WHERE run_id = ?", (run_id,),
+            ).fetchone()[0])
+            pack_a = next(pack for pack in state["packs"] if pack["id"] == "A")
+            pack_a["energy_kwh"] = 4.0
+            pack_a["min_residual_kwh"] = 3.9
+            connection.execute(
+                "UPDATE runs SET state_json = ? WHERE run_id = ?",
+                (json.dumps(state), run_id),
+            )
+        connection.close()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        event.update({"idempotency_key": "under-energy", "delivered_pack_id": "A"})
+        under_energy = self.client.post(f"/v1/runs/{run_id}/events", json=event)
+        self.assertEqual(under_energy.status_code, 422)
+        self.assertEqual(under_energy.json()["code"], "invalid_event")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+
+        event.update({"idempotency_key": "excess-return-energy", "returned_energy_kwh": 10.01})
+        invalid_energy = self.client.post(f"/v1/runs/{run_id}/events", json=event)
+        self.assertEqual(invalid_energy.status_code, 422)
+        self.assertEqual(invalid_energy.json()["code"], "invalid_request")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+
+        event.update({"idempotency_key": "string-return-energy", "returned_energy_kwh": "1.5"})
+        string_energy = self.client.post(f"/v1/runs/{run_id}/events", json=event)
+        self.assertEqual(string_energy.status_code, 422)
+        self.assertEqual(string_energy.json()["code"], "invalid_request")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+
+        event.update({"idempotency_key": "unknown-reservation", "reservation_id": "missing"})
+        event["returned_energy_kwh"] = 1.5
+        invalid_state = self.client.post(f"/v1/runs/{run_id}/events", json=event)
+        self.assertEqual(invalid_state.status_code, 422)
+        self.assertEqual(invalid_state.json()["code"], "invalid_event")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+
+    def test_swap_after_deadline_is_rejected_without_partial_state(self) -> None:
+        run_id = self.create_run()
+        for cursor in range(3):
+            step = self.client.post(f"/v1/runs/{run_id}/step", json={
+                "expected_version": cursor,
+                "idempotency_key": f"late-swap-step-{cursor}",
+            })
+            self.assertEqual(step.status_code, 200, step.text)
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(before["cursor"], 3)
+        late = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "swap.fulfilled",
+            "expected_version": before["snapshot_version"],
+            "idempotency_key": "late-swap",
+            "reservation_id": "swap-a",
+            "delivered_pack_id": "A",
+            "returned_pack_id": "return-swap-a",
+            "returned_energy_kwh": 1.5,
+        })
+        self.assertEqual(late.status_code, 422)
+        self.assertEqual(late.json()["code"], "invalid_event")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+
+    def test_existing_sqlite_run_defaults_new_swap_fields_safely(self) -> None:
+        run_id = self.create_run()
+        with sqlite3.connect(self.db_path) as connection:
+            state = json.loads(connection.execute(
+                "SELECT state_json FROM runs WHERE run_id = ?", (run_id,),
+            ).fetchone()[0])
+            state.pop("swap_ledger")
+            for pack in state["packs"]:
+                pack.pop("quarantined")
+            connection.execute(
+                "UPDATE runs SET state_json = ? WHERE run_id = ?",
+                (json.dumps(state), run_id),
+            )
+        connection.close()
+
+        snapshot = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(snapshot["swap_ledger"], [])
+        self.assertTrue(all(pack["quarantined"] is False for pack in snapshot["packs"]))
+        self.assertEqual(snapshot["snapshot_version"], 0)
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+
     def test_validation_rejects_free_text_commands_and_missing_idempotency(self) -> None:
         run_id = self.create_run()
         before = self.client.get(f"/v1/runs/{run_id}").json()

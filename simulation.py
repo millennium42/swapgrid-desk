@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 import math
+from numbers import Real
 
 
 class StalePreview(ValueError):
@@ -28,6 +29,7 @@ class Pack:
     max_charge_kw: float = 0.0
     eta_charge: float = 0.90
     max_energy_kwh: float | None = None
+    quarantined: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,19 @@ class LedgerEntry:
     tariff_profile_version: str | None = None
 
 
+@dataclass(frozen=True)
+class SwapLedgerEntry:
+    version: int
+    reservation_id: str
+    family: str
+    delivered_pack_id: str
+    delivered_energy_kwh: float
+    returned_pack_id: str
+    returned_energy_kwh: float
+    cursor: int | None = None
+    virtual_time: str | None = None
+
+
 class Simulation:
     """One synthetic step; a firm reserve is charged before any export."""
 
@@ -106,6 +121,7 @@ class Simulation:
         wear_brl_per_dc_kwh: float = 0.06,
         site_import_kw: float = 0.0,
         buy_price_brl_per_kwh: float = 1.60,
+        swap_ledger: tuple[SwapLedgerEntry, ...] = (),
     ) -> None:
         values = (step_hours, site_export_kw, sell_price_brl_per_kwh,
                   export_fee_brl_per_kwh, wear_brl_per_dc_kwh,
@@ -131,6 +147,9 @@ class Simulation:
             if (pack.energy_kwh < 0 or pack.min_residual_kwh < 0
                     or pack.min_residual_kwh > pack.energy_kwh
                     or pack.max_export_kw < 0 or pack.max_charge_kw < 0
+                    or type(pack.available) is not bool
+                    or type(pack.quarantined) is not bool
+                    or (pack.quarantined and pack.available)
                     or not 0 < pack.eta_discharge <= 1
                     or not 0 < pack.eta_charge <= 1
                     or (pack.max_energy_kwh is not None
@@ -150,6 +169,13 @@ class Simulation:
         self.version = 0
         self.committed = False
         self.ledger: list[LedgerEntry] = []
+        self.swap_ledger = list(swap_ledger)
+        self._fulfilled_reservation_ids = {entry.reservation_id for entry in swap_ledger}
+        self._used_pack_ids = set(self.packs)
+        self._used_pack_ids.update(
+            pack_id for entry in swap_ledger
+            for pack_id in (entry.delivered_pack_id, entry.returned_pack_id)
+        )
         self._committed_preview: Preview | None = None
 
     def _validate_reservations(self, reservations: list[Reservation]) -> None:
@@ -165,6 +191,7 @@ class Simulation:
             if reservation.pack_id is not None:
                 pack = self.packs.get(reservation.pack_id)
                 if (pack is None or pack.family != reservation.family
+                        or pack.quarantined
                         or pack.id in assigned):
                     raise ValueError(f"invalid assignment for reservation {reservation.id}")
                 assigned.add(pack.id)
@@ -176,7 +203,8 @@ class Simulation:
     def add_reservation(self, reservation: Reservation) -> None:
         """Bind the first free pack with enough energy or charge capacity."""
         self._ensure_open()
-        if any(item.id == reservation.id for item in self.reservations):
+        if (reservation.id in self._fulfilled_reservation_ids
+                or any(item.id == reservation.id for item in self.reservations)):
             raise ValueError(f"duplicate reservation ID: {reservation.id}")
         updated = [*self.reservations, reservation]
         self._validate_reservations(updated)
@@ -195,10 +223,57 @@ class Simulation:
 
     def set_pack_available(self, pack_id: str, available: bool) -> None:
         self._ensure_open()
+        if type(available) is not bool:
+            raise ValueError("available must be a boolean")
         if pack_id not in self.packs:
             raise ValueError(f"unknown pack: {pack_id}")
+        if self.packs[pack_id].quarantined and available:
+            raise ValueError("a quarantined pack requires inspection before release")
         self.packs[pack_id] = replace(self.packs[pack_id], available=available)
         self.version += 1
+
+    def fulfill_swap(self, reservation_id: str, delivered_pack_id: str,
+                     returned_pack_id: str, returned_energy_kwh: float) -> SwapLedgerEntry:
+        self._ensure_open()
+        reservation = next((item for item in self.reservations
+                            if item.id == reservation_id), None)
+        pack = self.packs.get(delivered_pack_id)
+        if (reservation is None or reservation.pack_id != delivered_pack_id
+                or pack is None or pack.family != reservation.family):
+            raise ValueError("swap requires the reservation's assigned compatible pack")
+        if not pack.available or pack.quarantined or pack.energy_kwh < reservation.min_energy_kwh:
+            raise ValueError("delivered pack is unavailable or below the reservation energy")
+        if (not isinstance(returned_pack_id, str) or not returned_pack_id
+                or len(returned_pack_id) > 64 or returned_pack_id in self._used_pack_ids):
+            raise ValueError("returned pack ID must be new and distinct")
+        if (not isinstance(returned_energy_kwh, Real)
+                or isinstance(returned_energy_kwh, bool)
+                or not math.isfinite(returned_energy_kwh)
+                or not 0 <= returned_energy_kwh <= 10):
+            raise ValueError("returned pack energy must be finite and between 0 and 10 kWh")
+        # shortcut: return capacity is unknown while quarantined, set it during an inspection release.
+        returned_pack = Pack(
+            returned_pack_id, reservation.family, float(returned_energy_kwh),
+            0.0, 0.0, available=False, quarantined=True,
+        )
+        next_packs = self.packs.copy()
+        del next_packs[delivered_pack_id]
+        next_packs[returned_pack_id] = returned_pack
+        if len(next_packs) > 24:
+            raise ValueError("the run cannot contain more than 24 packs")
+        next_reservations = [item for item in self.reservations
+                             if item.id != reservation_id]
+        entry = SwapLedgerEntry(
+            self.version + 1, reservation.id, reservation.family,
+            pack.id, pack.energy_kwh, returned_pack.id, returned_pack.energy_kwh,
+        )
+        self.packs = next_packs
+        self.reservations = next_reservations
+        self.swap_ledger.append(entry)
+        self._fulfilled_reservation_ids.add(reservation.id)
+        self._used_pack_ids.add(returned_pack_id)
+        self.version += 1
+        return entry
 
     def preview(self, *, charge: bool = False) -> Preview:
         if not isinstance(charge, bool):
@@ -227,7 +302,8 @@ class Simulation:
             site_kw_left = self.site_import_kw
             for pack_id in pack_ids:
                 pack = self.packs[pack_id]
-                if not pack.available or pack.max_energy_kwh is None or site_kw_left <= 0:
+                if (not pack.available or pack.quarantined
+                        or pack.max_energy_kwh is None or site_kw_left <= 0):
                     continue
                 headroom = pack.max_energy_kwh - pack.energy_kwh
                 target_dc = (headroom if charge else
@@ -249,13 +325,15 @@ class Simulation:
             service_ready = all(
                 item.pack_id is not None
                 and self.packs[item.pack_id].available
+                and not self.packs[item.pack_id].quarantined
                 and self.packs[item.pack_id].energy_kwh >= item.min_energy_kwh
                 for item in self.reservations
             )
             if service_ready:
                 site_kw_left = self.site_export_kw
                 for pack in sorted(self.packs.values(), key=lambda item: item.id):
-                    if not pack.available or pack.id in assigned or site_kw_left <= 0:
+                    if (not pack.available or pack.quarantined
+                            or pack.id in assigned or site_kw_left <= 0):
                         continue
                     residual_limited_kw = (
                         (pack.energy_kwh - pack.min_residual_kwh)
@@ -275,6 +353,7 @@ class Simulation:
         service_feasible = all(
             item.pack_id is not None
             and self.packs[item.pack_id].available
+            and not self.packs[item.pack_id].quarantined
             and projected[item.pack_id] >= item.min_energy_kwh
             for item in self.reservations
         )
@@ -369,6 +448,7 @@ class Simulation:
             service_feasible = all(
                 item.pack_id is not None
                 and self.packs[item.pack_id].available
+                and not self.packs[item.pack_id].quarantined
                 and projected[item.pack_id] >= item.min_energy_kwh
                 for item in self.reservations
             )
