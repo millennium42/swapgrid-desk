@@ -1,4 +1,4 @@
-import type { MpcCandidate, Scenario, RunSnapshot, TraceEvent, Report } from './types'
+import type { MpcCandidate, PolicyBenchmark, Scenario, RunSnapshot, TraceEvent, Report } from './types'
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
 
@@ -134,4 +134,12 @@ export function advanceStep(runId: string, expectedVersion: number, candidateId?
 
 export function getReport(runId: string) {
   return request<Report>(`/v1/runs/${encodeURIComponent(runId)}/report`)
+}
+
+export function getPolicyBenchmark() {
+  return request<PolicyBenchmark>('/v1/benchmarks/policy-comparison', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  })
 }

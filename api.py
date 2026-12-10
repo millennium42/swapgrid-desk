@@ -56,6 +56,11 @@ SCENARIO_VERSION = "2.0"
 MAX_EVENTS = 96
 BASELINE_STRATEGY = "deterministic-baseline"
 MPC_STRATEGY = "deterministic-mpc"
+BENCHMARK_INTERVALS = HORIZON_STEPS
+BENCHMARK_SWAP_CURSOR = 2
+BENCHMARK_BUY_THRESHOLD = 0.35
+BENCHMARK_SELL_THRESHOLD = 0.60
+BENCHMARK_FAMILY_STOCK_FLOORS_KWH = {"X": 4.25, "Y": 2.50}
 LOCAL_WEB_ORIGINS = [
     "http://127.0.0.1:5173",
     "http://localhost:5173",
@@ -284,11 +289,17 @@ def _candidate_from_json(value: object) -> MPCPlan:
 
 def _preview_mpc_action(simulation: Simulation, action: StepAction) -> Preview:
     powers = {item.pack_id: item for item in action.packs}
+    if set(powers) - set(simulation.packs):
+        raise InvalidPreview("planned action contains an unknown pack")
     projected = {pack_id: pack.energy_kwh for pack_id, pack in simulation.packs.items()}
     charges: list[ChargeAllocation] = []
     exports: list[Allocation] = []
     for pack_id, pack in simulation.packs.items():
-        power = powers[pack_id]
+        power = powers.get(pack_id)
+        if power is None:
+            if pack.quarantined:
+                continue
+            raise InvalidPreview(f"planned action is missing pack {pack_id}")
         if power.charge_kw > 1e-12:
             imported = power.charge_kw * simulation.step_hours
             added = imported * pack.eta_charge
@@ -325,6 +336,366 @@ def _preview_mpc_action(simulation: Simulation, action: StepAction) -> Preview:
         simulation.version, mode, False, tuple(exports), tuple(charges),
         import_kw, import_kwh, export_kw, export_kwh, margin, service_feasible,
     )
+
+
+def _benchmark_action(simulation: Simulation, policy: str,
+                      target_stock: dict[str, float],
+                      family_floors: dict[str, float]) -> StepAction:
+    packs = tuple(sorted(
+        (pack for pack in simulation.packs.values() if not pack.quarantined),
+        key=lambda pack: pack.id,
+    ))
+    powers = {pack.id: PackPower(pack.id, 0.0, 0.0) for pack in packs}
+    reserved = {item.pack_id for item in simulation.reservations if item.pack_id is not None}
+    if policy == "A":
+        stock = _stock_by_family(tuple(simulation.packs.values()))
+        site_left = simulation.site_import_kw
+        order = sorted(packs, key=lambda pack: (
+            0 if pack.id in reserved else 1,
+            min((item.due_at for item in simulation.reservations if item.pack_id == pack.id),
+                default=""),
+            pack.family,
+            pack.id,
+        ))
+        for pack in order:
+            if (not pack.available or pack.max_energy_kwh is None
+                    or pack.max_charge_kw <= 0 or site_left <= 0):
+                continue
+            family_gap = max(0.0, target_stock.get(pack.family, 0.0)
+                             - stock.get(pack.family, 0.0))
+            reserve_gap = max((item.min_energy_kwh - pack.energy_kwh
+                               for item in simulation.reservations if item.pack_id == pack.id),
+                              default=0.0)
+            target_dc = min(pack.max_energy_kwh - pack.energy_kwh,
+                            max(family_gap, reserve_gap))
+            power = min(pack.max_charge_kw, site_left,
+                        target_dc / (pack.eta_charge * simulation.step_hours))
+            if power > 0:
+                powers[pack.id] = PackPower(pack.id, power, 0.0)
+                added = power * simulation.step_hours * pack.eta_charge
+                stock[pack.family] = stock.get(pack.family, 0.0) + added
+                site_left -= power
+        charge_kw = sum(item.charge_kw for item in powers.values())
+        return StepAction(tuple(powers.values()), charge_kw, 0.0)
+
+    service_ready = all(
+        item.pack_id is not None
+        and simulation.packs[item.pack_id].available
+        and not simulation.packs[item.pack_id].quarantined
+        and simulation.packs[item.pack_id].energy_kwh >= item.min_energy_kwh
+        for item in simulation.reservations
+    )
+    if simulation.sell_price_brl_per_kwh >= BENCHMARK_SELL_THRESHOLD:
+        if service_ready:
+            site_left = simulation.site_export_kw
+            anchors = {
+                family: next((pack.id for pack in packs
+                              if pack.family == family and pack.available
+                              and pack.energy_kwh + 1e-9 >= floor), None)
+                for family, floor in family_floors.items()
+            }
+            for pack in packs:
+                if (not pack.available or pack.id in reserved or site_left <= 0
+                        or anchors.get(pack.family) is None):
+                    continue
+                residual = max(
+                    pack.min_residual_kwh,
+                    family_floors.get(pack.family, 0.0)
+                    if pack.id == anchors.get(pack.family) else 0.0,
+                )
+                power = min(
+                    pack.max_export_kw,
+                    site_left,
+                    max(0.0, pack.energy_kwh - residual)
+                    * pack.eta_discharge / simulation.step_hours,
+                )
+                if power > 0:
+                    powers[pack.id] = PackPower(pack.id, 0.0, power)
+                    site_left -= power
+    elif simulation.buy_price_brl_per_kwh <= BENCHMARK_BUY_THRESHOLD:
+        site_left = simulation.site_import_kw
+        for pack in packs:
+            if (not pack.available or pack.max_energy_kwh is None
+                    or pack.max_charge_kw <= 0 or site_left <= 0):
+                continue
+            headroom = pack.max_energy_kwh - pack.energy_kwh
+            power = min(
+                pack.max_charge_kw,
+                site_left,
+                headroom / (pack.eta_charge * simulation.step_hours),
+            )
+            if power > 0:
+                powers[pack.id] = PackPower(pack.id, power, 0.0)
+                site_left -= power
+    charge_kw = sum(item.charge_kw for item in powers.values())
+    export_kw = sum(item.discharge_kw for item in powers.values())
+    return StepAction(tuple(powers.values()), charge_kw, export_kw)
+
+
+def _benchmark_safe_preview(simulation: Simulation) -> Preview:
+    recovery = simulation.preview()
+    if recovery.export_kw == 0:
+        return recovery
+    return _preview_mpc_action(
+        simulation,
+        StepAction(tuple(
+            PackPower(pack.id, 0.0, 0.0)
+            for pack in simulation.packs.values() if not pack.quarantined
+        ), 0.0, 0.0),
+    )
+
+
+def _stock_by_family(packs: tuple[Pack, ...], *, dispatchable: bool = False) -> dict[str, float]:
+    stock: dict[str, float] = {}
+    for pack in packs:
+        if dispatchable and (not pack.available or pack.quarantined):
+            continue
+        stock[pack.family] = stock.get(pack.family, 0.0) + pack.energy_kwh
+    return dict(sorted(stock.items()))
+
+
+def _ready_pack_floor_violations(packs: tuple[Pack, ...],
+                                 floors: dict[str, float]) -> int:
+    return sum(
+        not any(pack.family == family and pack.available and not pack.quarantined
+                and pack.energy_kwh + 1e-9 >= floor for pack in packs)
+        for family, floor in floors.items()
+    )
+
+
+def _policy_benchmark() -> dict[str, object]:
+    descriptions = {
+        "A": "Maintain initial family stock targets (X 9.00, Y 3.00 kWh); never export.",
+        "B": ("Buy at or below R$0.35/kWh; sell at or above R$0.60/kWh; "
+              "keep one ready pack per family at its fixed stock floor (X 4.25, Y 2.50 kWh)."),
+        "C": "Current deterministic 32-interval rolling MPC; validate and commit each action.",
+    }
+    episodes = []
+    for episode_id, start, summary in (
+        ("S01", 0, "The current buy is R$0.35/kWh; the initial 32-price window later reaches R$1.20/kWh sell."),
+        ("S02", 48, "The initial 32-price window buys at R$0.35/kWh and sells at R$0.50/kWh."),
+    ):
+        initial = appendix_a()
+        due_at = _virtual_time(APPENDIX_A_MPC_PROFILE, start + BENCHMARK_SWAP_CURSOR)[11:16]
+        reservations = tuple(replace(item, due_at=due_at) for item in initial.reservations)
+        event = {
+            "cursor": BENCHMARK_SWAP_CURSOR,
+            "source_cursor": start + BENCHMARK_SWAP_CURSOR,
+            "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, start + BENCHMARK_SWAP_CURSOR),
+            "type": "swap.fulfilled",
+            "reservation_id": "swap-a",
+            "delivered_pack_id": "A",
+            "returned_pack_id": "return-swap-a",
+            "returned_energy_kwh": 1.0,
+        }
+        input_data = {
+            "episode_id": episode_id,
+            "seed": 0,
+            "source_cursor": start,
+            "scenario_version": SCENARIO_VERSION,
+            "profile_version": APPENDIX_A_MPC_PROFILE.version,
+            "known_buy_prices_brl_per_kwh": APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[
+                start:start + BENCHMARK_INTERVALS + HORIZON_STEPS - 1
+            ],
+            "known_sell_prices_brl_per_kwh": APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[
+                start:start + BENCHMARK_INTERVALS + HORIZON_STEPS - 1
+            ],
+            "packs": [asdict(pack) for pack in initial.packs.values()],
+            "reservations": [asdict(item) for item in reservations],
+            "events": [event],
+            "limits": {
+                "site_import_kw": initial.site_import_kw,
+                "site_export_kw": initial.site_export_kw,
+                "step_hours": initial.step_hours,
+            },
+        }
+        input_hash_value = hashlib.sha256(_json(input_data).encode("utf-8")).hexdigest()
+        initial_stock = _stock_by_family(tuple(initial.packs.values()))
+        target_stock = dict(initial_stock)
+        family_floors = dict(BENCHMARK_FAMILY_STOCK_FLOORS_KWH)
+        policies = []
+
+        for policy in ("A", "B", "C"):
+            state_packs = tuple(initial.packs.values())
+            state_reservations = reservations
+            state_swaps: tuple[SwapLedgerEntry, ...] = ()
+            state_version = 0
+            entries: list[LedgerEntry] = []
+            on_time_swaps = 0
+            vetoes = planner_failures = fallbacks = floor_violations = 0
+            for offset in range(BENCHMARK_INTERVALS):
+                cursor = start + offset
+                simulation = Simulation(
+                    packs=state_packs,
+                    reservations=state_reservations,
+                    swap_ledger=state_swaps,
+                    step_hours=initial.step_hours,
+                    site_export_kw=initial.site_export_kw,
+                    site_import_kw=initial.site_import_kw,
+                    buy_price_brl_per_kwh=APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[cursor],
+                    sell_price_brl_per_kwh=APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[cursor],
+                    export_fee_brl_per_kwh=initial.export_fee_brl_per_kwh,
+                    wear_brl_per_dc_kwh=initial.wear_brl_per_dc_kwh,
+                )
+                simulation.version = state_version
+                if offset == BENCHMARK_SWAP_CURSOR:
+                    simulation.fulfill_swap(
+                        event["reservation_id"], event["delivered_pack_id"],
+                        event["returned_pack_id"], event["returned_energy_kwh"],
+                    )
+                    on_time_swaps += int(cursor <= _deadline_cursor(due_at, APPENDIX_A_MPC_PROFILE))
+
+                fallback = False
+                try:
+                    if policy == "C":
+                        data = _mpc_input(simulation, simulation.version,
+                                          APPENDIX_A_MPC_PROFILE, cursor)
+                        plan = plan_mpc(data)
+                        validate_plan(data, plan)
+                        if (not plan.hold_reserves_feasible
+                                or any(not item.feasible for item in plan.reservations)):
+                            raise InvalidPlan("MPC plan cannot preserve a firm reservation")
+                        preview = _preview_mpc_action(simulation, plan.action)
+                    else:
+                        preview = _preview_mpc_action(
+                            simulation, _benchmark_action(
+                                simulation, policy, target_stock, family_floors
+                            )
+                        )
+                    entry = simulation.commit(preview, planned=True)
+                except PlanningError:
+                    planner_failures += 1
+                    fallback = True
+                except (InvalidPlan, StalePlan, InvalidPreview, ValueError):
+                    vetoes += 1
+                    fallback = True
+                if fallback:
+                    fallbacks += 1
+                    entry = simulation.commit(_benchmark_safe_preview(simulation), planned=True)
+
+                entries.append(entry)
+                if policy == "B":
+                    floor_violations += _ready_pack_floor_violations(
+                        tuple(simulation.packs.values()), family_floors
+                    )
+                state_packs = tuple(simulation.packs.values())
+                state_reservations = tuple(simulation.reservations)
+                state_swaps = tuple(simulation.swap_ledger)
+                state_version = simulation.version
+
+            final_packs = tuple(simulation.packs.values())
+            terminal = _stock_by_family(final_packs)
+            target_shortfall = {
+                family: max(0.0, target - terminal.get(family, 0.0))
+                for family, target in sorted(target_stock.items())
+            }
+            dispatch = entries[0]
+            margin_components = {
+                "sale_revenue_brl": sum(
+                    item.export_kwh * APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[start + index]
+                    for index, item in enumerate(entries)
+                ),
+                "purchase_cost_brl": sum(
+                    item.import_kwh * APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[start + index]
+                    for index, item in enumerate(entries)
+                ),
+                "export_fees_brl": sum(
+                    item.export_kwh * initial.export_fee_brl_per_kwh for item in entries
+                ),
+                "synthetic_wear_brl": sum(
+                    initial.wear_brl_per_dc_kwh * (
+                        sum(charge.energy_added_kwh for charge in item.charge_allocations)
+                        + sum(export.energy_removed_kwh for export in item.allocations)
+                    )
+                    for item in entries
+                ),
+            }
+            initial_energy_kwh = sum(pack.energy_kwh for pack in initial.packs.values())
+            stock_change_from_swaps = sum(
+                swap.returned_energy_kwh - swap.delivered_energy_kwh for swap in state_swaps
+            )
+            throughput_change = sum(
+                sum(charge.energy_added_kwh for charge in item.charge_allocations)
+                - sum(export.energy_removed_kwh for export in item.allocations)
+                for item in entries
+            )
+            energy_balance_error = (
+                sum(pack.energy_kwh for pack in final_packs)
+                - initial_energy_kwh - stock_change_from_swaps - throughput_change
+            )
+            ledger_hash = hashlib.sha256(_json({
+                "ledger": [asdict(item) for item in entries],
+                "swaps": [asdict(item) for item in state_swaps],
+            }).encode("utf-8")).hexdigest()
+            policies.append({
+                "id": policy,
+                "description": descriptions[policy],
+                "input_sha256": input_hash_value,
+                "ledger_sha256": ledger_hash,
+                "initial_stock_kwh_by_family": initial_stock,
+                "first_action": {
+                    "mode": dispatch.mode,
+                    "import_kw": dispatch.import_kw,
+                    "import_kwh": dispatch.import_kwh,
+                    "export_kw": dispatch.export_kw,
+                    "export_kwh": dispatch.export_kwh,
+                    "service_feasible": dispatch.service_feasible,
+                },
+                "metrics": {
+                    "imported_kwh": sum(item.import_kwh for item in entries),
+                    "exported_kwh": sum(item.export_kwh for item in entries),
+                    "net_energy_margin_brl": sum(item.margin_brl for item in entries),
+                    "margin_components_brl": margin_components,
+                    "energy_balance_error_kwh": energy_balance_error,
+                    "swaps_on_time": on_time_swaps,
+                    "swaps_total": 1,
+                    "terminal_stock_kwh_by_family": terminal,
+                    "terminal_dispatchable_kwh_by_family": _stock_by_family(
+                        final_packs, dispatchable=True
+                    ),
+                    "terminal_target_kwh_by_family": target_stock,
+                    "fixed_stock_floor_kwh_by_family": family_floors,
+                    "terminal_target_shortfall_kwh_by_family": target_shortfall,
+                    "stock_floor_violations": floor_violations,
+                    "violations": 0,
+                    "vetoes": vetoes,
+                    "fallback_steps": fallbacks,
+                    "planner_failures": planner_failures,
+                    "validated_intervals": len(entries),
+                },
+            })
+
+        episodes.append({
+            "episode_id": episode_id,
+            "description": summary,
+            "seed": 0,
+            "source_cursor": start,
+            "intervals": BENCHMARK_INTERVALS,
+            "interval_minutes": APPENDIX_A_MPC_PROFILE.interval_minutes,
+            "forecast_intervals": HORIZON_STEPS,
+            "profile_version": APPENDIX_A_MPC_PROFILE.version,
+            "input_sha256": input_hash_value,
+            "events": [event],
+            "policies": policies,
+        })
+
+    return {
+        "synthetic": True,
+        "benchmark_version": "policy-comparison-v1",
+        "units": {"energy": "kWh AC", "margin": "BRL", "tariff": "BRL/kWh"},
+        "comparison_note": (
+            "S01/S02 are 32-interval (8-hour) episodes. Raw energy margins appear with terminal "
+            "stock and service; different terminal stocks are not equivalent outcomes. "
+            "No policy is declared superior."
+        ),
+        "tie_break": (
+            "A prioritizes reserved packs then due time/family/ID; B uses pack ID and sells before buying "
+            "when both thresholds match; MPC uses its deterministic solver and pack-ID order."
+        ),
+        "policies": [{"id": policy, "description": descriptions[policy]}
+                     for policy in ("A", "B", "C")],
+        "episodes": episodes,
+    }
 
 
 def _metrics(state: dict[str, object]) -> dict[str, float]:
@@ -584,6 +955,10 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 "mpc_tariff_profile": asdict(APPENDIX_A_MPC_PROFILE),
             }]
         }
+
+    @app.post("/v1/benchmarks/policy-comparison")
+    def policy_comparison():
+        return _policy_benchmark()
 
     @app.post("/v1/runs", status_code=201)
     def create_run(body: CreateRunRequest):

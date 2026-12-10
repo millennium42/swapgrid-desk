@@ -5,10 +5,14 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from api import create_app
+from api import _benchmark_action, _preview_mpc_action, create_app
+from mpc import PlanningError
+from simulation import Pack, Simulation
 
 
 class ApiContractTest(unittest.TestCase):
@@ -50,6 +54,139 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(snapshot["strategy"], "deterministic-baseline")
         self.assertEqual(len(snapshot["packs"]), 3)
         self.assertNotIn("credentials", snapshot)
+
+    def test_policy_benchmark_pairs_s01_s02_and_repeats_exactly(self) -> None:
+        first = self.client.post("/v1/benchmarks/policy-comparison", json={})
+        second = self.client.post("/v1/benchmarks/policy-comparison", json={})
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json(), second.json())
+
+        result = first.json()
+        self.assertTrue(result["synthetic"])
+        self.assertEqual([item["episode_id"] for item in result["episodes"]], ["S01", "S02"])
+        self.assertIn("No policy is declared superior", result["comparison_note"])
+        for episode in result["episodes"]:
+            self.assertEqual(episode["intervals"], 32)
+            self.assertEqual(episode["interval_minutes"], 15)
+            self.assertEqual(episode["forecast_intervals"], 32)
+            self.assertEqual(len(episode["events"]), 1)
+            self.assertEqual([policy["id"] for policy in episode["policies"]], ["A", "B", "C"])
+            self.assertEqual({policy["input_sha256"] for policy in episode["policies"]},
+                             {episode["input_sha256"]})
+            self.assertEqual({tuple(sorted(policy["initial_stock_kwh_by_family"].items()))
+                              for policy in episode["policies"]},
+                             {(('X', 9.0), ('Y', 3.0))})
+            for policy in episode["policies"]:
+                metrics = policy["metrics"]
+                action = policy["first_action"]
+                self.assertEqual(metrics["validated_intervals"], 32)
+                self.assertEqual(metrics["violations"], 0)
+                self.assertAlmostEqual(metrics["energy_balance_error_kwh"], 0.0, places=8)
+                self.assertEqual((metrics["swaps_on_time"], metrics["swaps_total"]), (1, 1))
+                self.assertAlmostEqual(action["import_kwh"], action["import_kw"] * 0.25, places=8)
+                self.assertAlmostEqual(action["export_kwh"], action["export_kw"] * 0.25, places=8)
+                self.assertLessEqual(metrics["imported_kwh"], 4.0 * 0.25 * 32 + 1e-9)
+                self.assertLessEqual(metrics["exported_kwh"], 3.0 * 0.25 * 32 + 1e-9)
+                components = metrics["margin_components_brl"]
+                self.assertAlmostEqual(
+                    metrics["net_energy_margin_brl"],
+                    components["sale_revenue_brl"] - components["purchase_cost_brl"]
+                    - components["export_fees_brl"] - components["synthetic_wear_brl"],
+                    places=7,
+                )
+                self.assertNotIn("swap_revenue_brl", components)
+
+            policies = {policy["id"]: policy for policy in episode["policies"]}
+            self.assertEqual(policies["A"]["metrics"]["exported_kwh"], 0.0)
+            self.assertEqual(policies["A"]["metrics"]["terminal_target_kwh_by_family"],
+                             {"X": 9.0, "Y": 3.0})
+            shortfall = policies["A"]["metrics"]["terminal_target_shortfall_kwh_by_family"]
+            self.assertAlmostEqual(shortfall["X"], 3.4)
+            self.assertEqual(shortfall["Y"], 0.0)
+            self.assertEqual(policies["A"]["metrics"]["terminal_dispatchable_kwh_by_family"]["X"],
+                             4.6)
+            b_metrics = policies["B"]["metrics"]
+            self.assertEqual(b_metrics["fixed_stock_floor_kwh_by_family"], {"X": 4.25, "Y": 2.5})
+            self.assertEqual(b_metrics["stock_floor_violations"], 0)
+            for family, floor in b_metrics["fixed_stock_floor_kwh_by_family"].items():
+                self.assertGreaterEqual(b_metrics["terminal_dispatchable_kwh_by_family"][family], floor)
+
+        cases = {item["episode_id"]: item for item in result["episodes"]}
+        s01 = {item["id"]: item for item in cases["S01"]["policies"]}
+        s02 = {item["id"]: item for item in cases["S02"]["policies"]}
+        self.assertGreater(s01["B"]["metrics"]["exported_kwh"], 0.0)
+        self.assertEqual(s02["B"]["metrics"]["exported_kwh"], 0.0)
+        self.assertGreater(s02["B"]["metrics"]["imported_kwh"], 0.0)
+        self.assertGreater(s01["C"]["first_action"]["import_kw"], 0.0)
+        self.assertEqual(s02["C"]["first_action"]["mode"], "hold")
+        self.assertEqual(s02["C"]["first_action"]["import_kw"], 0.0)
+        self.assertEqual(s02["C"]["first_action"]["export_kw"], 0.0)
+
+    def test_policy_a_charges_below_its_fixed_family_target(self) -> None:
+        simulation = Simulation(
+            packs=(Pack("X1", "X", 2.0, 1.0, 0.0,
+                        max_charge_kw=4.0, max_energy_kwh=5.0),),
+            reservations=(),
+            site_import_kw=4.0,
+        )
+        action = _benchmark_action(simulation, "A", {"X": 3.0}, {"X": 1.0})
+
+        self.assertGreater(action.import_kw, 0.0)
+        self.assertEqual(action.export_kw, 0.0)
+
+    def test_policy_b_sell_threshold_preserves_one_ready_pack_per_family(self) -> None:
+        floors = {"X": 4.25, "Y": 2.5}
+        simulation = Simulation(
+            packs=(
+                Pack("x-anchor", "X", 4.25, 4.0, 2.0),
+                Pack("x-surplus", "X", 4.60, 4.0, 2.0),
+                Pack("y-anchor", "Y", 3.0, 2.5, 1.0),
+            ),
+            reservations=(),
+            site_export_kw=3.0,
+            site_import_kw=4.0,
+            buy_price_brl_per_kwh=0.35,
+            sell_price_brl_per_kwh=0.60,
+        )
+        action = _benchmark_action(simulation, "B", {}, floors)
+        entry = simulation.commit(_preview_mpc_action(simulation, action), planned=True)
+
+        self.assertGreater(entry.export_kw, 0.0)
+        self.assertEqual(entry.import_kw, 0.0)
+        for family, floor in floors.items():
+            self.assertGreaterEqual(
+                max(pack.energy_kwh for pack in simulation.packs.values()
+                    if pack.family == family and pack.available and not pack.quarantined),
+                floor,
+            )
+
+    def test_policy_benchmark_falls_back_to_validated_hold_when_mpc_fails(self) -> None:
+        with patch("api.plan_mpc", side_effect=PlanningError("synthetic solver failure")):
+            response = self.client.post("/v1/benchmarks/policy-comparison", json={})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        for episode in response.json()["episodes"]:
+            mpc = next(item for item in episode["policies"] if item["id"] == "C")
+            metrics = mpc["metrics"]
+            self.assertEqual(metrics["planner_failures"], 32)
+            self.assertEqual(metrics["fallback_steps"], 32)
+            self.assertEqual(metrics["exported_kwh"], 0.0)
+            self.assertEqual(metrics["violations"], 0)
+
+    def test_policy_benchmark_vetoes_infeasible_mpc_plan(self) -> None:
+        infeasible_plan = SimpleNamespace(hold_reserves_feasible=False, reservations=())
+        with patch("api.plan_mpc", return_value=infeasible_plan), patch("api.validate_plan"):
+            response = self.client.post("/v1/benchmarks/policy-comparison", json={})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        for episode in response.json()["episodes"]:
+            mpc = next(item for item in episode["policies"] if item["id"] == "C")
+            metrics = mpc["metrics"]
+            self.assertEqual(metrics["vetoes"], 32)
+            self.assertEqual(metrics["fallback_steps"], 32)
+            self.assertEqual(metrics["exported_kwh"], 0.0)
+            self.assertEqual(metrics["violations"], 0)
 
     def test_concurrent_step_retry_is_idempotent_and_next_interval_can_commit(self) -> None:
         run_id = self.create_run()

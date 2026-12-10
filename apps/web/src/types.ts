@@ -150,3 +150,70 @@ export interface Report extends RunSnapshot {
   trace_id: string
   trace: TraceEvent[]
 }
+
+export interface PolicyBenchmarkMetrics {
+  imported_kwh: number
+  exported_kwh: number
+  net_energy_margin_brl: number
+  margin_components_brl: {
+    sale_revenue_brl: number
+    purchase_cost_brl: number
+    export_fees_brl: number
+    synthetic_wear_brl: number
+  }
+  energy_balance_error_kwh: number
+  swaps_on_time: number
+  swaps_total: number
+  terminal_stock_kwh_by_family: Record<string, number>
+  terminal_dispatchable_kwh_by_family: Record<string, number>
+  terminal_target_kwh_by_family: Record<string, number>
+  terminal_target_shortfall_kwh_by_family: Record<string, number>
+  fixed_stock_floor_kwh_by_family: Record<string, number>
+  stock_floor_violations: number
+  violations: number
+  vetoes: number
+  fallback_steps: number
+  planner_failures: number
+  validated_intervals: number
+}
+
+export interface PolicyBenchmarkPolicy {
+  id: 'A' | 'B' | 'C'
+  description: string
+  input_sha256: string
+  ledger_sha256: string
+  initial_stock_kwh_by_family: Record<string, number>
+  first_action: {
+    mode: 'charge' | 'export' | 'hold'
+    import_kw: number
+    import_kwh: number
+    export_kw: number
+    export_kwh: number
+    service_feasible: boolean
+  }
+  metrics: PolicyBenchmarkMetrics
+}
+
+export interface PolicyBenchmarkEpisode {
+  episode_id: string
+  description: string
+  seed: number
+  source_cursor: number
+  intervals: number
+  interval_minutes: number
+  forecast_intervals: number
+  profile_version: string
+  input_sha256: string
+  events: { cursor: number; source_cursor: number; virtual_time: string; type: string }[]
+  policies: PolicyBenchmarkPolicy[]
+}
+
+export interface PolicyBenchmark {
+  synthetic: true
+  benchmark_version: string
+  units: { energy: string; margin: string; tariff: string }
+  comparison_note: string
+  tie_break: string
+  policies: { id: 'A' | 'B' | 'C'; description: string }[]
+  episodes: PolicyBenchmarkEpisode[]
+}

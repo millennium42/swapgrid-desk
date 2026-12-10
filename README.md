@@ -9,6 +9,7 @@ SwapGrid Desk is a synthetic battery swap station (BSS) dispatch simulator. All 
 - A thin FastAPI service exposes isolated 24-hour replays with 96 intervals, enumerated events, trace, and report. SQLite stores the cursor, ledger, and idempotency receipts in the local user profile.
 - `apps/web` is a React + TypeScript Control Room for that local API. It is labelled `SIMULATION` and `DETERMINISTIC` and does not expose live control or unsupported solver features.
 - `mpc.py` is a deterministic planner using SciPy's MILP interface and HiGHS. The local API and Control Room support versioned MPC previews; the baseline path remains available.
+- A one-click paired benchmark compares deterministic policies A/B/C on synthetic S01 and S02 episodes using isolated simulation state and the existing profile/validator.
 - The checks use Python 3.10+ and `unittest`; the API runtime uses FastAPI, Pydantic, and Uvicorn, and its contract tests use HTTPX2. The MPC module requires SciPy.
 - Initial implementation baseline: 2026-12-09, using the fixture from specification version 2.0 dated 2026-12-08.
 
@@ -64,6 +65,20 @@ The local API exposes `POST /v1/runs/{id}/plan` with an empty JSON object. It us
 
 The initial tariff window demonstrates S01: buying at R$0.35/kWh can be optimal before later R$1.20/kWh sales, after conversion losses and synthetic wear. Intervals 48–79 demonstrate S02: buy at R$0.35 and sell at R$0.50 does not justify a round trip, so the plan holds. These values are synthetic and known to this replay only; they are not live tariffs or forecasts. The API rejects dispatches after interval 96. It does not execute the remaining 32-step optimization trajectory in a batch.
 
+## Paired policy benchmark
+
+The Control Room button **Run policy comparison** calls `POST /v1/benchmarks/policy-comparison`. It runs two 32-interval (8-hour) episodes from the existing Appendix A profile. S01 starts at replay cursor 0; S02 starts at cursor 48. Each episode uses seed 0, the same initial stock, reservation, synthetic on-time swap event, tariffs, and limits for all three policies. The response includes a shared SHA-256 input hash and a ledger hash for each policy.
+
+- **A** keeps the initial family stock target fixed for the whole episode: X 9.00 kWh and Y 3.00 kWh. It never exports and charges below target when compatible charging capacity is available. The X shortfall remains visible when the fixture has no X charger, including the synthetic quarantined return.
+- **B** buys when the observed buy tariff is at or below R$0.35/kWh and sells when the observed sell tariff is at or above R$0.60/kWh. If both thresholds match, it sells first. It keeps at least one dispatchable pack per family at a fixed floor: one X pack at or above 4.25 kWh and one Y pack at or above 2.50 kWh. These family floors are explicit benchmark parameters, separate from each pack's physical `min_residual_kwh`. Packs are considered in ascending ID order. All actions pass `Simulation.commit`.
+- **C** reuses the current rolling MPC and `validate_plan`. At each step it receives only the next 32 tariff values present in the existing profile, then commits one action. It does not load prices beyond that profile.
+
+Every policy receives an independent copy of the same episode state and the same scheduled swap at relative interval 2. The summary reports AC kWh, net energy margin, swaps on time/total, total and dispatchable terminal stock by family, target shortfall, physical violations, validator vetoes, and fallback use. Margin includes sale revenue, purchase cost, export fees, and synthetic wear; swap revenue is excluded. A fallback uses a validated reserve recovery charge when needed or HOLD with zero export. A/B/C pack ordering is deterministic, and the MPC solver's pack variables are ID-sorted.
+
+These are fixed synthetic cases, not a 24-hour distribution or evidence of policy superiority. S02's initial 32-price window has R$0.35/kWh buy and R$0.50/kWh sell; later rolling MPC steps may see later prices from the same source profile as its window advances. Raw margins are shown alongside terminal stock and service, so results with different terminal stock are not equivalent outcomes. No measured equipment, customer data, external model, or hardware is involved.
+
+Recorded API, test, and browser evidence: [advance 11 validation report](docs/validation/advance-11-policy-benchmark.md).
+
 ## Test matrix
 
 | Case | Expected result | Evidence in test |
@@ -76,6 +91,7 @@ The initial tariff window demonstrates S01: buying at R$0.35/kWh can be optimal 
 | Section 5 round trip | 1.00 kWh bought at R$0.35 yields 0.90 kWh DC; selling 0.81 kWh at R$1.20 gives R$0.514 total, while R$0.50 gives −R$0.053 | `test_section_five_round_trip_arithmetic` |
 | MPC known-tariff round trip vs HOLD | MILP uses only the 32 supplied prices, respects terminal inventory, reports purchase/sale/fee/wear terms, earns synthetic R$0.514 at a R$1.20 sale, and holds when the R$0.50 sale would net −R$0.053 | `test_round_trip_objective_and_hold_comparison` |
 | Variant profile S01 and S02 | Profitable future spread buys at the current low interval; a R$0.50 sale against R$0.35 buying holds after losses and wear | `test_variant_profile_covers_s01_profitable_buy_and_s02_hold` |
+| Paired policy benchmark | S01/S02 use one input hash across A/B/C; repeated runs match, all intervals pass the physical validator, energy balances close, B holds its fixed family floors, and C falls back without export on an infeasible plan or planner failure | `test_policy_benchmark_pairs_s01_s02_and_repeats_exactly`, `test_policy_benchmark_vetoes_infeasible_mpc_plan`, `test_policy_benchmark_falls_back_to_validated_hold_when_mpc_fails` |
 | MPC firm reservation | A reachable deadline is met; a target above pack capacity is marked infeasible with a reported shortfall | `test_firm_reserve_is_met_or_reported_infeasible` |
 | MPC physical limits and exclusivity | Site import/export limits, pack modes, and point-of-connection mode are checked independently | `test_site_limits_and_site_exclusivity_are_checked`, `test_plan_rejects_stale_snapshot_and_simultaneous_pack_modes` |
 | MPC stale or invalid plan | Version/hash changes and simultaneous pack charge/discharge are rejected independently of the solver | `test_plan_rejects_stale_snapshot_and_simultaneous_pack_modes` |
@@ -98,7 +114,7 @@ The initial tariff window demonstrates S01: buying at R$0.35/kWh can be optimal 
 
 ## Scope and limits
 
-The deterministic replay persists a 96-step cursor, but remains a synthetic fixture. It models either AC import or AC export over 0.25 hours, per-pack power limits, charge/discharge efficiencies, pack-side DC energy changes, capacity/residual limits, and synthetic wear of R$0.06 per DC kWh of throughput. An MPC candidate is planned over 32 known intervals, while each API request commits at most its first action. A swap can be recorded at or before its reservation deadline: the assigned pack leaves stock and an explicitly metered, distinct return enters quarantine. The return stays out of dispatch and MPC until an explicit inspection release flow exists; inspection and release are not implemented in this slice. Swap records do not add revenue to energy margin. The API outputs identify `deterministic-baseline` and `deterministic-mpc`; neither is an agent or AI. The replay clock does not control physical equipment, and the arithmetic checks are not a demo benchmark.
+The deterministic replay persists a 96-step cursor, but remains a synthetic fixture. It models either AC import or AC export over 0.25 hours, per-pack power limits, charge/discharge efficiencies, pack-side DC energy changes, capacity/residual limits, and synthetic wear of R$0.06 per DC kWh of throughput. An MPC candidate is planned over 32 known intervals, while each API request commits at most its first action. The paired benchmark also runs fixed 32-step S01/S02 comparisons; it is a narrow synthetic benchmark, not a measured operational result or a 24-hour distribution. A swap can be recorded at or before its reservation deadline: the assigned pack leaves stock and an explicitly metered, distinct return enters quarantine. The return stays out of dispatch and MPC until an explicit inspection release flow exists; inspection and release are not implemented in this slice. Swap records do not add revenue to energy margin. The API outputs identify `deterministic-baseline` and `deterministic-mpc`; neither is an agent or AI. The replay clock does not control physical equipment.
 
 Calculations retain Python floating-point precision; the tests compare derived values with tolerances instead of rounding money or energy to display units.
 

@@ -7,12 +7,13 @@ import {
   createRun,
   getReport,
   getRun,
+  getPolicyBenchmark,
   getScenarios,
   getTrace,
   planMpc,
   setPackAvailability,
 } from './api'
-import type { MpcCandidate, Pack, Reservation, RunSnapshot, Scenario, TariffProfile, TraceEvent } from './types'
+import type { MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, TariffProfile, TraceEvent } from './types'
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
@@ -72,12 +73,14 @@ function App() {
   const [run, setRun] = useState<RunSnapshot | null>(null)
   const [mpcCandidate, setMpcCandidate] = useState<MpcCandidate | null>(null)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
   const [dispatchMode, setDispatchMode] = useState<'baseline' | 'mpc'>('baseline')
   const [playback, setPlayback] = useState<'paused' | 'playing' | 'pausing'>('paused')
   const [lastMpcPlan, setLastMpcPlan] = useState<MpcCandidate | null>(null)
+  const [benchmark, setBenchmark] = useState<PolicyBenchmark | null>(null)
+  const [benchmarkError, setBenchmarkError] = useState('')
   const runIdRef = useRef<string | null>(null)
   const runRef = useRef<RunSnapshot | null>(null)
   const candidateRef = useRef<MpcCandidate | null>(null)
@@ -282,6 +285,22 @@ function App() {
       setNotice('JSON report downloaded.')
     } catch (error) {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'Could not export this report.'))
+    } finally {
+      setBusy(null)
+      restoreKeyboardFocus()
+    }
+  }
+
+  async function runPolicyBenchmark() {
+    rememberKeyboardFocus()
+    setBusy('benchmark')
+    setFailure(null)
+    setBenchmarkError('')
+    try {
+      setBenchmark(await getPolicyBenchmark())
+      setNotice('Synthetic S01/S02 comparison finished. No winner is declared.')
+    } catch (error) {
+      setBenchmarkError(error instanceof ApiFailure ? friendlyError(error) : 'The policy comparison could not be completed.')
     } finally {
       setBusy(null)
       restoreKeyboardFocus()
@@ -538,6 +557,50 @@ function App() {
           <div><h2>No run is active</h2><p>{scenarios.length ? scenarios[0].summary : 'No scenarios are available from the local API.'}</p></div>
           <span className="empty-callout">Start a run to inspect packs and reservations.</span>
         </section>}
+
+        <section className="panel benchmark-panel" aria-labelledby="benchmark-title" aria-busy={busy === 'benchmark'}>
+          <div className="benchmark-panel-heading">
+            <PanelHeading id="benchmark-title" eyebrow="PAIRED POLICY BENCHMARK" title="Compare synthetic policies" suffix={<span className="count-chip">S01 · S02</span>} />
+            <button className="button button-secondary" type="button" onClick={() => void runPolicyBenchmark()} disabled={busy !== null || playback !== 'paused'}>
+              {busy === 'benchmark' ? 'Comparing…' : benchmark ? 'Run comparison again' : 'Run policy comparison'}
+            </button>
+          </div>
+          <p className="benchmark-intro" id="benchmark-note">A holds its initial family targets fixed at X 9.00 kWh and Y 3.00 kWh, charging below target when physical capacity permits, and never exports. B buys at or below R$0.35/kWh and sells at or above R$0.60/kWh; it keeps one dispatchable pack per family at fixed floors of X 4.25 kWh and Y 2.50 kWh. C is the current rolling MPC. Energy margin excludes swap revenue. Each 32-step episode uses the same profile inputs, initial state, and synthetic swap event for all three policies.</p>
+          {benchmarkError && <p className="benchmark-error" role="alert">{benchmarkError}</p>}
+          {benchmark && <div className="benchmark-episodes" aria-live="polite">
+            {benchmark.episodes.map((episode) => <section className="benchmark-episode" key={episode.episode_id} aria-labelledby={`benchmark-${episode.episode_id}`}>
+              <div className="benchmark-episode-heading">
+                <div><p className="panel-eyebrow">{episode.episode_id} · {episode.intervals} × {episode.interval_minutes} MIN · SEED {episode.seed}</p><h3 id={`benchmark-${episode.episode_id}`}>{episode.description}</h3></div>
+                <code title={episode.input_sha256}>INPUT SHA256 · {episode.input_sha256.slice(0, 16)}</code>
+              </div>
+              <div className="benchmark-policy-grid">
+                {episode.policies.map((policy) => <article className="benchmark-policy" key={policy.id}>
+                  <h4>Policy {policy.id}</h4>
+                  <p>{policy.description}</p>
+                  <dl className="benchmark-metrics">
+                    <div><dt>AC imported</dt><dd>{energy(policy.metrics.imported_kwh)} kWh</dd></div>
+                    <div><dt>AC exported</dt><dd>{energy(policy.metrics.exported_kwh)} kWh</dd></div>
+                    <div><dt>Net energy margin</dt><dd>{brl.format(policy.metrics.net_energy_margin_brl)}</dd></div>
+                    <div><dt>Swaps on time / total</dt><dd>{policy.metrics.swaps_on_time} / {policy.metrics.swaps_total}</dd></div>
+                    <div><dt>Family X stock</dt><dd>{energy(policy.metrics.terminal_stock_kwh_by_family.X ?? 0)} kWh</dd></div>
+                    <div><dt>Family Y stock</dt><dd>{energy(policy.metrics.terminal_stock_kwh_by_family.Y ?? 0)} kWh</dd></div>
+                    <div><dt>Violations / vetoes</dt><dd>{policy.metrics.violations} / {policy.metrics.vetoes}</dd></div>
+                    <div><dt>Fallback steps</dt><dd>{policy.metrics.fallback_steps}</dd></div>
+                  </dl>
+                  <details className="benchmark-audit"><summary>Stock target and accounting</summary>
+                    <p>Fixed target · X {energy(policy.metrics.terminal_target_kwh_by_family.X ?? 0)} kWh · Y {energy(policy.metrics.terminal_target_kwh_by_family.Y ?? 0)} kWh · B ready-pack floors · X {energy(policy.metrics.fixed_stock_floor_kwh_by_family.X ?? 0)} kWh · Y {energy(policy.metrics.fixed_stock_floor_kwh_by_family.Y ?? 0)} kWh</p>
+                    <p>Terminal target shortfall · X {energy(policy.metrics.terminal_target_shortfall_kwh_by_family.X ?? 0)} kWh · Y {energy(policy.metrics.terminal_target_shortfall_kwh_by_family.Y ?? 0)} kWh</p>
+                    <p>B ready-pack floor violations · {policy.metrics.stock_floor_violations}</p>
+                    <p>Dispatchable stock · X {energy(policy.metrics.terminal_dispatchable_kwh_by_family.X ?? 0)} kWh · Y {energy(policy.metrics.terminal_dispatchable_kwh_by_family.Y ?? 0)} kWh</p>
+                    <p>Energy balance error · {policy.metrics.energy_balance_error_kwh.toExponential(2)} kWh</p>
+                    <p>Validated intervals · {policy.metrics.validated_intervals} · planner failures · {policy.metrics.planner_failures}</p>
+                  </details>
+                </article>)}
+              </div>
+            </section>)}
+            <p className="benchmark-caveat">{benchmark.comparison_note} All prices, stock values, limits, and results are synthetic.</p>
+          </div>}
+        </section>
 
         {run && <>
           <div className="work-grid">
