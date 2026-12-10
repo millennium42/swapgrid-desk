@@ -83,14 +83,18 @@ export interface MpcEconomics {
 
 export interface MpcCandidate {
   candidate_id: string
-  candidate_ids: string[]
-  snapshot_version: number
-  cursor: number
-  virtual_time: string
-  input_hash: string
-  candidate_set_hash: string
-  profile_version: string
-  strategy: 'deterministic-mpc'
+  candidate_hash: string
+  contract_version: 'mpc-candidate.v2'
+  criterion_id: 'SERVICE_CONSERVATIVE' | 'ADJUSTED_MARGIN'
+  criterion_label: string
+  rationale: string
+  service: {
+    reservation_feasible_count: number
+    reservation_eligible_count: number
+    reservation_count: number
+    reservation_shortfall_kwh: number
+    first_action_feasible: boolean
+  }
   plan: {
     input_version: number
     input_hash: string
@@ -116,6 +120,27 @@ export interface MpcCandidate {
     highs_version: string
     solver_message: string
   }
+}
+
+export interface MpcCandidateSet {
+  contract_version: 'mpc-candidate-set.v2'
+  candidate_set_id: string
+  candidate_ids: string[]
+  candidate_count: number
+  snapshot_version: number
+  cursor: number
+  virtual_time: string
+  input_hash: string
+  candidate_hashes: Record<string, string>
+  candidate_set_hash: string
+  profile_version: string
+  strategy: 'deterministic-mpc'
+  omissions: {
+    criterion_id: string
+    reason_code: 'DUPLICATE_FIRST_ACTION' | 'OBJECTIVE_UNAVAILABLE' | 'NO_STRESS_INPUTS'
+    detail: string
+  }[]
+  candidates: MpcCandidate[]
 }
 
 export type DecisionRecommendedAction = 'BUY' | 'HOLD' | 'SELL'
@@ -149,11 +174,15 @@ export interface DecisionEvidence {
 }
 
 export interface DecisionAgentResponse {
-  contract_version: 'decision-agent.v1'
+  contract_version: 'decision-agent.v2'
   source: 'LOCAL_DETERMINISTIC_POLICY'
   snapshot_version: number
   input_hash: string | null
+  candidate_set_id: string | null
+  candidate_ids: string[]
   candidate_set_hash: string | null
+  candidate_hash: string | null
+  decision_id: string | null
   candidate_id: string | null
   candidate_count: number
   status: 'OK' | 'DEGRADED' | 'ABSTAIN'

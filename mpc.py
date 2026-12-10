@@ -125,6 +125,27 @@ class MPCPlan:
     solver_message: str
 
 
+@dataclass(frozen=True)
+class PlannedCandidate:
+    criterion_id: str
+    criterion_label: str
+    rationale: str
+    plan: MPCPlan
+
+
+@dataclass(frozen=True)
+class CandidateOmission:
+    criterion_id: str
+    reason_code: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class MPCPlanSet:
+    candidates: tuple[PlannedCandidate, ...]
+    omissions: tuple[CandidateOmission, ...]
+
+
 @dataclass
 class _Model:
     objective: list[float]
@@ -248,7 +269,13 @@ def _reservation_capacity(data: MPCInput) -> dict[str, ReserveStatus]:
     }
 
 
-def _build_model(data: MPCInput, baseline_reserves: dict[str, ReserveStatus]) -> _Model:
+def _build_model(
+    data: MPCInput,
+    baseline_reserves: dict[str, ReserveStatus],
+    objective_criterion: str = "ADJUSTED_MARGIN",
+) -> _Model:
+    if objective_criterion not in {"SERVICE_CONSERVATIVE", "ADJUSTED_MARGIN"}:
+        raise ValueError("unsupported MPC objective criterion")
     lower: list[float] = []
     upper: list[float] = []
     integrality: list[int] = []
@@ -310,15 +337,19 @@ def _build_model(data: MPCInput, baseline_reserves: dict[str, ReserveStatus]) ->
                         energy[pack.id][step]: -1.0,
                         c: -STEP_HOURS * pack.eta_charge,
                         d: STEP_HOURS / pack.eta_discharge}, lo=0.0, hi=0.0)
-            objective[c] += STEP_HOURS * (
-                data.known_buy_prices_brl_per_kwh[step]
-                + data.wear_brl_per_dc_kwh * pack.eta_charge
-            )
-            objective[d] += STEP_HOURS * (
-                -data.known_sell_prices_brl_per_kwh[step]
-                + data.export_fee_brl_per_kwh
-                + data.wear_brl_per_dc_kwh / pack.eta_discharge
-            )
+            if objective_criterion == "SERVICE_CONSERVATIVE":
+                objective[c] += STEP_HOURS * pack.eta_charge
+                objective[d] += STEP_HOURS / pack.eta_discharge
+            else:
+                objective[c] += STEP_HOURS * (
+                    data.known_buy_prices_brl_per_kwh[step]
+                    + data.wear_brl_per_dc_kwh * pack.eta_charge
+                )
+                objective[d] += STEP_HOURS * (
+                    -data.known_sell_prices_brl_per_kwh[step]
+                    + data.export_fee_brl_per_kwh
+                    + data.wear_brl_per_dc_kwh / pack.eta_discharge
+                )
 
     for step in range(HORIZON_STEPS):
         grid_mode = grid_import_mode[step]
@@ -457,7 +488,8 @@ def _action_from_solution(data: MPCInput, model: _Model, values: list[float], st
 
 
 def _validate_candidate(data: MPCInput, model: _Model, values: list[float],
-                        baseline: dict[str, ReserveStatus], result) -> tuple[
+                        baseline: dict[str, ReserveStatus], result,
+                        objective_criterion: str) -> tuple[
                             tuple[StepAction, ...], tuple[ReserveStatus, ...], Economics
                         ]:
     if not all(_finite(value) for value in values):
@@ -502,15 +534,31 @@ def _validate_candidate(data: MPCInput, model: _Model, values: list[float],
         due_energy[item.id], max(0.0, item.min_energy_kwh - due_energy[item.id]),
         due_energy[item.id] + _TOL >= item.min_energy_kwh,
     ) for item in data.reservations)
-    if not _close(total.net_margin_brl, -float(result.fun)):
-        raise InvalidPlan("independent economic check does not match the MILP objective")
+    if objective_criterion == "ADJUSTED_MARGIN":
+        if not _close(total.net_margin_brl, -float(result.fun)):
+            raise InvalidPlan("independent economic check does not match the MILP objective")
+    else:
+        cycling_dc_kwh = sum(
+            STEP_HOURS * sum(
+                next(pack for pack in data.packs if pack.id == power.pack_id).eta_charge
+                * power.charge_kw
+                + power.discharge_kw
+                / next(pack for pack in data.packs if pack.id == power.pack_id).eta_discharge
+                for power in action.packs
+            )
+            for action in actions
+        )
+        if not _close(cycling_dc_kwh, float(result.fun)):
+            raise InvalidPlan("independent DC-throughput check does not match the MILP objective")
     return tuple(actions), statuses, total
 
 
-def plan_mpc(data: MPCInput) -> MPCPlan:
-    """Solve the 32-step MILP, independently validate it, and expose only step one."""
+def plan_mpc(data: MPCInput, objective_criterion: str = "ADJUSTED_MARGIN") -> MPCPlan:
+    """Solve a service-protected 32-step MILP and expose its validated first action."""
+    if objective_criterion not in {"SERVICE_CONSERVATIVE", "ADJUSTED_MARGIN"}:
+        raise ValueError("objective_criterion must be a supported deterministic MPC profile")
     baseline = _reservation_capacity(data)
-    model = _build_model(data, baseline)
+    model = _build_model(data, baseline, objective_criterion)
     if model.slack:
         reserve_objective = [0.0] * len(model.objective)
         for index in model.slack.values():
@@ -521,7 +569,7 @@ def plan_mpc(data: MPCInput) -> MPCPlan:
     else:
         result = _run(model, model.objective)
     actions, reserves, horizon_economics = _validate_candidate(
-        data, model, result.x.tolist(), baseline, result
+        data, model, result.x.tolist(), baseline, result, objective_criterion
     )
     _, action_economics = _check_action(
         data, actions[0], {pack.id: pack.energy_kwh for pack in data.packs}, 0
@@ -534,6 +582,61 @@ def plan_mpc(data: MPCInput) -> MPCPlan:
             >= item.min_energy_kwh for item in data.reservations),
         "scipy.optimize.milp / HiGHS", scipy_version, highs_version, result.message,
     )
+
+
+def _same_first_action(left: StepAction, right: StepAction) -> bool:
+    if (not _close(left.import_kw, right.import_kw)
+            or not _close(left.export_kw, right.export_kw)
+            or len(left.packs) != len(right.packs)):
+        return False
+    return all(
+        first.pack_id == second.pack_id
+        and _close(first.charge_kw, second.charge_kw)
+        and _close(first.discharge_kw, second.discharge_kw)
+        for first, second in zip(left.packs, right.packs)
+    )
+
+
+def plan_mpc_candidate_set(data: MPCInput) -> MPCPlanSet:
+    """Build up to two distinct first-step alternatives under one snapshot hash."""
+    candidates: list[PlannedCandidate] = []
+    omissions: list[CandidateOmission] = []
+    profiles = (
+        (
+            "SERVICE_CONSERVATIVE",
+            "Service first · minimum DC throughput",
+            "Minimize firm-reservation shortfall first, then minimize DC throughput over the horizon.",
+        ),
+        (
+            "ADJUSTED_MARGIN",
+            "Adjusted margin · service protected",
+            "Maximize synthetic energy margin after fixing the lowest achievable firm-reservation shortfall.",
+        ),
+    )
+    for index, (criterion_id, label, rationale) in enumerate(profiles):
+        try:
+            plan = plan_mpc(data, criterion_id)
+        except PlanningError:
+            if index == 0:
+                raise
+            omissions.append(CandidateOmission(
+                criterion_id, "OBJECTIVE_UNAVAILABLE",
+                "The independent MILP solve did not produce an optimal validated plan for this criterion.",
+            ))
+            continue
+        if any(_same_first_action(candidate.plan.action, plan.action) for candidate in candidates):
+            omissions.append(CandidateOmission(
+                criterion_id, "DUPLICATE_FIRST_ACTION",
+                "This criterion produced a first action already present in the same independently validated candidate set.",
+            ))
+            continue
+        candidates.append(PlannedCandidate(criterion_id, label, rationale, plan))
+
+    omissions.append(CandidateOmission(
+        "OBSERVED_TARIFF_STRESS", "NO_STRESS_INPUTS",
+        "The current snapshot supplies one deterministic tariff path and no uncertainty bounds or stress cases.",
+    ))
+    return MPCPlanSet(tuple(candidates), tuple(omissions))
 
 
 def validate_plan(data: MPCInput, plan: MPCPlan) -> None:

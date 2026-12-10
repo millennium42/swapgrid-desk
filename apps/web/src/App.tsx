@@ -20,8 +20,9 @@ import {
 import { MarketAssessmentPanel } from './MarketAssessmentPanel.mjs'
 import { ServiceAssessmentPanel } from './ServiceAssessmentPanel.mjs'
 import { HealthCapacityAssessmentPanel } from './HealthCapacityAssessmentPanel.mjs'
-import { DecisionAgentPanel, isValidDecision } from './DecisionAgentPanel.mjs'
-import type { DecisionAgentResponse, HealthCapacityAssessment, MarketAssessment, MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, ServiceAssessment, TariffProfile, TraceEvent } from './types'
+import { DecisionAgentPanel, isValidCandidateSet, isValidDecision } from './DecisionAgentPanel.mjs'
+import { CandidateComparisonPanel } from './CandidateComparisonPanel.mjs'
+import type { DecisionAgentResponse, HealthCapacityAssessment, MarketAssessment, MpcCandidate, MpcCandidateSet, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, ServiceAssessment, TariffProfile, TraceEvent } from './types'
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
@@ -79,7 +80,7 @@ function App() {
   const [scenarioError, setScenarioError] = useState<ApiFailure | null>(null)
   const [runId, setRunId] = useState<string | null>(null)
   const [run, setRun] = useState<RunSnapshot | null>(null)
-  const [mpcCandidate, setMpcCandidate] = useState<MpcCandidate | null>(null)
+  const [mpcCandidate, setMpcCandidate] = useState<MpcCandidateSet | null>(null)
   const [decisionState, setDecisionState] = useState<{ runId: string; result: DecisionAgentResponse } | null>(null)
   const [decisionStale, setDecisionStale] = useState(false)
   const [trace, setTrace] = useState<TraceEvent[]>([])
@@ -88,7 +89,7 @@ function App() {
   const [notice, setNotice] = useState('')
   const [dispatchMode, setDispatchMode] = useState<'baseline' | 'mpc'>('baseline')
   const [playback, setPlayback] = useState<'paused' | 'playing' | 'pausing'>('paused')
-  const [lastMpcPlan, setLastMpcPlan] = useState<MpcCandidate | null>(null)
+  const [lastMpcPlan, setLastMpcPlan] = useState<{ cursor: number; selected: MpcCandidate } | null>(null)
   const [benchmark, setBenchmark] = useState<PolicyBenchmark | null>(null)
   const [benchmarkError, setBenchmarkError] = useState('')
   const [marketAssessment, setMarketAssessment] = useState<MarketAssessment | null>(null)
@@ -96,7 +97,7 @@ function App() {
   const [healthCapacityAssessment, setHealthCapacityAssessment] = useState<{ runId: string; result: HealthCapacityAssessment } | null>(null)
   const runIdRef = useRef<string | null>(null)
   const runRef = useRef<RunSnapshot | null>(null)
-  const candidateRef = useRef<MpcCandidate | null>(null)
+  const candidateRef = useRef<MpcCandidateSet | null>(null)
   const decisionRef = useRef<{ runId: string; result: DecisionAgentResponse } | null>(null)
   const dispatchModeRef = useRef<'baseline' | 'mpc'>('baseline')
   const playbackRef = useRef(false)
@@ -119,7 +120,7 @@ function App() {
     })
   }
 
-  function keepCandidate(candidate: MpcCandidate | null) {
+  function keepCandidate(candidate: MpcCandidateSet | null) {
     candidateRef.current = candidate
     setMpcCandidate(candidate)
   }
@@ -180,7 +181,7 @@ function App() {
     return snapshot
   }
 
-  async function quoteCandidate(runId: string, snapshotVersion: number, candidate?: MpcCandidate) {
+  async function quoteCandidate(runId: string, snapshotVersion: number, candidate?: MpcCandidateSet) {
     const result = await requestDecision(runId, snapshotVersion, candidate)
     if (runIdRef.current === runId) {
       keepDecision({ runId, result })
@@ -279,8 +280,8 @@ function App() {
       const validDecision = isValidDecision(
         decision, currentRun.run_id, currentRun.run_id, latest.snapshot_version, candidate,
       )
-      if (validDecision && decision.status !== 'ABSTAIN' && decision.candidate_id === candidate.candidate_id) {
-        setNotice('The local Decisor returned a preview-only quote. Only this candidate’s validated first 15-minute action is eligible for the one-step control.')
+      if (validDecision && decision.status !== 'ABSTAIN' && candidate.candidate_ids.includes(decision.candidate_id ?? '')) {
+        setNotice('The local Decisor compared the emitted options and returned a preview-only quote. Only the selected option’s validated first 15-minute action is eligible for the one-step control.')
       } else if (!validDecision) {
         setNotice('The Decisor response did not validate against this run, snapshot, candidate, hashes, action, or evidence. No candidate was approved.')
       } else {
@@ -467,8 +468,9 @@ function App() {
       }
 
       const mode = dispatchModeRef.current
-      let candidate: MpcCandidate | null = null
+      let candidate: MpcCandidateSet | null = null
       let selectedCandidateId: string | undefined
+      let selectedDecisionId: string | undefined
       if (mode === 'mpc') {
         setBusy('plan')
         const cached = !automatic ? candidateRef.current : null
@@ -487,17 +489,20 @@ function App() {
           && priorDecision.result.status !== 'ABSTAIN'
           && priorDecision.result.snapshot_version === snapshot.snapshot_version
           && priorDecision.result.input_hash === candidate.input_hash
+          && priorDecision.result.candidate_set_id === candidate.candidate_set_id
           && priorDecision.result.candidate_set_hash === candidate.candidate_set_hash
-          && priorDecision.result.candidate_id === candidate.candidate_id
           ? priorDecision.result : null
         const decision = cachedDecision ?? await quoteCandidate(id, snapshot.snapshot_version, candidate)
-        const action = candidate.plan.action
-        const expectedAction = action.import_kw > 1e-9 ? 'BUY' : action.export_kw > 1e-9 ? 'SELL' : 'HOLD'
         const validDecision = isValidDecision(
           decision, id, id, snapshot.snapshot_version, candidate,
         )
-        if (!validDecision || decision.status === 'ABSTAIN' || decision.candidate_id !== candidate.candidate_id
-            || decision.recommended_action !== expectedAction) {
+        const selected = candidate.candidates.find((item) => item.candidate_id === decision.candidate_id)
+        const action = selected?.plan.action
+        const expectedAction = action
+          ? action.import_kw > 1e-9 ? 'BUY' : action.export_kw > 1e-9 ? 'SELL' : 'HOLD'
+          : null
+        if (!validDecision || decision.status === 'ABSTAIN' || !selected
+            || decision.recommended_action !== expectedAction || !decision.decision_id) {
           keepCandidate(candidate)
           setNotice(validDecision
             ? `The Decisor abstained (${decision.fallback_code}) or returned a mismatched candidate. No step was committed.`
@@ -508,12 +513,16 @@ function App() {
           keepCandidate(candidate)
           return false
         }
-        selectedCandidateId = decision.candidate_id
+        selectedCandidateId = decision.candidate_id ?? undefined
+        selectedDecisionId = decision.decision_id
       }
 
       setBusy('step')
-      await advanceStep(id, snapshot.snapshot_version, selectedCandidateId)
-      if (candidate) setLastMpcPlan(candidate)
+      await advanceStep(id, snapshot.snapshot_version, selectedCandidateId, selectedDecisionId)
+      if (candidate && selectedCandidateId) {
+        const selected = candidate.candidates.find((item) => item.candidate_id === selectedCandidateId)
+        if (selected) setLastMpcPlan({ cursor: candidate.cursor, selected })
+      }
       keepCandidate(null)
       await syncRun(id)
       setNotice(`Interval ${committedCursor + 1} committed using deterministic-${mode}.`)
@@ -713,16 +722,31 @@ function App() {
             </div>
             <p className="playback-status" role="status" aria-live="polite">{playback === 'playing' ? 'Replay advances serially and refreshes the snapshot after each commit.' : playback === 'pausing' ? 'Waiting for the current API request to finish; no next step will start.' : `Paused at interval ${cursor} of ${run.replay_intervals}.`}</p>
             <p className="synthetic-note">All prices and results are synthetic. MPC evaluates 32 known intervals (8 hours), but only the current 15-minute action enters this ledger; the other 31 projected steps are not committed.</p>
-            {mpcCandidate && <MpcPlanPreview candidate={mpcCandidate} stale={mpcCandidate.snapshot_version !== run.snapshot_version || mpcCandidate.cursor !== cursor} />}
+             {mpcCandidate && <CandidateComparisonPanel
+               candidateSet={mpcCandidate}
+               decision={decisionState?.runId === run.run_id ? decisionState.result : null}
+               decisionRunId={decisionState?.runId ?? null}
+               currentRunId={run.run_id}
+               currentVersion={run.snapshot_version}
+               stale={mpcCandidate.snapshot_version !== run.snapshot_version || mpcCandidate.cursor !== cursor}
+             />}
+             {mpcCandidate && <MpcPlanPreview
+               candidate={mpcCandidate}
+               decision={decisionState?.runId === run.run_id ? decisionState.result : null}
+               decisionRunId={decisionState?.runId ?? null}
+               currentRunId={run.run_id}
+               currentVersion={run.snapshot_version}
+               stale={mpcCandidate.snapshot_version !== run.snapshot_version || mpcCandidate.cursor !== cursor}
+             />}
             {dispatchMode === 'mpc' && <DecisionAgentPanel
               decision={decisionState?.result ?? null}
               decisionRunId={decisionState?.runId ?? null}
               currentRunId={run.run_id}
               currentVersion={run.snapshot_version}
-              candidate={mpcCandidate}
+              candidateSet={mpcCandidate}
               staleNotice={decisionStale}
             />}
-            {lastMpcPlan && !mpcCandidate && <p className="horizon-receipt">Last MPC projection from interval {lastMpcPlan.cursor}: {brl.format(lastMpcPlan.plan.horizon_economics.net_margin_brl)} over 32 synthetic intervals. Projection only; actual committed results appear below.</p>}
+            {lastMpcPlan && !mpcCandidate && <p className="horizon-receipt">Last MPC projection from interval {lastMpcPlan.cursor}: {brl.format(lastMpcPlan.selected.plan.horizon_economics.net_margin_brl)} over 32 synthetic intervals. Projection only; actual committed results appear below.</p>}
             <p className="reset-note">Reset creates a new persisted run. Earlier runs remain stored in the local API history.</p>
           </section>
           <TariffChart profile={profile} cursor={cursor} />
@@ -932,21 +956,42 @@ function Metric({ label, value, unit, accent }: { label: string; value: string; 
   </article>
 }
 
-function MpcPlanPreview({ candidate, stale }: { candidate: MpcCandidate; stale: boolean }) {
-  const action = candidate.plan.action
+function MpcPlanPreview({ candidate, decision, decisionRunId, currentRunId, currentVersion, stale }: {
+  candidate: MpcCandidateSet
+  decision: DecisionAgentResponse | null
+  decisionRunId: string | null
+  currentRunId: string
+  currentVersion: number
+  stale: boolean
+}) {
+  if (stale) return <section className="mpc-preview mpc-preview-stale" aria-label="MPC plan preview">
+    <p className="mpc-stale-note" role="status">This preview is from version {candidate.snapshot_version}; the run is now at a newer version. Replan before committing.</p>
+  </section>
+  if (!isValidCandidateSet(candidate, currentVersion)) return null
+  const validDecision = isValidDecision(decision, decisionRunId, currentRunId, currentVersion, candidate)
+  const quoted = validDecision && decision?.status !== 'ABSTAIN'
+    ? candidate.candidates.find((item) => item.candidate_id === decision?.candidate_id) : null
+  const option = quoted ?? (candidate.candidates.length === 1 ? candidate.candidates[0] : null)
+  if (!option) return null
+  const selectedByQuote = Boolean(quoted)
+  const action = option.plan.action
   const mode = action.import_kw > 0 ? 'Import' : action.export_kw > 0 ? 'Export' : 'Hold'
   const flowKwh = Math.max(action.import_kw, action.export_kw) * 0.25
   const activePacks = action.packs.filter((pack) => pack.charge_kw > 0 || pack.discharge_kw > 0)
   return <section className={`mpc-preview ${stale ? 'mpc-preview-stale' : ''}`} aria-label="MPC plan preview">
-    {stale && <p className="mpc-stale-note" role="status">This preview is from version {candidate.snapshot_version}; the run is now at a newer version. Replan before committing.</p>}
-    <div className="mpc-economics">
-      <div className="mpc-first-action"><span>First action · 15 minutes</span><strong>{brl.format(candidate.plan.action_economics.net_margin_brl)}</strong><small>{mode} · {flowKwh.toFixed(2)} kWh AC</small></div>
-      <div className="mpc-horizon"><span>Projected horizon · 32 intervals / 8 hours</span><strong>{brl.format(candidate.plan.horizon_economics.net_margin_brl)}</strong><small>Projection only · not written to the ledger</small></div>
-    </div>
-    <div className="mpc-action-detail"><strong>First action by pack</strong>
-      {activePacks.length ? <ul>{activePacks.map((pack) => <li key={pack.pack_id}>Pack {pack.pack_id}: {pack.charge_kw > 0 ? `charge ${pack.charge_kw.toFixed(2)} kW` : `export ${pack.discharge_kw.toFixed(2)} kW`}</li>)}</ul> : <p>All packs hold for this interval.</p>}
-    </div>
-    <p className="mpc-profile">{candidate.profile_version} · commit applies only this first action.</p>
+    <p className="mpc-profile">{selectedByQuote ? 'Quoted candidate' : 'Only one distinct first action was available'} · {option.criterion_label} · same persisted snapshot.</p>
+    <article className="mpc-candidate-option">
+      <div className="mpc-candidate-heading"><strong>{option.criterion_label}</strong><span>{option.criterion_id}</span></div>
+      <p>{option.rationale}</p>
+      <div className="mpc-economics">
+        <div className="mpc-first-action"><span>First action · 15 minutes</span><strong>{brl.format(option.plan.action_economics.net_margin_brl)}</strong><small>{mode} · {flowKwh.toFixed(2)} kWh AC</small></div>
+        <div className="mpc-horizon"><span>Projected horizon · 32 intervals / 8 hours</span><strong>{brl.format(option.plan.horizon_economics.net_margin_brl)}</strong><small>Projection only · not written to the ledger</small></div>
+      </div>
+      <div className="mpc-action-detail"><strong>First action by pack</strong>
+        {activePacks.length ? <ul>{activePacks.map((pack) => <li key={pack.pack_id}>Pack {pack.pack_id}: {pack.charge_kw > 0 ? `charge ${pack.charge_kw.toFixed(2)} kW` : `export ${pack.discharge_kw.toFixed(2)} kW`}</li>)}</ul> : <p>All packs hold for this interval.</p>}
+      </div>
+    </article>
+    <p className="mpc-profile">{candidate.profile_version} · the one-step control applies only this first action.</p>
   </section>
 }
 

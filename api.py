@@ -25,18 +25,23 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, StringConstraints, model_validator
 
 from mpc import (
+    CandidateOmission,
     Economics,
     FirmReservation,
     HORIZON_STEPS,
     InvalidPlan,
     MPCInput,
     MPCPlan,
+    MPCPlanSet,
+    PlannedCandidate,
     PackPower,
     PlanningError,
     ReserveStatus,
     StalePlan,
     StepAction,
+    _same_first_action,
     input_hash,
+    plan_mpc_candidate_set,
     plan_mpc,
     validate_plan,
 )
@@ -96,6 +101,13 @@ ReservationId = Annotated[
 ]
 DueAt = Annotated[StrictStr, StringConstraints(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 EnergyKwh = Annotated[StrictInt | StrictFloat, Field(ge=0, le=10, allow_inf_nan=False)]
+UuidToken = Annotated[
+    StrictStr,
+    StringConstraints(
+        min_length=36, max_length=36,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    ),
+]
 
 
 class CreateRunRequest(StrictRequest):
@@ -106,13 +118,8 @@ class CreateRunRequest(StrictRequest):
 class StepRequest(StrictRequest):
     expected_version: ExpectedVersion
     idempotency_key: IdempotencyKey
-    candidate_id: Annotated[
-        StrictStr,
-        StringConstraints(
-            min_length=36, max_length=36,
-            pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-        ),
-    ] | None = None
+    decision_id: UuidToken | None = None
+    candidate_id: UuidToken | None = None
 
 
 class PlanRequest(StrictRequest):
@@ -168,17 +175,19 @@ HEALTH_CAPACITY_RECOMMENDATION_RISK = {
     "KEEP_QUARANTINED": "PACK_QUARANTINED",
     "REDUCE_EXPORT_TO_ZERO": "NO_EXPORT_HEADROOM",
 }
-DECISION_AGENT_VERSION = "decision-agent.v1"
+DECISION_AGENT_VERSION = "decision-agent.v2"
 DECISION_AGENT_SOURCE = "LOCAL_DETERMINISTIC_POLICY"
-DECISION_CANDIDATE_SET_VERSION = "decision-candidate-set.v1"
-DecisionCandidateId = Annotated[
+MPC_CANDIDATE_SET_VERSION = "mpc-candidate-set.v2"
+DECISION_CANDIDATE_SET_VERSION = "decision-candidate-set.v2"
+DecisionCandidateId = UuidToken
+Sha256Digest = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+CandidateSetId = Annotated[
     StrictStr,
     StringConstraints(
         min_length=36, max_length=36,
         pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     ),
 ]
-Sha256Digest = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 DecisionAction = Literal["BUY", "HOLD", "SELL"]
 DecisionReasonCode = Literal[
     "PHYSICAL_VALIDATED",
@@ -376,7 +385,11 @@ class HealthCapacityAssessmentResponse(StrictRequest):
 
 class DecisionRequest(StrictRequest):
     snapshot_version: ExpectedVersion
+    candidate_set_id: CandidateSetId | None = None
     candidate_ids: list[DecisionCandidateId] = Field(default_factory=list, max_length=3)
+    candidate_hashes: dict[DecisionCandidateId, Sha256Digest] = Field(
+        default_factory=dict, max_length=3,
+    )
     input_hash: Sha256Digest | None = None
     candidate_set_hash: Sha256Digest | None = None
 
@@ -384,9 +397,16 @@ class DecisionRequest(StrictRequest):
     def validate_candidate_set(self):
         if len(set(self.candidate_ids)) != len(self.candidate_ids):
             raise ValueError("candidate IDs must be unique")
-        if self.candidate_ids and (self.input_hash is None or self.candidate_set_hash is None):
-            raise ValueError("candidate sets require an input hash and candidate-set hash")
-        if not self.candidate_ids and (self.input_hash is not None or self.candidate_set_hash is not None):
+        if self.candidate_ids and (
+            self.candidate_set_id is None or self.input_hash is None
+            or self.candidate_set_hash is None
+            or set(self.candidate_hashes) != set(self.candidate_ids)
+        ):
+            raise ValueError("candidate sets require a set ID, input hash, set hash, and one plan hash per ID")
+        if not self.candidate_ids and (
+            self.candidate_set_id is not None or self.input_hash is not None
+            or self.candidate_set_hash is not None or self.candidate_hashes
+        ):
             raise ValueError("empty candidate sets cannot claim plan hashes")
         return self
 
@@ -403,11 +423,15 @@ class DecisionEvidence(StrictRequest):
 
 
 class DecisionAgentResponse(StrictRequest):
-    contract_version: Literal["decision-agent.v1"]
+    contract_version: Literal["decision-agent.v2"]
     source: Literal["LOCAL_DETERMINISTIC_POLICY"]
     snapshot_version: ExpectedVersion
     input_hash: Sha256Digest | None
+    candidate_set_id: CandidateSetId | None
+    candidate_ids: list[DecisionCandidateId] = Field(max_length=3)
     candidate_set_hash: Sha256Digest | None
+    candidate_hash: Sha256Digest | None
+    decision_id: UuidToken | None
     candidate_id: DecisionCandidateId | None
     candidate_count: StrictInt = Field(ge=0, le=3)
     status: Literal["OK", "DEGRADED", "ABSTAIN"]
@@ -427,7 +451,12 @@ class DecisionAgentResponse(StrictRequest):
             raise ValueError("decision reason codes must be unique")
         if self.status in {"OK", "DEGRADED"}:
             if (self.decision != "QUOTE" or self.candidate_id is None
+                    or self.decision_id is None
+                    or self.candidate_set_id is None
+                    or self.candidate_id not in self.candidate_ids
+                    or self.candidate_count != len(self.candidate_ids)
                     or self.input_hash is None or self.candidate_set_hash is None
+                    or self.candidate_hash is None
                     or self.recommended_action is None or self.fallback_code != "NONE"
                     or self.candidate_count < 1 or not evidence_ids):
                 raise ValueError("selected decisions must be a bound, evidence-backed quote")
@@ -438,14 +467,20 @@ class DecisionAgentResponse(StrictRequest):
             margin = evidence_by_id.get(f"{candidate_prefix}margin_brl")
             if (evidence_by_id.get(f"{candidate_prefix}physical") is not True
                     or evidence_by_id.get(f"{candidate_prefix}action") != self.recommended_action
+                    or evidence_by_id.get(f"{candidate_prefix}plan_hash") != self.candidate_hash
                     or isinstance(margin, bool) or not isinstance(margin, (int, float))):
                 raise ValueError("selected decisions must cite physical, action, and margin evidence")
             expected_status = "DEGRADED" if margin < -1e-9 else "OK"
             if self.status != expected_status:
                 raise ValueError("decision status must match adjusted first-step margin evidence")
-        elif (self.decision != "ABSTAIN" or self.candidate_id is not None
+        elif (self.decision != "ABSTAIN" or self.decision_id is not None
+              or self.candidate_id is not None
               or self.recommended_action is not None or self.fallback_code == "NONE"):
             raise ValueError("abstentions must identify a fallback and select no candidate")
+        elif ((self.candidate_set_id is None and self.candidate_ids)
+              or (self.candidate_set_id is not None
+                  and self.candidate_count != len(self.candidate_ids))):
+            raise ValueError("abstention set metadata must refer to one complete emitted set")
         return self
 
 
@@ -1159,6 +1194,13 @@ def _candidate_from_json(value: object) -> MPCPlan:
     try:
         if not isinstance(value, dict):
             raise TypeError("candidate must be an object")
+        if value.get("contract_version") == "mpc-candidate.v2":
+            criterion_id = value.get("criterion_id")
+            if criterion_id not in {"SERVICE_CONSERVATIVE", "ADJUSTED_MARGIN"}:
+                raise TypeError("candidate criterion is invalid")
+            value = value["plan"]
+            if not isinstance(value, dict):
+                raise TypeError("candidate plan must be an object")
         action = value["action"]
         if not isinstance(action, dict):
             raise TypeError("candidate action must be an object")
@@ -1184,15 +1226,26 @@ def _candidate_from_json(value: object) -> MPCPlan:
 
 
 def _decision_candidate_set_hash(
-    snapshot_version: int, digest: str, candidate_ids: list[str],
+    candidate_set_id: str,
+    snapshot_version: int,
+    digest: str,
+    candidate_ids: list[str],
+    candidate_hashes: dict[str, str],
 ) -> str:
     payload = {
         "contract_version": DECISION_CANDIDATE_SET_VERSION,
+        "candidate_set_id": candidate_set_id,
         "snapshot_version": snapshot_version,
         "input_hash": digest,
         "candidate_ids": sorted(candidate_ids),
+        "candidate_hashes": {key: candidate_hashes[key] for key in sorted(candidate_hashes)},
     }
     return hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def _candidate_digest(value: object) -> str:
+    canonical = value if isinstance(value, str) else _json(value)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _decision_action(plan: MPCPlan) -> DecisionAction:
@@ -1228,6 +1281,24 @@ def _decision_mode_changes(state: dict[str, object], plan: MPCPlan) -> int:
     return changes + int(_decision_action(plan) != previous_site_mode)
 
 
+def _decision_candidate_quality(item: dict[str, object]) -> tuple:
+    return (
+        item["service_profile"],
+        round(float(item["margin"]), 12),
+        -round(float(item["cycling_kwh"]), 12),
+        -int(item["mode_changes"]),
+    )
+
+
+def _select_decision_candidate(candidates: list[dict[str, object]]) -> dict[str, object]:
+    if not candidates:
+        raise ValueError("at least one feasible candidate is required")
+    best_quality = max(_decision_candidate_quality(item) for item in candidates)
+    # Candidate order is the stable planner order; random candidate IDs must not
+    # decide a quote when all service and economic criteria tie.
+    return next(item for item in candidates if _decision_candidate_quality(item) == best_quality)
+
+
 def _decision_abstain(
     snapshot_version: int,
     fallback_code: DecisionFallbackCode,
@@ -1236,15 +1307,23 @@ def _decision_abstain(
     input_digest: str | None = None,
     evidence: list[dict[str, object]] | None = None,
     candidate_count: int = 0,
+    candidate_set_id: str | None = None,
+    candidate_ids: list[str] | None = None,
+    candidate_set_hash: str | None = None,
 ) -> dict[str, object]:
+    emitted_ids = candidate_ids or []
     return DecisionAgentResponse(
         contract_version=DECISION_AGENT_VERSION,
         source=DECISION_AGENT_SOURCE,
         snapshot_version=snapshot_version,
         input_hash=input_digest,
-        candidate_set_hash=None,
+        candidate_set_id=candidate_set_id,
+        candidate_ids=emitted_ids,
+        candidate_set_hash=candidate_set_hash,
+        candidate_hash=None,
+        decision_id=None,
         candidate_id=None,
-        candidate_count=candidate_count,
+        candidate_count=len(emitted_ids) if candidate_set_id is not None else 0,
         status="ABSTAIN",
         decision="ABSTAIN",
         recommended_action=None,
@@ -1766,9 +1845,24 @@ class Store:
                     event_json TEXT NOT NULL,
                     PRIMARY KEY (run_id, seq)
                 );
+                CREATE TABLE IF NOT EXISTS candidate_sets (
+                    candidate_set_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    snapshot_version INTEGER NOT NULL,
+                    input_hash TEXT NOT NULL,
+                    profile_version TEXT NOT NULL,
+                    candidate_ids_json TEXT NOT NULL,
+                    candidate_set_hash TEXT NOT NULL,
+                    omissions_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('valid', 'invalidated', 'consumed')),
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS candidate_sets_for_run
+                    ON candidate_sets(run_id, snapshot_version);
                 CREATE TABLE IF NOT EXISTS candidates (
                     candidate_id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    candidate_set_id TEXT REFERENCES candidate_sets(candidate_set_id),
                     snapshot_version INTEGER NOT NULL,
                     input_hash TEXT NOT NULL,
                     profile_version TEXT NOT NULL,
@@ -1778,13 +1872,83 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS candidates_for_run
                     ON candidates(run_id, snapshot_version);
+                CREATE TABLE IF NOT EXISTS decision_quotes (
+                    decision_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    snapshot_version INTEGER NOT NULL,
+                    cursor INTEGER NOT NULL,
+                    input_hash TEXT NOT NULL,
+                    candidate_set_id TEXT REFERENCES candidate_sets(candidate_set_id),
+                    candidate_set_hash TEXT NOT NULL,
+                    candidate_hash TEXT NOT NULL,
+                    candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
+                    status TEXT NOT NULL CHECK (status IN ('issued', 'committed', 'invalidated')),
+                    step_idempotency_key TEXT,
+                    response_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(run_id, snapshot_version, cursor, candidate_set_hash)
+                );
+                CREATE INDEX IF NOT EXISTS decision_quotes_for_run
+                    ON decision_quotes(run_id, snapshot_version, cursor, status);
                 """
+            )
+            candidate_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(candidates)")
+            }
+            if "candidate_set_id" not in candidate_columns:
+                connection.execute("ALTER TABLE candidates ADD COLUMN candidate_set_id TEXT")
+            quote_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(decision_quotes)")
+            }
+            if "candidate_set_id" not in quote_columns:
+                connection.execute("ALTER TABLE decision_quotes ADD COLUMN candidate_set_id TEXT")
+
+            legacy_candidates = connection.execute(
+                "SELECT candidate_id, run_id, snapshot_version, input_hash, profile_version, "
+                "candidate_json, status, created_at FROM candidates "
+                "WHERE candidate_set_id IS NULL"
+            ).fetchall()
+            for candidate in legacy_candidates:
+                set_id = str(uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"swapgrid-candidate-set:{candidate['run_id']}:{candidate['candidate_id']}",
+                ))
+                candidate_ids = [candidate["candidate_id"]]
+                candidate_hashes = {
+                    candidate["candidate_id"]: _candidate_digest(candidate["candidate_json"]),
+                }
+                set_hash = _decision_candidate_set_hash(
+                    set_id, int(candidate["snapshot_version"]),
+                    candidate["input_hash"], candidate_ids, candidate_hashes,
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO candidate_sets "
+                    "(candidate_set_id, run_id, snapshot_version, input_hash, profile_version, "
+                    "candidate_ids_json, candidate_set_hash, omissions_json, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)",
+                    (set_id, candidate["run_id"], candidate["snapshot_version"],
+                     candidate["input_hash"], candidate["profile_version"],
+                     _json(candidate_ids), set_hash, candidate["status"], candidate["created_at"]),
+                )
+                connection.execute(
+                    "UPDATE candidates SET candidate_set_id = ? WHERE candidate_id = ?",
+                    (set_id, candidate["candidate_id"]),
+                )
+            connection.execute(
+                "UPDATE decision_quotes SET candidate_set_id = "
+                "(SELECT candidate_set_id FROM candidates "
+                " WHERE candidates.candidate_id = decision_quotes.candidate_id) "
+                "WHERE candidate_set_id IS NULL"
+            )
+            # Quotes persisted with the v1 candidate-set contract cannot authorize v2 commits.
+            connection.execute(
+                "UPDATE decision_quotes SET status = 'invalidated' WHERE status = 'issued'"
             )
             connection.commit()
 
     def ready(self) -> bool:
         with self.connection() as connection:
-            for table in ("runs", "commands", "trace", "candidates"):
+            for table in ("runs", "commands", "trace", "candidate_sets", "candidates", "decision_quotes"):
                 connection.execute(f"SELECT 1 FROM {table} LIMIT 0")
             return True
 
@@ -2127,15 +2291,96 @@ def create_app(db_path: Path | None = None,
             simulation = _simulation_from_state(state, version, cursor)
         try:
             data = _mpc_input(simulation, version, APPENDIX_A_MPC_PROFILE, cursor)
-            plan = plan_mpc(data)
+            plan_set = plan_mpc_candidate_set(data)
         except (PlanningError, InvalidPlan):
             raise ApiError(503, "planner_unavailable", "The deterministic MPC planner could not produce a validated plan.", True) from None
         except ValueError as error:
             raise ApiError(409, "mpc_input_invalid", str(error)) from None
 
-        candidate_id = str(uuid.uuid4())
-        plan_data = asdict(plan)
+        candidate_set_id = str(uuid.uuid4())
+        if len(plan_set.candidates) > 3:
+            raise ApiError(503, "planner_unavailable", "The deterministic MPC planner returned more than three alternatives.", True)
+        emitted_candidates = []
+        emitted_actions = []
+        duplicate_omissions = []
+        seen_candidate_criteria = set()
+        emitted_criteria = set()
+        supported_criteria = {"SERVICE_CONSERVATIVE", "ADJUSTED_MARGIN"}
+        reservation_by_id = {item.id: item for item in simulation.reservations}
+        for item in plan_set.candidates:
+            try:
+                if item.criterion_id not in supported_criteria or item.criterion_id in seen_candidate_criteria:
+                    raise InvalidPlan("candidate criteria must be known and unique within one set")
+                seen_candidate_criteria.add(item.criterion_id)
+                validate_plan(data, item.plan)
+                if any(_same_first_action(item.plan.action, action) for action in emitted_actions):
+                    duplicate_omissions.append(CandidateOmission(
+                        item.criterion_id, "DUPLICATE_FIRST_ACTION",
+                        "This criterion produced a first action already emitted in the same persisted set.",
+                    ))
+                    continue
+                preview = _preview_mpc_action(simulation, item.plan.action)
+                eligible_count = sum(
+                    1 for reserve in item.plan.reservations
+                    if (current_reservation := reservation_by_id.get(reserve.reservation_id)) is not None
+                    and current_reservation.pack_id is not None
+                    and (assigned_pack := simulation.packs.get(current_reservation.pack_id)) is not None
+                    and assigned_pack.available and not assigned_pack.quarantined
+                    and assigned_pack.family == current_reservation.family
+                )
+                service_metrics = {
+                    "reservation_feasible_count": sum(
+                        int(reservation.feasible) for reservation in item.plan.reservations
+                    ),
+                    "reservation_eligible_count": eligible_count,
+                    "reservation_count": len(item.plan.reservations),
+                    "reservation_shortfall_kwh": sum(
+                        reservation.shortfall_kwh for reservation in item.plan.reservations
+                    ),
+                    "first_action_feasible": preview.service_feasible,
+                }
+                candidate_record = {
+                    "contract_version": "mpc-candidate.v2",
+                    "criterion_id": item.criterion_id,
+                    "criterion_label": item.criterion_label,
+                    "rationale": item.rationale,
+                    "service": service_metrics,
+                    "plan": asdict(item.plan),
+                }
+                emitted_candidates.append({
+                    "candidate_id": str(uuid.uuid4()),
+                    "candidate_hash": _candidate_digest(candidate_record),
+                    **candidate_record,
+                })
+                emitted_actions.append(item.plan.action)
+                emitted_criteria.add(item.criterion_id)
+            except (PlanningError, InvalidPlan, StalePlan, InvalidPreview, ValueError) as error:
+                raise ApiError(
+                    503, "planner_unavailable",
+                    f"The deterministic MPC candidate failed independent validation: {error}", True,
+                ) from None
+        if not emitted_candidates:
+            raise ApiError(503, "planner_unavailable", "The deterministic MPC planner returned no validated candidate.", True)
+        candidate_ids = [str(item["candidate_id"]) for item in emitted_candidates]
+        candidate_hashes = {
+            str(item["candidate_id"]): str(item["candidate_hash"])
+            for item in emitted_candidates
+        }
         input_digest = input_hash(data)
+        set_digest = _decision_candidate_set_hash(
+            candidate_set_id, version, input_digest, candidate_ids, candidate_hashes,
+        )
+        all_omissions = (*plan_set.omissions, *duplicate_omissions)
+        omission_criteria = set()
+        for omission in all_omissions:
+            if (omission.criterion_id not in supported_criteria | {"OBSERVED_TARIFF_STRESS"}
+                    or omission.criterion_id in emitted_criteria | omission_criteria
+                    or omission.reason_code not in {
+                        "DUPLICATE_FIRST_ACTION", "OBJECTIVE_UNAVAILABLE", "NO_STRESS_INPUTS",
+                    }):
+                raise ApiError(503, "planner_unavailable", "The deterministic MPC planner returned ambiguous omission metadata.", True)
+            omission_criteria.add(omission.criterion_id)
+        omissions = [asdict(item) for item in all_omissions]
         created_at = datetime.now(timezone.utc).isoformat()
         with store.transaction() as connection:
             current = _row_or_404(connection, run_key)
@@ -2147,13 +2392,49 @@ def create_app(db_path: Path | None = None,
                 and current_state["cursor"] >= REPLAY_INTERVALS
             ):
                 raise ApiError(409, "already_committed", "This replay has reached its final interval.")
+            latest_cursor = current_state.get("cursor")
+            if latest_cursor is None:
+                latest_cursor = len(current_state["ledger"])
+            if latest_cursor != cursor:
+                raise ApiError(409, "version_conflict", "The replay cursor changed while the plan was being calculated.")
+            try:
+                latest_simulation = _simulation_from_state(current_state, version, cursor)
+                latest_data = _mpc_input(
+                    latest_simulation, version, APPENDIX_A_MPC_PROFILE, cursor,
+                )
+                latest_digest = input_hash(latest_data)
+            except (KeyError, TypeError, ValueError, IndexError):
+                latest_digest = None
+            if latest_digest != input_digest:
+                raise ApiError(409, "version_conflict", "The MPC inputs changed while the plan was being calculated.")
             connection.execute(
-                "INSERT INTO candidates VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (candidate_id, run_key, version, input_digest,
-                 APPENDIX_A_MPC_PROFILE.version, _json(plan_data), "valid", created_at),
+                "INSERT INTO candidate_sets "
+                "(candidate_set_id, run_id, snapshot_version, input_hash, profile_version, "
+                "candidate_ids_json, candidate_set_hash, omissions_json, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'valid', ?)",
+                (candidate_set_id, run_key, version, input_digest,
+                 APPENDIX_A_MPC_PROFILE.version, _json(candidate_ids), set_digest,
+                 _json(omissions), created_at),
             )
-            _trace(connection, run_key, "plan.created", version, {
-                "candidate_id": candidate_id,
+            for item in emitted_candidates:
+                candidate_id = str(item["candidate_id"])
+                connection.execute(
+                    "INSERT INTO candidates "
+                    "(candidate_id, run_id, candidate_set_id, snapshot_version, input_hash, "
+                    "profile_version, candidate_json, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'valid', ?)",
+                    (candidate_id, run_key, candidate_set_id, version, input_digest,
+                     APPENDIX_A_MPC_PROFILE.version,
+                     _json({key: value for key, value in item.items()
+                            if key not in {"candidate_id", "candidate_hash"}}), created_at),
+                )
+            _trace(connection, run_key, "plan.set_created", version, {
+                "candidate_set_id": candidate_set_id,
+                "candidate_ids": candidate_ids,
+                "candidate_set_hash": set_digest,
+                "candidate_count": len(candidate_ids),
+                "candidate_hashes": candidate_hashes,
+                "omissions": omissions,
                 "input_hash": input_digest,
                 "profile_version": APPENDIX_A_MPC_PROFILE.version,
                 "cursor": cursor,
@@ -2161,18 +2442,20 @@ def create_app(db_path: Path | None = None,
                 "strategy": MPC_STRATEGY,
             })
         return JSONResponse(status_code=201, content={
-            "candidate_id": candidate_id,
-            "candidate_ids": [candidate_id],
+            "contract_version": MPC_CANDIDATE_SET_VERSION,
+            "candidate_set_id": candidate_set_id,
+            "candidate_ids": candidate_ids,
+            "candidate_count": len(candidate_ids),
+            "candidates": emitted_candidates,
+            "candidate_hashes": candidate_hashes,
+            "omissions": omissions,
             "snapshot_version": version,
             "cursor": cursor,
             "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
             "input_hash": input_digest,
-            "candidate_set_hash": _decision_candidate_set_hash(
-                version, input_digest, [candidate_id],
-            ),
+            "candidate_set_hash": set_digest,
             "profile_version": APPENDIX_A_MPC_PROFILE.version,
             "strategy": MPC_STRATEGY,
-            "plan": plan_data,
         })
 
     @app.post("/v1/runs/{run_id}/decision")
@@ -2214,50 +2497,68 @@ def create_app(db_path: Path | None = None,
                 return _decision_abstain(
                     current_version, "STALE_PLAN", "STALE_SNAPSHOT",
                     input_digest=current_digest, evidence=snapshot_evidence,
-                    candidate_count=len(body.candidate_ids),
                 )
             if not body.candidate_ids:
                 return _decision_abstain(
                     current_version, "PLAN_REQUIRED", "PLAN_ABSENT",
                     input_digest=current_digest, evidence=snapshot_evidence,
                 )
-            # The current planner emits each candidate as its own singleton set.
-            # Do not let callers combine IDs from separate plan responses.
-            if len(body.candidate_ids) != 1:
-                return _decision_abstain(
-                    current_version, "INVALID_CANDIDATE_SET", "CANDIDATE_SET_INVALID",
-                    input_digest=current_digest, evidence=snapshot_evidence,
-                    candidate_count=len(body.candidate_ids),
-                )
             if (data is None or simulation is None or current_digest is None
-                    or body.input_hash != current_digest):
+                    or body.input_hash != current_digest or body.candidate_set_id is None):
                 return _decision_abstain(
                     current_version, "STALE_PLAN", "STALE_SNAPSHOT",
                     input_digest=current_digest, evidence=snapshot_evidence,
-                    candidate_count=len(body.candidate_ids),
                 )
 
-            expected_set_hash = _decision_candidate_set_hash(
-                body.snapshot_version, body.input_hash, body.candidate_ids,
-            )
-            if body.candidate_set_hash != expected_set_hash:
+            candidate_set_row = connection.execute(
+                "SELECT * FROM candidate_sets WHERE candidate_set_id = ? AND run_id = ?",
+                (body.candidate_set_id, run_key),
+            ).fetchone()
+            if candidate_set_row is None:
+                return _decision_abstain(
+                    current_version, "CANDIDATE_NOT_EMITTED", "CANDIDATE_NOT_EMITTED",
+                    input_digest=current_digest, evidence=snapshot_evidence,
+                )
+            try:
+                emitted_ids = json.loads(candidate_set_row["candidate_ids_json"])
+            except (TypeError, json.JSONDecodeError):
+                emitted_ids = None
+            if (not isinstance(emitted_ids, list) or not emitted_ids
+                    or len(emitted_ids) > 3
+                    or any(not isinstance(item, str) for item in emitted_ids)
+                    or len(set(emitted_ids)) != len(emitted_ids)
+                    or set(emitted_ids) != set(body.candidate_ids)
+                    or candidate_set_row["status"] != "valid"
+                    or candidate_set_row["snapshot_version"] != current_version
+                    or candidate_set_row["input_hash"] != current_digest
+                    or candidate_set_row["profile_version"] != APPENDIX_A_MPC_PROFILE.version):
                 return _decision_abstain(
                     current_version, "INVALID_CANDIDATE_SET", "CANDIDATE_SET_INVALID",
                     input_digest=current_digest, evidence=snapshot_evidence,
-                    candidate_count=len(body.candidate_ids),
+                )
+
+            expected_set_hash = _decision_candidate_set_hash(
+                body.candidate_set_id, body.snapshot_version, body.input_hash,
+                emitted_ids, body.candidate_hashes,
+            )
+            if (body.candidate_set_hash != expected_set_hash
+                    or candidate_set_row["candidate_set_hash"] != expected_set_hash):
+                return _decision_abstain(
+                    current_version, "INVALID_CANDIDATE_SET", "CANDIDATE_SET_INVALID",
+                    input_digest=current_digest, evidence=snapshot_evidence,
                 )
 
             candidate_rows = []
-            for candidate_id in body.candidate_ids:
+            for candidate_id in emitted_ids:
                 candidate_row = connection.execute(
-                    "SELECT * FROM candidates WHERE candidate_id = ? AND run_id = ?",
-                    (candidate_id, run_key),
+                    "SELECT * FROM candidates WHERE candidate_id = ? AND run_id = ? "
+                    "AND candidate_set_id = ?",
+                    (candidate_id, run_key, body.candidate_set_id),
                 ).fetchone()
                 if candidate_row is None:
                     return _decision_abstain(
                         current_version, "CANDIDATE_NOT_EMITTED", "CANDIDATE_NOT_EMITTED",
                         input_digest=current_digest, evidence=snapshot_evidence,
-                        candidate_count=len(body.candidate_ids),
                     )
                 if (candidate_row["snapshot_version"] != current_version
                         or candidate_row["input_hash"] != current_digest
@@ -2266,7 +2567,14 @@ def create_app(db_path: Path | None = None,
                     return _decision_abstain(
                         current_version, "STALE_PLAN", "STALE_SNAPSHOT",
                         input_digest=current_digest, evidence=snapshot_evidence,
-                        candidate_count=len(body.candidate_ids),
+                    )
+                candidate_digest = hashlib.sha256(
+                    candidate_row["candidate_json"].encode("utf-8")
+                ).hexdigest()
+                if body.candidate_hashes.get(candidate_id) != candidate_digest:
+                    return _decision_abstain(
+                        current_version, "INVALID_PLAN", "CANDIDATE_INVALID",
+                        input_digest=current_digest, evidence=snapshot_evidence,
                     )
                 candidate_rows.append(candidate_row)
 
@@ -2316,6 +2624,9 @@ def create_app(db_path: Path | None = None,
                     )
                     scored_candidates.append({
                         "candidate_id": candidate_row["candidate_id"],
+                        "candidate_hash": hashlib.sha256(
+                            candidate_row["candidate_json"].encode("utf-8")
+                        ).hexdigest(),
                         "plan": plan,
                         "action": _decision_action(plan),
                         "service_profile": service_profile,
@@ -2335,7 +2646,6 @@ def create_app(db_path: Path | None = None,
                 return _decision_abstain(
                     current_version, "INVALID_PLAN", "CANDIDATE_INVALID",
                     input_digest=current_digest, evidence=snapshot_evidence,
-                    candidate_count=len(body.candidate_ids),
                 )
 
             evidence_by_id: dict[str, dict[str, object]] = {
@@ -2349,6 +2659,7 @@ def create_app(db_path: Path | None = None,
                 facts: list[tuple[str, object]] = [
                     ("action", item["action"]),
                     ("physical", True),
+                    ("plan_hash", item["candidate_hash"]),
                     ("service", item["service_feasible"]),
                     ("first_action_service", item["preview_service_feasible"]),
                     ("margin_brl", item["margin"]),
@@ -2386,9 +2697,13 @@ def create_app(db_path: Path | None = None,
                     source=DECISION_AGENT_SOURCE,
                     snapshot_version=current_version,
                     input_hash=current_digest,
+                    candidate_set_id=body.candidate_set_id,
+                    candidate_ids=emitted_ids,
                     candidate_set_hash=expected_set_hash,
+                    candidate_hash=None,
+                    decision_id=None,
                     candidate_id=None,
-                    candidate_count=len(scored_candidates),
+                    candidate_count=len(emitted_ids),
                     status="ABSTAIN",
                     decision="ABSTAIN",
                     recommended_action=None,
@@ -2398,27 +2713,7 @@ def create_app(db_path: Path | None = None,
                     fallback_code="ALL_CANDIDATES_INFEASIBLE",
                 )
             else:
-                best_quality = max(
-                    (
-                        item["service_profile"],
-                        round(float(item["margin"]), 12),
-                        -round(float(item["cycling_kwh"]), 12),
-                        -int(item["mode_changes"]),
-                    )
-                    for item in scored_candidates
-                )
-                selected = min(
-                    (
-                        item for item in scored_candidates
-                        if (
-                            item["service_profile"],
-                            round(float(item["margin"]), 12),
-                            -round(float(item["cycling_kwh"]), 12),
-                            -int(item["mode_changes"]),
-                        ) == best_quality
-                    ),
-                    key=lambda item: str(item["candidate_id"]),
-                )
+                selected = _select_decision_candidate(scored_candidates)
                 reasons: list[DecisionReasonCode] = [
                     "PHYSICAL_VALIDATED", "SERVICE_PRIORITY", "ADJUSTED_MARGIN",
                 ]
@@ -2448,9 +2743,13 @@ def create_app(db_path: Path | None = None,
                     source=DECISION_AGENT_SOURCE,
                     snapshot_version=current_version,
                     input_hash=current_digest,
+                    candidate_set_id=body.candidate_set_id,
+                    candidate_ids=emitted_ids,
                     candidate_set_hash=expected_set_hash,
+                    candidate_hash=str(selected["candidate_hash"]),
+                    decision_id=str(uuid.uuid4()),
                     candidate_id=str(selected["candidate_id"]),
-                    candidate_count=len(scored_candidates),
+                    candidate_count=len(emitted_ids),
                     status="DEGRADED" if float(selected["margin"]) < -1e-9 else "OK",
                     decision="QUOTE",
                     recommended_action=selected["action"],
@@ -2467,7 +2766,7 @@ def create_app(db_path: Path | None = None,
                     candidate_count=len(body.candidate_ids),
                 )
 
-        with store.connection() as connection:
+        with store.transaction() as connection:
             latest_row = _row_or_404(connection, run_key)
             latest_version = int(latest_row["snapshot_version"])
             latest_state = json.loads(latest_row["state_json"])
@@ -2484,16 +2783,119 @@ def create_app(db_path: Path | None = None,
                 latest_digest = input_hash(latest_data)
             except (KeyError, TypeError, ValueError, IndexError):
                 latest_digest = None
-        if latest_version != current_version or latest_digest != current_digest:
-            return _decision_abstain(
-                latest_version, "STALE_PLAN", "STALE_SNAPSHOT",
-                input_digest=latest_digest,
-                evidence=[{
-                    "evidence_id": "decision.snapshot.version",
-                    "value": latest_version,
-                }],
-                candidate_count=len(body.candidate_ids),
-            )
+            if (latest_version != current_version or latest_cursor != cursor
+                    or latest_digest != current_digest):
+                response = DecisionAgentResponse.model_validate(_decision_abstain(
+                    latest_version, "STALE_PLAN", "STALE_SNAPSHOT",
+                    input_digest=latest_digest,
+                    evidence=[{
+                        "evidence_id": "decision.snapshot.version",
+                        "value": latest_version,
+                    }],
+                ))
+            elif response.status != "ABSTAIN":
+                latest_set = connection.execute(
+                    "SELECT * FROM candidate_sets WHERE candidate_set_id = ? AND run_id = ?",
+                    (body.candidate_set_id, run_key),
+                ).fetchone()
+                try:
+                    latest_emitted_ids = (
+                        json.loads(latest_set["candidate_ids_json"])
+                        if latest_set is not None else None
+                    )
+                except (TypeError, json.JSONDecodeError):
+                    latest_emitted_ids = None
+                set_is_current = bool(
+                    latest_set is not None
+                    and latest_set["status"] == "valid"
+                    and latest_set["snapshot_version"] == latest_version
+                    and latest_set["input_hash"] == latest_digest
+                    and latest_set["profile_version"] == APPENDIX_A_MPC_PROFILE.version
+                    and latest_emitted_ids == response.candidate_ids
+                    and latest_set["candidate_set_hash"] == response.candidate_set_hash
+                    and response.candidate_set_hash == _decision_candidate_set_hash(
+                        response.candidate_set_id, latest_version, latest_digest or "",
+                        response.candidate_ids, body.candidate_hashes,
+                    )
+                )
+                all_candidates_current = set_is_current
+                if set_is_current:
+                    for candidate_id in response.candidate_ids:
+                        latest_member = connection.execute(
+                            "SELECT status, snapshot_version, input_hash, profile_version, candidate_json "
+                            "FROM candidates WHERE candidate_id = ? AND run_id = ? AND candidate_set_id = ?",
+                            (candidate_id, run_key, response.candidate_set_id),
+                        ).fetchone()
+                        latest_member_hash = (
+                            hashlib.sha256(latest_member["candidate_json"].encode("utf-8")).hexdigest()
+                            if latest_member is not None else None
+                        )
+                        if (
+                            latest_member is None or latest_member["status"] != "valid"
+                            or latest_member["snapshot_version"] != latest_version
+                            or latest_member["input_hash"] != latest_digest
+                            or latest_member["profile_version"] != APPENDIX_A_MPC_PROFILE.version
+                            or latest_member_hash != body.candidate_hashes.get(candidate_id)
+                        ):
+                            all_candidates_current = False
+                            break
+                candidate_row = connection.execute(
+                    "SELECT status, snapshot_version, input_hash, profile_version, candidate_set_id, candidate_json "
+                    "FROM candidates WHERE candidate_id = ? AND run_id = ?",
+                    (response.candidate_id, run_key),
+                ).fetchone()
+                latest_candidate_hash = (
+                    hashlib.sha256(candidate_row["candidate_json"].encode("utf-8")).hexdigest()
+                    if candidate_row is not None else None
+                )
+                if (not all_candidates_current or candidate_row is None
+                        or candidate_row["status"] != "valid"
+                        or candidate_row["snapshot_version"] != latest_version
+                        or candidate_row["input_hash"] != latest_digest
+                        or candidate_row["profile_version"] != APPENDIX_A_MPC_PROFILE.version
+                        or candidate_row["candidate_set_id"] != response.candidate_set_id
+                        or latest_candidate_hash != response.candidate_hash):
+                    response = DecisionAgentResponse.model_validate(_decision_abstain(
+                        latest_version, "INVALID_PLAN", "CANDIDATE_INVALID",
+                        input_digest=latest_digest,
+                        evidence=[{
+                            "evidence_id": "decision.snapshot.version",
+                            "value": latest_version,
+                        }],
+                    ))
+                else:
+                    existing_quote = connection.execute(
+                        "SELECT status, response_json FROM decision_quotes "
+                        "WHERE run_id = ? AND snapshot_version = ? AND cursor = ? "
+                        "AND candidate_set_hash = ?",
+                        (run_key, current_version, cursor, expected_set_hash),
+                    ).fetchone()
+                    if existing_quote is not None:
+                        if existing_quote["status"] == "issued":
+                            response = DecisionAgentResponse.model_validate(
+                                json.loads(existing_quote["response_json"])
+                            )
+                        else:
+                            response = DecisionAgentResponse.model_validate(_decision_abstain(
+                                latest_version, "STALE_PLAN", "STALE_SNAPSHOT",
+                                input_digest=latest_digest,
+                                evidence=[{
+                                    "evidence_id": "decision.snapshot.version",
+                                    "value": latest_version,
+                                }],
+                            ))
+                    else:
+                        response_data = response.model_dump()
+                        connection.execute(
+                            "INSERT INTO decision_quotes "
+                            "(decision_id, run_id, snapshot_version, cursor, input_hash, candidate_set_id, "
+                            "candidate_set_hash, candidate_hash, candidate_id, status, response_json, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, ?)",
+                            (response.decision_id, run_key, current_version, cursor,
+                             current_digest, response.candidate_set_id, expected_set_hash,
+                             response.candidate_hash, response.candidate_id,
+                             _json(response_data), datetime.now(timezone.utc).isoformat()),
+                        )
         return response.model_dump()
 
     @app.post("/v1/runs/{run_id}/events")
@@ -2562,6 +2964,14 @@ def create_app(db_path: Path | None = None,
                     "UPDATE candidates SET status = 'invalidated' "
                     "WHERE run_id = ? AND status = 'valid'", (run_key,)
                 )
+                connection.execute(
+                    "UPDATE candidate_sets SET status = 'invalidated' "
+                    "WHERE run_id = ? AND status = 'valid'", (run_key,)
+                )
+                connection.execute(
+                    "UPDATE decision_quotes SET status = 'invalidated' "
+                    "WHERE run_id = ? AND status = 'issued'", (run_key,)
+                )
                 version = current + 1
                 response = {
                     "run_id": run_key,
@@ -2622,15 +3032,43 @@ def create_app(db_path: Path | None = None,
                 ):
                     raise ApiError(409, "already_committed", "This replay has reached its final interval.")
                 cursor = cursor or 0
+                if body.candidate_id is not None and body.decision_id is None:
+                    raise ApiError(
+                        409, "decision_required",
+                        "An MPC candidate cannot be committed without its server-issued decision ID.",
+                    )
                 simulation = _simulation_from_state(state, current, cursor)
                 candidate = None
+                decision_quote = None
                 strategy = BASELINE_STRATEGY
-                if body.candidate_id is None:
+                selected_candidate_id = body.candidate_id
+                if body.decision_id is not None:
+                    decision_quote = connection.execute(
+                        "SELECT * FROM decision_quotes WHERE decision_id = ? AND run_id = ?",
+                        (body.decision_id, run_key),
+                    ).fetchone()
+                    if decision_quote is None:
+                        raise ApiError(409, "decision_not_found", "The decision ID was not issued for this run.")
+                    if decision_quote["status"] != "issued":
+                        code = "stale_decision" if decision_quote["status"] == "invalidated" else "decision_already_used"
+                        raise ApiError(409, code, "The decision ID is no longer available for a step.")
+                    if (decision_quote["snapshot_version"] != current
+                            or decision_quote["cursor"] != cursor):
+                        raise ApiError(409, "stale_decision", "The decision ID belongs to a different snapshot or step.")
+                    if body.candidate_id != decision_quote["candidate_id"]:
+                        raise ApiError(409, "decision_candidate_mismatch", "The decision ID does not authorize this candidate.")
+                    selected_candidate_id = body.candidate_id
+                    quoted_set_id = decision_quote["candidate_set_id"]
+                    if not quoted_set_id:
+                        raise ApiError(409, "stale_decision", "The decision ID has no persisted candidate set.")
+
+                if selected_candidate_id is None:
                     entry = simulation.commit(simulation.preview())
                 else:
                     candidate = connection.execute(
-                        "SELECT * FROM candidates WHERE candidate_id = ? AND run_id = ?",
-                        (body.candidate_id, run_key),
+                        "SELECT * FROM candidates WHERE candidate_id = ? AND run_id = ? "
+                        "AND candidate_set_id = ?",
+                        (selected_candidate_id, run_key, quoted_set_id),
                     ).fetchone()
                     if (candidate is None or candidate["status"] != "valid"
                             or candidate["snapshot_version"] != current
@@ -2639,10 +3077,85 @@ def create_app(db_path: Path | None = None,
                     try:
                         data = _mpc_input(simulation, current, APPENDIX_A_MPC_PROFILE, cursor)
                         plan = _candidate_from_json(json.loads(candidate["candidate_json"]))
-                        if candidate["input_hash"] != input_hash(data):
+                        current_digest = input_hash(data)
+                        if candidate["input_hash"] != current_digest:
                             raise StalePlan("candidate input hash differs from the current snapshot")
+                        if decision_quote is None:
+                            raise StalePlan("MPC candidate is missing its decision quote")
+                        quoted_response = DecisionAgentResponse.model_validate(
+                            json.loads(decision_quote["response_json"])
+                        )
+                        candidate_set = connection.execute(
+                            "SELECT * FROM candidate_sets WHERE candidate_set_id = ? AND run_id = ?",
+                            (quoted_set_id, run_key),
+                        ).fetchone()
+                        set_ids = (
+                            json.loads(candidate_set["candidate_ids_json"])
+                            if candidate_set is not None else None
+                        )
+                        set_candidate_hashes: dict[str, str] = {}
+                        set_members_current = isinstance(set_ids, list) and bool(set_ids)
+                        if set_members_current:
+                            for set_candidate_id in set_ids:
+                                member = connection.execute(
+                                    "SELECT status, snapshot_version, input_hash, profile_version, candidate_json "
+                                    "FROM candidates WHERE candidate_id = ? AND run_id = ? "
+                                    "AND candidate_set_id = ?",
+                                    (set_candidate_id, run_key, quoted_set_id),
+                                ).fetchone()
+                                if (member is None or member["status"] != "valid"
+                                        or member["snapshot_version"] != current
+                                        or member["input_hash"] != current_digest
+                                        or member["profile_version"] != APPENDIX_A_MPC_PROFILE.version):
+                                    set_members_current = False
+                                    break
+                                set_candidate_hashes[str(set_candidate_id)] = _candidate_digest(
+                                    member["candidate_json"]
+                                )
+                        candidate_digest = hashlib.sha256(
+                            candidate["candidate_json"].encode("utf-8")
+                        ).hexdigest()
+                        if (quoted_response.decision_id != body.decision_id
+                                or quoted_response.status == "ABSTAIN"
+                                or quoted_response.candidate_id != selected_candidate_id
+                                or quoted_response.snapshot_version != current
+                                or quoted_response.input_hash != current_digest
+                                or quoted_response.recommended_action != _decision_action(plan)
+                                or quoted_response.candidate_set_id != quoted_set_id
+                                or quoted_response.candidate_ids != set_ids
+                                or quoted_response.candidate_hash != decision_quote["candidate_hash"]
+                                or candidate_digest != decision_quote["candidate_hash"]
+                                or candidate_set is None
+                                or candidate_set["status"] != "valid"
+                                or candidate_set["snapshot_version"] != current
+                                or candidate_set["input_hash"] != current_digest
+                                or candidate_set["profile_version"] != APPENDIX_A_MPC_PROFILE.version
+                                or not set_members_current
+                                or quoted_response.candidate_set_hash != decision_quote["candidate_set_hash"]
+                                or candidate_set["candidate_set_hash"] != decision_quote["candidate_set_hash"]
+                                or decision_quote["input_hash"] != current_digest
+                                or decision_quote["candidate_set_hash"] != _decision_candidate_set_hash(
+                                    str(quoted_set_id), current, current_digest,
+                                    set_ids if isinstance(set_ids, list) else [],
+                                    set_candidate_hashes,
+                                )):
+                            raise StalePlan("decision quote no longer matches the current candidate")
                         validate_plan(data, plan)
                         preview = _preview_mpc_action(simulation, plan.action)
+                        current_reservations = {
+                            item.id: item for item in simulation.reservations
+                        }
+                        reservation_service_valid = all(
+                            (reservation := current_reservations.get(item.reservation_id)) is not None
+                            and reservation.pack_id is not None
+                            and (assigned_pack := simulation.packs.get(reservation.pack_id)) is not None
+                            and assigned_pack.available and not assigned_pack.quarantined
+                            and assigned_pack.family == reservation.family
+                            and item.feasible
+                            for item in plan.reservations
+                        )
+                        if not preview.service_feasible or not reservation_service_valid:
+                            raise InvalidPlan("selected candidate no longer meets the service feasibility gate")
                         entry = simulation.commit(preview, planned=True)
                     except StalePlan:
                         raise ApiError(409, "stale_candidate", "The MPC candidate no longer matches this snapshot.") from None
@@ -2652,6 +3165,13 @@ def create_app(db_path: Path | None = None,
                     except ValueError as error:
                         raise ApiError(409, "mpc_input_invalid", str(error)) from None
                     strategy = MPC_STRATEGY
+                    consumed = connection.execute(
+                        "UPDATE decision_quotes SET status = 'committed', step_idempotency_key = ? "
+                        "WHERE decision_id = ? AND status = 'issued'",
+                        (body.idempotency_key, body.decision_id),
+                    ).rowcount
+                    if consumed != 1:
+                        raise ApiError(409, "decision_already_used", "The decision ID was consumed by another step.")
                 entry = replace(
                     entry,
                     cursor=cursor,
@@ -2676,6 +3196,8 @@ def create_app(db_path: Path | None = None,
                     "cursor": next_cursor,
                     "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, next_cursor),
                     "strategy": strategy,
+                    "candidate_id": selected_candidate_id,
+                    "decision_id": body.decision_id,
                     "snapshot_version": version,
                     "ledger_entry": asdict(entry),
                     "metrics": _metrics(state),
@@ -2687,7 +3209,8 @@ def create_app(db_path: Path | None = None,
                 )
                 _trace(connection, run_key, "step.committed", version, {
                     "strategy": strategy,
-                    "candidate_id": body.candidate_id,
+                    "candidate_id": selected_candidate_id,
+                    "decision_id": body.decision_id,
                     "mode": entry.mode,
                     "cursor": cursor,
                     "virtual_time": entry.virtual_time,
@@ -2703,12 +3226,25 @@ def create_app(db_path: Path | None = None,
                 if candidate is not None:
                     connection.execute(
                         "UPDATE candidates SET status = 'consumed' "
-                        "WHERE candidate_id = ? AND status = 'valid'", (body.candidate_id,)
+                        "WHERE candidate_id = ? AND status = 'valid'", (selected_candidate_id,)
+                    )
+                    connection.execute(
+                        "UPDATE candidate_sets SET status = 'consumed' "
+                        "WHERE candidate_set_id = ? AND status = 'valid'", (quoted_set_id,)
                     )
                 connection.execute(
                     "UPDATE candidates SET status = 'invalidated' "
                     "WHERE run_id = ? AND status = 'valid' AND candidate_id != ?",
-                    (run_key, body.candidate_id or ""),
+                    (run_key, selected_candidate_id or ""),
+                )
+                connection.execute(
+                    "UPDATE candidate_sets SET status = 'invalidated' "
+                    "WHERE run_id = ? AND status = 'valid' AND candidate_set_id != ?",
+                    (run_key, quoted_set_id if candidate is not None else ""),
+                )
+                connection.execute(
+                    "UPDATE decision_quotes SET status = 'invalidated' "
+                    "WHERE run_id = ? AND status = 'issued'", (run_key,)
                 )
         return JSONResponse(status_code=status, content=response)
 

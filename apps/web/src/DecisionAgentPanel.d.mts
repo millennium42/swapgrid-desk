@@ -1,20 +1,20 @@
-import type { DecisionAgentResponse, MpcCandidate } from './types'
+import type { DecisionAgentResponse, MpcCandidateSet } from './types'
 
-export interface DecisionAgentPanelProps {
-  decision: DecisionAgentResponse | null
-  decisionRunId: string | null
-  currentRunId: string | null
-  currentVersion: number | null
-  candidate: MpcCandidate | null
-  staleNotice?: boolean
-}
+export function isValidCandidateSet(candidateSet: MpcCandidateSet | null, currentVersion?: number): boolean
 
-export declare function DecisionAgentPanel(props: DecisionAgentPanelProps): import('react').ReactElement
-
-export declare function isValidDecision(
+export function isValidDecision(
   decision: DecisionAgentResponse | null,
   decisionRunId: string | null,
-  currentRunId: string | null,
+  currentRunId: string,
   currentVersion: number,
-  candidate: MpcCandidate | null,
+  candidateSet: MpcCandidateSet | null,
 ): boolean
+
+export function DecisionAgentPanel(props: {
+  decision: DecisionAgentResponse | null
+  decisionRunId: string | null
+  currentRunId: string
+  currentVersion: number
+  candidateSet: MpcCandidateSet | null
+  staleNotice?: boolean
+}): import('react').ReactElement

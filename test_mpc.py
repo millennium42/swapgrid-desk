@@ -6,6 +6,7 @@ from mpc import (
     InvalidPlan,
     MPCInput,
     StalePlan,
+    plan_mpc_candidate_set,
     plan_mpc,
     validate_plan,
 )
@@ -30,6 +31,55 @@ def round_trip_input(version: int = 4) -> MPCInput:
 
 
 class MPCTest(unittest.TestCase):
+    def test_candidate_set_contains_only_distinct_first_actions_for_one_input(self) -> None:
+        data = round_trip_input()
+        result = plan_mpc_candidate_set(data)
+
+        self.assertEqual(
+            [item.criterion_id for item in result.candidates],
+            ["SERVICE_CONSERVATIVE", "ADJUSTED_MARGIN"],
+        )
+        self.assertNotEqual(result.candidates[0].plan.action,
+                            result.candidates[1].plan.action)
+        self.assertEqual(
+            {item.plan.input_hash for item in result.candidates},
+            {plan_mpc(data).input_hash},
+        )
+        for item in result.candidates:
+            validate_plan(data, item.plan)
+        self.assertEqual(
+            [(item.criterion_id, item.reason_code) for item in result.omissions],
+            [("OBSERVED_TARIFF_STRESS", "NO_STRESS_INPUTS")],
+        )
+
+    def test_candidate_set_keeps_best_service_and_explains_collapsed_objective(self) -> None:
+        data = MPCInput(
+            version=1,
+            packs=(Pack("A", "X", 0.20, 0.10, 2.0, max_charge_kw=2.0,
+                        eta_charge=0.90, max_energy_kwh=0.60),),
+            reservations=(FirmReservation("swap-a", "X", "A", 1, 0.60),),
+            site_import_kw=2.0,
+            site_export_kw=2.0,
+            known_buy_prices_brl_per_kwh=(1.60,) * 32,
+            known_sell_prices_brl_per_kwh=(1.20,) * 32,
+        )
+        result = plan_mpc_candidate_set(data)
+
+        self.assertEqual([item.criterion_id for item in result.candidates],
+                         ["SERVICE_CONSERVATIVE"])
+        self.assertTrue(result.candidates[0].plan.reservations[0].feasible)
+        self.assertAlmostEqual(result.candidates[0].plan.action.import_kw,
+                               1.7777777778, places=7)
+        self.assertIn(("ADJUSTED_MARGIN", "DUPLICATE_FIRST_ACTION"), [
+            (item.criterion_id, item.reason_code) for item in result.omissions
+        ])
+        for item in result.candidates:
+            validate_plan(data, item.plan)
+
+    def test_mpc_rejects_unknown_objective_criterion(self) -> None:
+        with self.assertRaisesRegex(ValueError, "supported deterministic"):
+            plan_mpc(round_trip_input(), "UNSUPPORTED_STRESS")
+
     def test_round_trip_objective_and_hold_comparison(self) -> None:
         data = round_trip_input()
         plan = plan_mpc(data)

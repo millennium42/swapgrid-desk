@@ -4,6 +4,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,14 +13,16 @@ from fastapi.testclient import TestClient
 
 from api import (
     _decision_candidate_set_hash,
+    _select_decision_candidate,
     _benchmark_action,
     _build_health_capacity_assessment,
     _health_capacity_assessment_input,
     _preview_mpc_action,
     _state_from_simulation,
+    Store,
     create_app,
 )
-from mpc import PlanningError
+from mpc import MPCPlanSet, PlannedCandidate, PlanningError, plan_mpc_candidate_set
 from simulation import Pack, Simulation
 
 
@@ -44,26 +47,42 @@ class ApiContractTest(unittest.TestCase):
     def post_decision(self, run_id: str, candidate: dict[str, object]):
         return self.client.post(f"/v1/runs/{run_id}/decision", json={
             "snapshot_version": candidate["snapshot_version"],
+            "candidate_set_id": candidate["candidate_set_id"],
             "candidate_ids": candidate["candidate_ids"],
+            "candidate_hashes": candidate["candidate_hashes"],
             "input_hash": candidate["input_hash"],
             "candidate_set_hash": candidate["candidate_set_hash"],
         })
+
+    def issue_decision(self, run_id: str, candidate: dict[str, object]) -> dict[str, object]:
+        response = self.post_decision(run_id, candidate)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
 
     def test_decision_quote_is_local_read_only_and_bound_to_the_planner_candidate(self) -> None:
         run_id = self.create_run()
         planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
         self.assertEqual(planned.status_code, 201, planned.text)
         candidate = planned.json()
-        self.assertEqual(candidate["candidate_ids"], [candidate["candidate_id"]])
+        self.assertEqual(candidate["contract_version"], "mpc-candidate-set.v2")
+        self.assertNotIn("candidate_id", candidate)
+        self.assertNotIn("plan", candidate)
+        self.assertEqual(len(candidate["candidate_ids"]), 2)
+        self.assertEqual(len(candidate["candidates"]), 2)
+        self.assertEqual(set(candidate["candidate_hashes"]), set(candidate["candidate_ids"]))
         self.assertEqual(
             candidate["candidate_set_hash"],
             _decision_candidate_set_hash(
-                candidate["snapshot_version"], candidate["input_hash"],
-                candidate["candidate_ids"],
+                candidate["candidate_set_id"], candidate["snapshot_version"], candidate["input_hash"],
+                candidate["candidate_ids"], candidate["candidate_hashes"],
             ),
         )
         before = self.client.get(f"/v1/runs/{run_id}").json()
         trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        emitted = next(item for item in trace_before["items"]
+                       if item["type"] == "plan.set_created")
+        self.assertEqual(emitted["details"]["candidate_set_id"], candidate["candidate_set_id"])
+        self.assertEqual(emitted["details"]["candidate_ids"], candidate["candidate_ids"])
 
         with patch("api.urlopen") as external_client:
             response = self.post_decision(run_id, candidate)
@@ -73,17 +92,21 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         result = response.json()
         self.assertEqual(result, repeated.json())
-        self.assertEqual(result["contract_version"], "decision-agent.v1")
+        self.assertEqual(result["contract_version"], "decision-agent.v2")
         self.assertEqual(result["source"], "LOCAL_DETERMINISTIC_POLICY")
-        self.assertEqual(result["status"], "DEGRADED")
+        self.assertIn(result["status"], {"OK", "DEGRADED"})
         self.assertEqual(result["decision"], "QUOTE")
         self.assertTrue(result["preview_only"])
         self.assertEqual(result["snapshot_version"], candidate["snapshot_version"])
         self.assertEqual(result["input_hash"], candidate["input_hash"])
+        self.assertEqual(result["candidate_set_id"], candidate["candidate_set_id"])
+        self.assertEqual(result["candidate_ids"], candidate["candidate_ids"])
         self.assertEqual(result["candidate_set_hash"], candidate["candidate_set_hash"])
         self.assertIn(result["candidate_id"], candidate["candidate_ids"])
-        self.assertEqual(result["candidate_count"], 1)
-        self.assertEqual(result["recommended_action"], "BUY")
+        self.assertEqual(result["candidate_hash"], candidate["candidate_hashes"][result["candidate_id"]])
+        self.assertEqual(result["candidate_count"], 2)
+        self.assertEqual(len(result["decision_id"]), 36)
+        self.assertIn(result["recommended_action"], {"BUY", "HOLD", "SELL"})
         self.assertIn("PHYSICAL_VALIDATED", result["reason_codes"])
         self.assertIn("SERVICE_PRIORITY", result["reason_codes"])
         self.assertIn("ADJUSTED_MARGIN", result["reason_codes"])
@@ -92,8 +115,20 @@ class ApiContractTest(unittest.TestCase):
         self.assertIn("decision.snapshot.version", evidence_ids)
         evidence = {item["evidence_id"]: item["value"] for item in result["evidence"]}
         self.assertEqual(evidence["decision.snapshot.version"], candidate["snapshot_version"])
-        self.assertIn(f"decision.candidate.{candidate['candidate_id']}.physical", evidence_ids)
-        self.assertIn(f"decision.candidate.{candidate['candidate_id']}.margin_brl", evidence_ids)
+        selected_margin = evidence[f"decision.candidate.{result['candidate_id']}.margin_brl"]
+        self.assertEqual(result["status"], "DEGRADED" if selected_margin < -1e-9 else "OK")
+        selected_option = next(
+            item for item in candidate["candidates"]
+            if item["candidate_id"] == result["candidate_id"]
+        )
+        self.assertEqual(selected_option["candidate_hash"], result["candidate_hash"])
+        self.assertEqual(
+            evidence[f"decision.candidate.{result['candidate_id']}.action"],
+            result["recommended_action"],
+        )
+        for candidate_id in candidate["candidate_ids"]:
+            self.assertIn(f"decision.candidate.{candidate_id}.physical", evidence_ids)
+            self.assertIn(f"decision.candidate.{candidate_id}.margin_brl", evidence_ids)
         self.assertTrue(all(item.startswith("decision.") for item in evidence_ids))
         self.assertNotIn("provider", result)
         self.assertNotIn("model", result)
@@ -104,11 +139,77 @@ class ApiContractTest(unittest.TestCase):
         try:
             status = connection.execute(
                 "SELECT status FROM candidates WHERE candidate_id = ?",
-                (candidate["candidate_id"],),
+                (result["candidate_id"],),
             ).fetchone()[0]
         finally:
             connection.close()
         self.assertEqual(status, "valid")
+        connection = sqlite3.connect(self.db_path)
+        try:
+            quote_status, quote_set_id = connection.execute(
+                "SELECT status, candidate_set_id FROM decision_quotes WHERE decision_id = ?",
+                (result["decision_id"],),
+            ).fetchone()
+            set_status = connection.execute(
+                "SELECT status FROM candidate_sets WHERE candidate_set_id = ?",
+                (quote_set_id,),
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(quote_status, "issued")
+        self.assertEqual(quote_set_id, candidate["candidate_set_id"])
+        self.assertEqual(set_status, "valid")
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            memberships = connection.execute(
+                "SELECT candidate_set_id FROM candidates WHERE candidate_id IN (?, ?)",
+                tuple(candidate["candidate_ids"]),
+            ).fetchall()
+        self.assertEqual(len(memberships), 2)
+        self.assertEqual({row[0] for row in memberships}, {candidate["candidate_set_id"]})
+
+    def test_decision_prioritizes_service_feasibility_over_margin(self) -> None:
+        run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate_set = planned.json()
+
+        # Synthetic first-action service checks isolate the ordering rule: the
+        # profitable option is infeasible, while the lower-margin option passes.
+        with patch(
+            "api._preview_mpc_action",
+            side_effect=[
+                SimpleNamespace(service_feasible=False),
+                SimpleNamespace(service_feasible=True),
+            ],
+        ):
+            result = self.post_decision(run_id, candidate_set).json()
+
+        self.assertEqual(result["candidate_id"], candidate_set["candidate_ids"][1])
+        self.assertEqual(result["recommended_action"], "BUY")
+        self.assertEqual(result["status"], "DEGRADED")
+        evidence = {item["evidence_id"]: item["value"] for item in result["evidence"]}
+        self.assertFalse(evidence[f"decision.candidate.{candidate_set['candidate_ids'][0]}.service"])
+        self.assertTrue(evidence[f"decision.candidate.{candidate_set['candidate_ids'][1]}.service"])
+        self.assertIn("SERVICE_PRIORITY", result["reason_codes"])
+
+    def test_decision_tie_uses_stable_candidate_order_not_random_ids(self) -> None:
+        service_first = {
+            "candidate_id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+            "criterion_id": "SERVICE_CONSERVATIVE",
+            "service_profile": ((1, 0.0),),
+            "margin": 0.0,
+            "cycling_kwh": 0.0,
+            "mode_changes": 0,
+        }
+        adjusted_margin = {
+            **service_first,
+            "candidate_id": "00000000-0000-4000-8000-000000000000",
+            "criterion_id": "ADJUSTED_MARGIN",
+        }
+
+        selected = _select_decision_candidate([service_first, adjusted_margin])
+
+        self.assertEqual(selected["criterion_id"], "SERVICE_CONSERVATIVE")
 
     def test_decision_abstains_for_stale_unemitted_or_unbound_candidate_sets(self) -> None:
         run_id = self.create_run()
@@ -162,13 +263,19 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(second_response.status_code, 201, second_response.text)
         first = first_response.json()
         second = second_response.json()
-        self.assertNotEqual(first["candidate_id"], second["candidate_id"])
+        self.assertNotEqual(first["candidate_set_id"], second["candidate_set_id"])
 
         combined = dict(first)
-        combined["candidate_ids"] = [first["candidate_id"], second["candidate_id"]]
+        second_id = second["candidate_ids"][0]
+        combined["candidate_ids"] = [first["candidate_ids"][0], second_id]
+        combined["candidate_hashes"] = {
+            first["candidate_ids"][0]: first["candidate_hashes"][first["candidate_ids"][0]],
+            second_id: second["candidate_hashes"][second_id],
+        }
         combined["candidate_set_hash"] = _decision_candidate_set_hash(
+            combined["candidate_set_id"],
             combined["snapshot_version"], combined["input_hash"],
-            combined["candidate_ids"],
+            combined["candidate_ids"], combined["candidate_hashes"],
         )
         result = self.post_decision(run_id, combined).json()
 
@@ -183,14 +290,19 @@ class ApiContractTest(unittest.TestCase):
         planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
         self.assertEqual(planned.status_code, 201, planned.text)
         candidate = planned.json()
-        tampered = dict(candidate["plan"])
-        tampered["action"] = dict(tampered["action"])
-        tampered["action"]["export_kw"] = 99.0
+        selected_candidate = candidate["candidates"][0]
+        tampered = dict(selected_candidate)
+        tampered["plan"] = dict(selected_candidate["plan"])
+        # Retain the candidate envelope but alter the plan that the digest binds.
+        tampered["plan"]["action"] = dict(tampered["plan"]["action"])
+        tampered["plan"]["action"]["export_kw"] = 99.0
         connection = sqlite3.connect(self.db_path)
         try:
             connection.execute(
                 "UPDATE candidates SET candidate_json = ? WHERE candidate_id = ?",
-                (json.dumps(tampered), candidate["candidate_id"]),
+                (json.dumps({key: value for key, value in tampered.items()
+                             if key not in {"candidate_id", "candidate_hash"}}),
+                 selected_candidate["candidate_id"]),
             )
             connection.commit()
         finally:
@@ -224,10 +336,11 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(result["reason_codes"], ["ALL_CANDIDATES_INFEASIBLE"])
         self.assertIsNone(result["candidate_id"])
         evidence = {item["evidence_id"]: item["value"] for item in result["evidence"]}
-        self.assertFalse(evidence[f"decision.candidate.{planned.json()['candidate_id']}.service"])
-        self.assertFalse(evidence[
-            f"decision.candidate.{planned.json()['candidate_id']}.reservation.swap-a.assigned_pack_eligible"
-        ])
+        for candidate_id in planned.json()["candidate_ids"]:
+            self.assertFalse(evidence[f"decision.candidate.{candidate_id}.service"])
+            self.assertFalse(evidence[
+                f"decision.candidate.{candidate_id}.reservation.swap-a.assigned_pack_eligible"
+            ])
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
 
@@ -246,10 +359,141 @@ class ApiContractTest(unittest.TestCase):
         self.assertIsNone(result["candidate_id"])
         self.assertIsNone(result["recommended_action"])
         evidence = {item["evidence_id"]: item["value"] for item in result["evidence"]}
-        self.assertFalse(evidence[f"decision.candidate.{candidate['candidate_id']}.service"])
-        self.assertFalse(evidence[
-            f"decision.candidate.{candidate['candidate_id']}.first_action_service"
-        ])
+        for candidate_id in candidate["candidate_ids"]:
+            self.assertFalse(evidence[f"decision.candidate.{candidate_id}.service"])
+            self.assertFalse(evidence[
+                f"decision.candidate.{candidate_id}.first_action_service"
+            ])
+
+    def test_decision_rejects_repeated_candidate_ids(self) -> None:
+        run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate = planned.json()
+        duplicated = self.client.post(f"/v1/runs/{run_id}/decision", json={
+            "snapshot_version": candidate["snapshot_version"],
+            "candidate_set_id": candidate["candidate_set_id"],
+            "candidate_ids": [candidate["candidate_ids"][0], candidate["candidate_ids"][0]],
+            "candidate_hashes": {candidate["candidate_ids"][0]: candidate["candidate_hashes"][candidate["candidate_ids"][0]]},
+            "input_hash": candidate["input_hash"],
+            "candidate_set_hash": candidate["candidate_set_hash"],
+        })
+        self.assertEqual(duplicated.status_code, 422)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+
+    def test_plan_deduplicates_identical_first_actions_before_persisting(self) -> None:
+        run_id = self.create_run()
+
+        def duplicate_first_action(data):
+            original = plan_mpc_candidate_set(data)
+            first = original.candidates[0]
+            duplicate = PlannedCandidate(
+                "ADJUSTED_MARGIN", "Duplicate margin profile",
+                "Synthetic duplicate used to exercise API set validation.", first.plan,
+            )
+            return MPCPlanSet((first, duplicate), original.omissions)
+
+        with patch("api.plan_mpc_candidate_set", side_effect=duplicate_first_action):
+            planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+
+        self.assertEqual(planned.status_code, 201, planned.text)
+        result = planned.json()
+        self.assertEqual(result["candidate_count"], 1)
+        self.assertEqual(len(result["candidate_ids"]), 1)
+        duplicate = next(item for item in result["omissions"]
+                         if item["reason_code"] == "DUPLICATE_FIRST_ACTION")
+        self.assertEqual(duplicate["criterion_id"], "ADJUSTED_MARGIN")
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM candidates WHERE candidate_set_id = ?",
+                (result["candidate_set_id"],),
+            ).fetchone()[0], 1)
+
+    def test_plan_rechecks_input_hash_inside_persistence_transaction(self) -> None:
+        run_id = self.create_run()
+
+        def change_snapshot_without_version(data):
+            result = plan_mpc_candidate_set(data)
+            connection = sqlite3.connect(self.db_path)
+            try:
+                row = connection.execute(
+                    "SELECT state_json FROM runs WHERE run_id = ?", (run_id,),
+                ).fetchone()
+                state = json.loads(row[0])
+                state["packs"][-1]["available"] = False
+                connection.execute(
+                    "UPDATE runs SET state_json = ? WHERE run_id = ?",
+                    (json.dumps(state), run_id),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            return result
+
+        with patch("api.plan_mpc_candidate_set", side_effect=change_snapshot_without_version):
+            response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["code"], "version_conflict")
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM candidate_sets WHERE run_id = ?", (run_id,),
+            ).fetchone()[0], 0)
+
+    def test_legacy_candidate_rows_migrate_to_singleton_sets(self) -> None:
+        legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
+        run_id = "11111111-1111-4111-8111-111111111111"
+        candidate_id = "22222222-2222-4222-8222-222222222222"
+        candidate_json = '{"contract_version":"mpc-candidate.v1"}'
+        with closing(sqlite3.connect(legacy_path)) as connection:
+            connection.executescript("""
+                CREATE TABLE runs (
+                    run_id TEXT PRIMARY KEY, scenario_id TEXT NOT NULL,
+                    scenario_version TEXT NOT NULL, snapshot_version INTEGER NOT NULL,
+                    state_json TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE commands (
+                    run_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+                    operation TEXT NOT NULL, request_hash TEXT NOT NULL,
+                    status_code INTEGER NOT NULL, response_json TEXT NOT NULL,
+                    PRIMARY KEY (run_id, idempotency_key)
+                );
+                CREATE TABLE trace (
+                    run_id TEXT NOT NULL, seq INTEGER NOT NULL, event_json TEXT NOT NULL,
+                    PRIMARY KEY (run_id, seq)
+                );
+                CREATE TABLE candidates (
+                    candidate_id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
+                    snapshot_version INTEGER NOT NULL, input_hash TEXT NOT NULL,
+                    profile_version TEXT NOT NULL, candidate_json TEXT NOT NULL,
+                    status TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+            """)
+            connection.execute(
+                "INSERT INTO runs VALUES (?, 'appendix-a', '2.0', 0, '{}', 'now')", (run_id,),
+            )
+            connection.execute(
+                "INSERT INTO candidates VALUES (?, ?, 0, ?, 'profile-v1', ?, 'valid', 'now')",
+                (candidate_id, run_id, "a" * 64, candidate_json),
+            )
+            connection.commit()
+
+        Store(legacy_path).initialize()
+        with closing(sqlite3.connect(legacy_path)) as connection:
+            row = connection.execute(
+                "SELECT candidate_set_id, status FROM candidates WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+            candidate_set = connection.execute(
+                "SELECT candidate_ids_json, candidate_set_hash, status FROM candidate_sets WHERE candidate_set_id = ?",
+                (row[0],),
+            ).fetchone()
+        self.assertEqual(row[1], "valid")
+        self.assertEqual(json.loads(candidate_set[0]), [candidate_id])
+        self.assertEqual(candidate_set[1], _decision_candidate_set_hash(
+            row[0], 0, "a" * 64, [candidate_id], {candidate_id: hashlib.sha256(candidate_json.encode()).hexdigest()},
+        ))
+        self.assertEqual(candidate_set[2], "valid")
 
     def test_health_scenario_and_run_contract(self) -> None:
         self.assertEqual(self.client.get("/healthz").json(), {"status": "ok"})
@@ -502,16 +746,21 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(first_candidate["strategy"], "deterministic-mpc")
         self.assertEqual(first_candidate["cursor"], 0)
         self.assertEqual(first_candidate["virtual_time"], "2026-01-01T17:00:00Z")
-        self.assertGreater(first_candidate["plan"]["action"]["import_kw"], 0.0)
-        self.assertEqual(first_candidate["plan"]["action"]["export_kw"], 0.0)
+        self.assertEqual(first_candidate["candidate_count"], 2)
+        first_decision = self.issue_decision(run_id, first_candidate)
+        self.assertNotEqual(first_decision["status"], "ABSTAIN")
 
         first_step = self.client.post(f"/v1/runs/{run_id}/step", json={
             "expected_version": 0,
             "idempotency_key": "mpc-step-1",
-            "candidate_id": first_candidate["candidate_id"],
+            "candidate_id": first_decision["candidate_id"],
+            "decision_id": first_decision["decision_id"],
         })
         self.assertEqual(first_step.status_code, 200, first_step.text)
-        self.assertEqual(first_step.json()["ledger_entry"]["mode"], "charge")
+        expected_mode = {"BUY": "charge", "HOLD": "hold", "SELL": "export"}[
+            first_decision["recommended_action"]
+        ]
+        self.assertEqual(first_step.json()["ledger_entry"]["mode"], expected_mode)
         after_step = self.client.get(f"/v1/runs/{run_id}").json()
         self.assertEqual((after_step["cursor"], after_step["snapshot_version"]), (1, 1))
         self.assertEqual(after_step["status"], "running")
@@ -523,6 +772,7 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(second_plan.json()["cursor"], 1)
         self.assertEqual(second_plan.json()["virtual_time"], "2026-01-01T17:15:00Z")
         self.assertNotEqual(second_plan.json()["input_hash"], first_candidate["input_hash"])
+        second_decision = self.issue_decision(run_id, second_plan.json())
 
         event = self.client.post(f"/v1/runs/{run_id}/events", json={
             "type": "pack.availability_changed",
@@ -540,10 +790,11 @@ class ApiContractTest(unittest.TestCase):
         stale = self.client.post(f"/v1/runs/{run_id}/step", json={
             "expected_version": 2,
             "idempotency_key": "mpc-stale-step",
-            "candidate_id": second_plan.json()["candidate_id"],
+            "candidate_id": second_decision["candidate_id"],
+            "decision_id": second_decision["decision_id"],
         })
         self.assertEqual(stale.status_code, 409)
-        self.assertEqual(stale.json()["code"], "stale_candidate")
+        self.assertEqual(stale.json()["code"], "stale_decision")
         unchanged = self.client.get(f"/v1/runs/{run_id}").json()
         for key in ("packs", "ledger", "cursor", "virtual_time", "snapshot_version"):
             self.assertEqual(unchanged[key], after_event[key])
@@ -552,10 +803,12 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(current_plan.status_code, 201, current_plan.text)
         self.assertEqual(current_plan.json()["snapshot_version"], 2)
         self.assertNotEqual(current_plan.json()["input_hash"], second_plan.json()["input_hash"])
+        current_decision = self.issue_decision(run_id, current_plan.json())
         committed = self.client.post(f"/v1/runs/{run_id}/step", json={
             "expected_version": 2,
             "idempotency_key": "mpc-step-2",
-            "candidate_id": current_plan.json()["candidate_id"],
+            "candidate_id": current_decision["candidate_id"],
+            "decision_id": current_decision["decision_id"],
         })
         self.assertEqual(committed.status_code, 200, committed.text)
         self.assertEqual(committed.json()["cursor"], 2)
@@ -589,19 +842,26 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(self.client.get(f"/v1/runs/{baseline_run}/report").json()["strategy"],
                          "deterministic-baseline")
 
-    def test_mpc_candidate_json_is_revalidated_before_commit(self) -> None:
+    def test_mpc_candidate_hash_is_rechecked_before_commit(self) -> None:
         run_id = self.create_run()
         planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
         self.assertEqual(planned.status_code, 201, planned.text)
-        candidate_id = planned.json()["candidate_id"]
-        payload = planned.json()["plan"]
-        payload["action"]["packs"][0]["discharge_kw"] = 0.1
-        payload["action"]["export_kw"] = 0.1
+        candidate = planned.json()
+        decision = self.issue_decision(run_id, candidate)
+        candidate_id = decision["candidate_id"]
+        payload = next(item for item in candidate["candidates"]
+                       if item["candidate_id"] == candidate_id)
+        payload = dict(payload)
+        payload["plan"] = dict(payload["plan"])
+        payload["plan"]["action"] = dict(payload["plan"]["action"])
+        payload["plan"]["action"]["packs"][0]["discharge_kw"] = 0.1
+        payload["plan"]["action"]["export_kw"] = 0.1
         connection = sqlite3.connect(self.db_path)
         try:
             connection.execute(
                 "UPDATE candidates SET candidate_json = ? WHERE candidate_id = ?",
-                (json.dumps(payload), candidate_id),
+                (json.dumps({key: value for key, value in payload.items()
+                             if key not in {"candidate_id", "candidate_hash"}}), candidate_id),
             )
             connection.commit()
         finally:
@@ -610,11 +870,116 @@ class ApiContractTest(unittest.TestCase):
         rejected = self.client.post(f"/v1/runs/{run_id}/step", json={
             "expected_version": 0,
             "idempotency_key": "tampered-candidate",
-            "candidate_id": candidate_id,
+            "candidate_id": decision["candidate_id"],
+            "decision_id": decision["decision_id"],
         })
         self.assertEqual(rejected.status_code, 409)
-        self.assertEqual(rejected.json()["code"], "invalid_candidate")
+        self.assertEqual(rejected.json()["code"], "stale_candidate")
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+
+    def test_mpc_commit_requires_a_quote_and_consumes_its_decision_id_once(self) -> None:
+        run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate = planned.json()
+
+        bypass = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0,
+            "idempotency_key": "mpc-direct-candidate-bypass",
+            "candidate_id": candidate["candidate_ids"][0],
+        })
+        self.assertEqual(bypass.status_code, 409)
+        self.assertEqual(bypass.json()["code"], "decision_required")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+
+        decision = self.issue_decision(run_id, candidate)
+        missing_selection = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0,
+            "idempotency_key": "mpc-quote-without-selected-candidate",
+            "decision_id": decision["decision_id"],
+        })
+        self.assertEqual(missing_selection.status_code, 409)
+        self.assertEqual(missing_selection.json()["code"], "decision_candidate_mismatch")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+        wrong_candidate = candidate["candidate_ids"][
+            1 if decision["candidate_id"] == candidate["candidate_ids"][0] else 0
+        ]
+        mismatched = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0,
+            "idempotency_key": "mpc-quote-with-other-candidate",
+            "candidate_id": wrong_candidate,
+            "decision_id": decision["decision_id"],
+        })
+        self.assertEqual(mismatched.status_code, 409)
+        self.assertEqual(mismatched.json()["code"], "decision_candidate_mismatch")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+        request = {
+            "expected_version": 0,
+            "idempotency_key": "mpc-single-use-decision",
+            "candidate_id": decision["candidate_id"],
+            "decision_id": decision["decision_id"],
+        }
+        committed = self.client.post(f"/v1/runs/{run_id}/step", json=request)
+        repeated = self.client.post(f"/v1/runs/{run_id}/step", json=request)
+        self.assertEqual(committed.status_code, 200, committed.text)
+        self.assertEqual(committed.json(), repeated.json())
+        self.assertEqual(committed.json()["decision_id"], decision["decision_id"])
+        self.assertEqual(len(self.client.get(f"/v1/runs/{run_id}").json()["ledger"]), 1)
+
+        reused = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 1,
+            "idempotency_key": "mpc-reuse-consumed-decision",
+            "candidate_id": decision["candidate_id"],
+            "decision_id": decision["decision_id"],
+        })
+        self.assertEqual(reused.status_code, 409)
+        self.assertEqual(reused.json()["code"], "decision_already_used")
+        self.assertEqual(len(self.client.get(f"/v1/runs/{run_id}").json()["ledger"]), 1)
+
+        connection = sqlite3.connect(self.db_path)
+        try:
+            status = connection.execute(
+                "SELECT status FROM decision_quotes WHERE decision_id = ?",
+                (decision["decision_id"],),
+            ).fetchone()[0]
+            set_status = connection.execute(
+                "SELECT status FROM candidate_sets WHERE candidate_set_id = ?",
+                (candidate["candidate_set_id"],),
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(status, "committed")
+        self.assertEqual(set_status, "consumed")
+
+    def test_concurrent_mpc_commits_consume_one_quote_once(self) -> None:
+        run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        decision = self.issue_decision(run_id, planned.json())
+
+        def commit(index: int):
+            return self.client.post(f"/v1/runs/{run_id}/step", json={
+                "expected_version": 0,
+                "idempotency_key": f"concurrent-mpc-commit-{index}",
+                "candidate_id": decision["candidate_id"],
+                "decision_id": decision["decision_id"],
+            })
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            responses = list(pool.map(commit, range(4)))
+        self.assertEqual(sum(response.status_code == 200 for response in responses), 1)
+        self.assertTrue(all(response.status_code in {200, 409} for response in responses))
+        snapshot = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual((snapshot["snapshot_version"], snapshot["cursor"], len(snapshot["ledger"])), (1, 1, 1))
+        expected_mode = {"BUY": "charge", "HOLD": "hold", "SELL": "export"}[
+            decision["recommended_action"]
+        ]
+        self.assertEqual(snapshot["ledger"][0]["mode"], expected_mode)
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM decision_quotes WHERE decision_id = ?",
+                (decision["decision_id"],),
+            ).fetchone()[0], "committed")
 
     def test_mpc_rejects_reservation_deadline_before_first_interval(self) -> None:
         run_id = self.create_run()
@@ -681,6 +1046,7 @@ class ApiContractTest(unittest.TestCase):
         candidate_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
         self.assertEqual(candidate_response.status_code, 201, candidate_response.text)
         candidate = candidate_response.json()
+        stale_decision = self.issue_decision(run_id, candidate)
 
         event = {
             "type": "swap.fulfilled",
@@ -722,13 +1088,14 @@ class ApiContractTest(unittest.TestCase):
         stale = self.client.post(f"/v1/runs/{run_id}/step", json={
             "expected_version": 3,
             "idempotency_key": "stale-before-swap",
-            "candidate_id": candidate["candidate_id"],
+            "candidate_id": stale_decision["candidate_id"],
+            "decision_id": stale_decision["decision_id"],
         })
         self.assertEqual(stale.status_code, 409)
-        self.assertEqual(stale.json()["code"], "stale_candidate")
+        self.assertEqual(stale.json()["code"], "stale_decision")
         replanned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
         self.assertEqual(replanned.status_code, 201, replanned.text)
-        new_plan = replanned.json()["plan"]
+        new_plan = replanned.json()["candidates"][0]["plan"]
         self.assertEqual(new_plan["reservations"], [])
         self.assertNotIn("return-swap-a", {item["pack_id"] for item in new_plan["action"]["packs"]})
 
