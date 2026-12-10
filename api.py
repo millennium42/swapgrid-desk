@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -146,6 +147,27 @@ SERVICE_RISK_CODES = [
     "FAMILY_COMPATIBILITY_GAP",
     "DISPATCHABLE_STOCK_SHORTFALL",
 ]
+HealthCapacityRiskCode = Literal[
+    "PACK_UNAVAILABLE",
+    "PACK_QUARANTINED",
+    "NO_EXPORT_HEADROOM",
+]
+HEALTH_CAPACITY_ASSESSMENT_VERSION = "health-capacity-assessment.v1"
+HEALTH_CAPACITY_RISK_CODES = [
+    "PACK_UNAVAILABLE",
+    "PACK_QUARANTINED",
+    "NO_EXPORT_HEADROOM",
+]
+HealthCapacityRecommendationCode = Literal[
+    "KEEP_UNAVAILABLE",
+    "KEEP_QUARANTINED",
+    "REDUCE_EXPORT_TO_ZERO",
+]
+HEALTH_CAPACITY_RECOMMENDATION_RISK = {
+    "KEEP_UNAVAILABLE": "PACK_UNAVAILABLE",
+    "KEEP_QUARANTINED": "PACK_QUARANTINED",
+    "REDUCE_EXPORT_TO_ZERO": "NO_EXPORT_HEADROOM",
+}
 _MARKET_SUMMARY_FORBIDDEN = re.compile(
     r"\d|R\$|\b(?:BRL|USD|EUR|reais?|dollars?|euros?|kW|kWh|MW|MWh|watts?|kilowatts?|megawatts?|"
     r"zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|"
@@ -240,6 +262,79 @@ class ServiceAssessmentResponse(ServiceAssessment):
                 raise ValueError("live responses require a validated provider and model")
         elif self.status != "ABSTAIN" or self.provider is not None or self.model is not None or not self.unavailable_reason:
             raise ValueError("unavailable responses must abstain without a provider")
+        return self
+
+
+HealthValue = Annotated[StrictFloat, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
+
+
+class HealthCapacityPackObservation(StrictRequest):
+    pack_id: Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]
+    availability_status: Literal["AVAILABLE", "UNAVAILABLE", "QUARANTINED"]
+    energy_kwh: HealthValue
+    maximum_stored_energy_kwh: HealthValue | None
+    minimum_reserve_kwh: HealthValue
+    energy_above_reserve_kwh: HealthValue
+    export_headroom_kwh: HealthValue
+    configured_charge_limit_kw: HealthValue
+    configured_export_limit_kw: HealthValue
+    throughput_proxy_kwh: HealthValue
+    evidence_ids: list[Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]] = Field(min_length=3, max_length=3)
+
+    @model_validator(mode="after")
+    def validate_evidence(self):
+        if len(set(self.evidence_ids)) != len(self.evidence_ids):
+            raise ValueError("observation evidence IDs must be unique")
+        return self
+
+
+class HealthCapacityRecommendation(StrictRequest):
+    pack_id: Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]
+    code: HealthCapacityRecommendationCode
+    evidence_ids: list[Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]] = Field(min_length=1, max_length=1)
+
+
+class HealthCapacityAssessmentResponse(StrictRequest):
+    contract_version: Literal["health-capacity-assessment.v1"]
+    snapshot_version: ExpectedVersion
+    input_hash: Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+    status: Literal["OK", "DEGRADED", "ABSTAIN"]
+    risk_codes: list[HealthCapacityRiskCode] = Field(max_length=3)
+    evidence_ids: list[Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]] = Field(max_length=384)
+    observations: list[HealthCapacityPackObservation] = Field(max_length=120)
+    recommendations: list[HealthCapacityRecommendation] = Field(max_length=120)
+    wear_proxy_method: Literal["CUMULATIVE_CHARGE_ADDED_PLUS_ENERGY_REMOVED_KWH"]
+    source: Literal["LOCAL_SYNTHETIC_RULES"]
+    abstain_reason: Literal["INVALID_SNAPSHOT", "INVALID_RESPONSE", "SNAPSHOT_CHANGED"] | None
+
+    @model_validator(mode="after")
+    def validate_assessment(self):
+        if len(set(self.risk_codes)) != len(self.risk_codes):
+            raise ValueError("risk codes must be unique")
+        if len(set(self.evidence_ids)) != len(self.evidence_ids):
+            raise ValueError("evidence IDs must be unique")
+        if self.status == "ABSTAIN":
+            if self.risk_codes or self.evidence_ids or self.observations or self.recommendations:
+                raise ValueError("abstentions cannot include risks, evidence, observations, or recommendations")
+            if self.abstain_reason is None:
+                raise ValueError("abstentions require a reason")
+            return self
+        if self.abstain_reason is not None or not self.observations or not self.evidence_ids:
+            raise ValueError("validated assessments require observations and evidence without an abstain reason")
+        if any(not set(item.evidence_ids).issubset(self.evidence_ids) for item in self.observations):
+            raise ValueError("observation evidence must be included in the assessment allowlist")
+        if any(not set(item.evidence_ids).issubset(self.evidence_ids) for item in self.recommendations):
+            raise ValueError("recommendation evidence must be included in the assessment allowlist")
+        if self.status == "OK" and (self.risk_codes or self.recommendations):
+            raise ValueError("OK assessments cannot include risks or recommendations")
+        if self.status == "DEGRADED" and not self.risk_codes:
+            raise ValueError("degraded assessments require risks")
+        expected_risks = {
+            HEALTH_CAPACITY_RECOMMENDATION_RISK[item.code]
+            for item in self.recommendations
+        }
+        if not expected_risks.issubset(self.risk_codes):
+            raise ValueError("recommendations must be supported by a risk code")
         return self
 
 
@@ -692,6 +787,222 @@ def _unavailable_service_assessment(
         provider=None,
         model=None,
         unavailable_reason=reason,
+    ).model_dump()
+
+
+def _health_capacity_assessment_input(
+    row: sqlite3.Row,
+) -> tuple[dict[str, object], list[str], dict[str, set[str]]]:
+    state = json.loads(row["state_json"])
+    ledger = state.get("ledger")
+    if not isinstance(ledger, list):
+        raise ValueError("synthetic ledger is unavailable")
+    cursor = state.get("cursor")
+    if cursor is None:
+        cursor = len(ledger)
+    elif type(cursor) is not int or cursor < 0:
+        raise ValueError("synthetic cursor is invalid")
+    simulation = _simulation_from_state(state, row["snapshot_version"], cursor)
+    throughput_by_pack = {pack_id: 0.0 for pack_id in simulation.packs}
+    for entry in ledger:
+        if not isinstance(entry, dict):
+            raise ValueError("synthetic ledger entry is invalid")
+        for allocations_key, amount_key in (
+            ("allocations", "energy_removed_kwh"),
+            ("charge_allocations", "energy_added_kwh"),
+        ):
+            allocations = entry.get(allocations_key)
+            if not isinstance(allocations, list):
+                raise ValueError("synthetic ledger allocations are invalid")
+            for allocation in allocations:
+                if not isinstance(allocation, dict):
+                    raise ValueError("synthetic pack allocation is invalid")
+                pack_id = allocation.get("pack_id")
+                amount = allocation.get(amount_key)
+                if pack_id not in throughput_by_pack:
+                    continue
+                if type(amount) not in (int, float) or not math.isfinite(float(amount)) or amount < 0:
+                    raise ValueError("synthetic throughput is invalid")
+                throughput_by_pack[pack_id] += float(amount)
+
+    evidence: list[dict[str, object]] = []
+    packs: list[dict[str, object]] = []
+    risk_evidence: dict[str, set[str]] = {
+        code: set() for code in HEALTH_CAPACITY_RISK_CODES
+    }
+    for pack in sorted(simulation.packs.values(), key=lambda item: item.id):
+        availability_status = (
+            "QUARANTINED" if pack.quarantined
+            else "AVAILABLE" if pack.available
+            else "UNAVAILABLE"
+        )
+        energy_above_reserve = round(max(0.0, pack.energy_kwh - pack.min_residual_kwh), 9)
+        export_headroom = round(
+            energy_above_reserve
+            if pack.available and not pack.quarantined and pack.max_export_kw > 0
+            else 0.0,
+            9,
+        )
+        throughput_proxy = round(throughput_by_pack[pack.id], 9)
+        evidence_pack_id = (
+            pack.id if re.fullmatch(r"[A-Za-z0-9_-]{1,24}", pack.id)
+            else hashlib.sha256(pack.id.encode("utf-8")).hexdigest()[:16]
+        )
+        state_evidence_id = f"health.pack.{evidence_pack_id}.state"
+        capacity_evidence_id = f"health.pack.{evidence_pack_id}.capacity"
+        throughput_evidence_id = f"health.pack.{evidence_pack_id}.throughput"
+        pack_evidence_ids = [state_evidence_id, capacity_evidence_id, throughput_evidence_id]
+        pack_fact: dict[str, object] = {
+            "pack_id": pack.id,
+            "availability_status": availability_status,
+            "energy_kwh": round(pack.energy_kwh, 9),
+            "maximum_stored_energy_kwh": (
+                round(pack.max_energy_kwh, 9) if pack.max_energy_kwh is not None else None
+            ),
+            "minimum_reserve_kwh": round(pack.min_residual_kwh, 9),
+            "energy_above_reserve_kwh": energy_above_reserve,
+            "export_headroom_kwh": export_headroom,
+            "configured_charge_limit_kw": round(pack.max_charge_kw, 9),
+            "configured_export_limit_kw": round(pack.max_export_kw, 9),
+            "throughput_proxy_kwh": throughput_proxy,
+            "evidence_ids": pack_evidence_ids,
+        }
+        packs.append(pack_fact)
+        evidence.extend([
+            {
+                "id": state_evidence_id,
+                "availability_status": availability_status,
+                "source": "synthetic simulation state",
+            },
+            {
+                "id": capacity_evidence_id,
+                "energy_kwh": pack_fact["energy_kwh"],
+                "maximum_stored_energy_kwh": pack_fact["maximum_stored_energy_kwh"],
+                "minimum_reserve_kwh": pack_fact["minimum_reserve_kwh"],
+                "energy_above_reserve_kwh": energy_above_reserve,
+                "export_headroom_kwh": export_headroom,
+                "configured_charge_limit_kw": pack_fact["configured_charge_limit_kw"],
+                "configured_export_limit_kw": pack_fact["configured_export_limit_kw"],
+                "source": "synthetic simulation state",
+            },
+            {
+                "id": throughput_evidence_id,
+                "throughput_proxy_kwh": throughput_proxy,
+                "method": "cumulative pack-side energy added by charging plus energy removed by export",
+                "source": "synthetic simulation ledger",
+            },
+        ])
+        if availability_status == "QUARANTINED":
+            risk_evidence["PACK_QUARANTINED"].add(state_evidence_id)
+        elif availability_status == "UNAVAILABLE":
+            risk_evidence["PACK_UNAVAILABLE"].add(state_evidence_id)
+        elif pack.max_export_kw > 0 and export_headroom <= 0:
+            risk_evidence["NO_EXPORT_HEADROOM"].add(capacity_evidence_id)
+
+    core: dict[str, object] = {
+        "contract_version": HEALTH_CAPACITY_ASSESSMENT_VERSION,
+        "snapshot_version": row["snapshot_version"],
+        "cursor": cursor,
+        "wear_proxy_method": "CUMULATIVE_CHARGE_ADDED_PLUS_ENERGY_REMOVED_KWH",
+        "packs": packs,
+        "evidence": evidence,
+    }
+    digest = hashlib.sha256(_json(core).encode("utf-8")).hexdigest()
+    allowed_evidence_ids = [str(item["id"]) for item in evidence]
+    allowed_risk_codes = [
+        code for code in HEALTH_CAPACITY_RISK_CODES if risk_evidence[code]
+    ]
+    return {
+        **core,
+        "input_hash": digest,
+        "allowed_evidence_ids": allowed_evidence_ids,
+        "allowed_risk_codes": allowed_risk_codes,
+    }, allowed_evidence_ids, risk_evidence
+
+
+def _health_capacity_input_hash(payload: dict[str, object]) -> str:
+    core = {
+        key: payload[key]
+        for key in (
+            "contract_version", "snapshot_version", "cursor", "wear_proxy_method", "packs", "evidence",
+        )
+    }
+    return hashlib.sha256(_json(core).encode("utf-8")).hexdigest()
+
+
+def _build_health_capacity_assessment(payload: dict[str, object]) -> dict[str, object]:
+    packs = payload["packs"]
+    observations = [
+        {
+            key: fact[key]
+            for key in (
+                "pack_id", "availability_status", "energy_kwh", "maximum_stored_energy_kwh",
+                "minimum_reserve_kwh", "energy_above_reserve_kwh", "export_headroom_kwh",
+                "configured_charge_limit_kw", "configured_export_limit_kw", "throughput_proxy_kwh",
+                "evidence_ids",
+            )
+        }
+        for fact in packs
+    ]
+    recommendations: list[dict[str, object]] = []
+    for fact in packs:
+        status = fact["availability_status"]
+        if status == "QUARANTINED":
+            recommendations.append({
+                "pack_id": fact["pack_id"], "code": "KEEP_QUARANTINED",
+                "evidence_ids": [fact["evidence_ids"][0]],
+            })
+        elif status == "UNAVAILABLE":
+            recommendations.append({
+                "pack_id": fact["pack_id"], "code": "KEEP_UNAVAILABLE",
+                "evidence_ids": [fact["evidence_ids"][0]],
+            })
+        elif fact["configured_export_limit_kw"] > 0 and fact["export_headroom_kwh"] <= 0:
+            recommendations.append({
+                "pack_id": fact["pack_id"], "code": "REDUCE_EXPORT_TO_ZERO",
+                "evidence_ids": [fact["evidence_ids"][1]],
+            })
+    risk_codes = list(payload["allowed_risk_codes"])
+    evidence_ids = sorted({
+        evidence_id for fact in packs for evidence_id in fact["evidence_ids"]
+    })
+    return {
+        "contract_version": HEALTH_CAPACITY_ASSESSMENT_VERSION,
+        "snapshot_version": payload["snapshot_version"],
+        "input_hash": payload["input_hash"],
+        "status": "DEGRADED" if risk_codes else "OK",
+        "risk_codes": risk_codes,
+        "evidence_ids": evidence_ids,
+        "observations": observations,
+        "recommendations": recommendations,
+        "wear_proxy_method": payload["wear_proxy_method"],
+        "source": "LOCAL_SYNTHETIC_RULES",
+        "abstain_reason": None,
+    }
+
+
+def _abstain_health_capacity_assessment(
+    snapshot_version: int,
+    reason: Literal["INVALID_SNAPSHOT", "INVALID_RESPONSE", "SNAPSHOT_CHANGED"],
+    input_hash: str | None = None,
+) -> dict[str, object]:
+    digest = input_hash or hashlib.sha256(_json({
+        "contract_version": HEALTH_CAPACITY_ASSESSMENT_VERSION,
+        "snapshot_version": snapshot_version,
+        "abstain_reason": reason,
+    }).encode("utf-8")).hexdigest()
+    return HealthCapacityAssessmentResponse(
+        contract_version=HEALTH_CAPACITY_ASSESSMENT_VERSION,
+        snapshot_version=snapshot_version,
+        input_hash=digest,
+        status="ABSTAIN",
+        risk_codes=[],
+        evidence_ids=[],
+        observations=[],
+        recommendations=[],
+        wear_proxy_method="CUMULATIVE_CHARGE_ADDED_PLUS_ENERGY_REMOVED_KWH",
+        source="LOCAL_SYNTHETIC_RULES",
+        abstain_reason=reason,
     ).model_dump()
 
 
@@ -1552,6 +1863,72 @@ def create_app(db_path: Path | None = None,
             model=MARKET_MODEL,
             unavailable_reason=None,
         ).model_dump()
+
+    @app.post("/v1/runs/{run_id}/health-capacity-assessment")
+    def assess_health_capacity(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):
+        run_key = str(run_id)
+        with store.connection() as connection:
+            row = _row_or_404(connection, run_key)
+            snapshot_version = int(row["snapshot_version"])
+            try:
+                payload, allowed_evidence_ids, risk_evidence = _health_capacity_assessment_input(row)
+            except Exception:
+                return _abstain_health_capacity_assessment(snapshot_version, "INVALID_SNAPSHOT")
+
+        if payload["input_hash"] != _health_capacity_input_hash(payload):
+            return _abstain_health_capacity_assessment(
+                snapshot_version, "INVALID_SNAPSHOT", str(payload["input_hash"]),
+            )
+        try:
+            assessment = HealthCapacityAssessmentResponse.model_validate(
+                _build_health_capacity_assessment(payload)
+            )
+        except Exception:
+            return _abstain_health_capacity_assessment(
+                snapshot_version, "INVALID_RESPONSE", str(payload["input_hash"]),
+            )
+
+        expected_risk_codes = set(payload["allowed_risk_codes"])
+        if (
+            assessment.contract_version != HEALTH_CAPACITY_ASSESSMENT_VERSION
+            or assessment.snapshot_version != snapshot_version
+            or assessment.input_hash != payload["input_hash"]
+            or not set(assessment.evidence_ids).issubset(allowed_evidence_ids)
+            or set(assessment.risk_codes) != expected_risk_codes
+            or any(
+                not set(assessment.evidence_ids).intersection(risk_evidence[code])
+                for code in assessment.risk_codes
+            )
+            or any(
+                not set(item.evidence_ids).issubset(allowed_evidence_ids)
+                or not set(item.evidence_ids).intersection(
+                    risk_evidence[HEALTH_CAPACITY_RECOMMENDATION_RISK[item.code]]
+                )
+                for item in assessment.recommendations
+            )
+        ):
+            return _abstain_health_capacity_assessment(
+                snapshot_version, "INVALID_RESPONSE", str(payload["input_hash"]),
+            )
+
+        with store.connection() as connection:
+            try:
+                current, _, _ = _health_capacity_assessment_input(
+                    _row_or_404(connection, run_key)
+                )
+            except Exception:
+                return _abstain_health_capacity_assessment(
+                    snapshot_version, "INVALID_SNAPSHOT", str(payload["input_hash"]),
+                )
+        if (
+            current["snapshot_version"] != payload["snapshot_version"]
+            or current["input_hash"] != payload["input_hash"]
+            or current["input_hash"] != _health_capacity_input_hash(current)
+        ):
+            return _abstain_health_capacity_assessment(
+                snapshot_version, "SNAPSHOT_CHANGED", str(payload["input_hash"]),
+            )
+        return assessment.model_dump()
 
     @app.post("/v1/runs/{run_id}/plan", status_code=201)
     def post_plan(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):

@@ -73,6 +73,16 @@ The specialist reuses the existing Groq adapter and cost protection: `GROQ_ADVIS
 
 The API contract and component checks are included in `python -m unittest discover -v` at the repository root and `npm test`, `npm run lint`, and `npm run build` from `apps/web`. The measured local browser findings for 1280×720 and 360×800 are recorded in [`docs/validation/advance-13-service-assessment.md`](docs/validation/advance-13-service-assessment.md).
 
+### On-demand Health & Capacity assessment
+
+After a run is open, **Assess health & capacity** sends `POST /v1/runs/{run_id}/health-capacity-assessment`. This specialist is a deterministic local rules check over the current synthetic simulation snapshot. It does not call a remote or local model and does not read Groq configuration or credentials. The response source is `LOCAL_SYNTHETIC_RULES`, separate from the opt-in Groq specialists.
+
+The `health-capacity-assessment.v1` contract binds the result to `snapshot_version` and a SHA-256 hash over the version, cursor, synthetic pack facts, allowlisted evidence, and the wear-proxy method. It returns `OK`, `DEGRADED`, or `ABSTAIN`; closed risk codes (`PACK_UNAVAILABLE`, `PACK_QUARANTINED`, `NO_EXPORT_HEADROOM`); pack observations; conservative recommendation codes; and evidence IDs created from the request facts. The API validates the contract, hash, risks, evidence references, and recommendation citations, then rereads the snapshot and hash before returning. Invalid facts, a malformed result, or snapshot drift abstain with no risk, evidence, observation, or recommendation. The endpoint does not mutate the run, pack flags, limits, quarantine, ledger, or trace.
+
+The reported throughput proxy is the cumulative pack-side energy added by charging plus energy removed by export, read from the synthetic ledger. It is an exposure indicator only, not SoH, remaining life, sensor telemetry, or a battery-health diagnosis. The simulation currently models no sensor telemetry; maximum stored energy is shown as not modeled when the fixture has no such value. Pack-level export headroom uses the synthetic availability flag, configured residual floor, and pack export limit; it is a physical upper bound before service matching, not dispatchable site capacity or a dispatch decision. Recommendations can preserve a simulated unavailable/quarantined state or advise zero export headroom for a depleted pack, but they never change a limit or release quarantine. The UI clears results when the run or snapshot changes and labels every result as local synthetic rules.
+
+Contract tests are part of `python -m unittest discover -v`; UI contract tests run with `npm test` from `apps/web`. Build, lint, E2E, and browser observations are recorded in [`docs/validation/advance-14-health-capacity.md`](docs/validation/advance-14-health-capacity.md).
+
 ## Deterministic MPC module
 
 `plan_mpc(MPCInput(...))` accepts a versioned snapshot and returns a plan containing only the first 15-minute action. Internally it solves 32 intervals (8 hours) with `scipy.optimize.milp`; the observed result identifies a HiGHS status. The local solver versions verified for this change are SciPy 1.18.1 and HiGHS 1.12.0.

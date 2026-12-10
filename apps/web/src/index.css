@@ -434,3 +434,45 @@ h1 { margin-top:11px; font-size:33px; }
   .service-advisor-heading { flex-direction:column; }
   .service-advisor-heading,.service-advisor-heading .button { width:100%; }
 }
+.health-capacity-panel { margin:0 0 18px; min-width:0; }
+.health-capacity-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; min-width:0; }
+.health-capacity-heading > div { min-width:0; }
+.health-capacity-heading h2 { margin:5px 0 0; color:var(--text); font-size:17px; font-weight:550; }
+.health-capacity-heading .button { flex:0 1 auto; white-space:normal; text-align:center; }
+.health-capacity-copy,.health-assessment-empty { margin:7px 0 0; color:var(--muted); font-size:11px; line-height:1.55; overflow-wrap:anywhere; }
+.health-assessment-result { min-width:0; margin-top:14px; padding:13px 14px; border:1px solid var(--line-soft); border-radius:9px; background:#101d22; }
+.health-assessment-status { display:flex; align-items:center; flex-wrap:wrap; gap:12px; color:var(--muted); font-size:10px; }
+.health-assessment-status > div { display:grid; gap:4px; min-width:80px; }
+.health-assessment-status > div > span { color:var(--muted); }
+.health-assessment-status > div > strong { color:var(--text); font-size:11px; }
+.health-source-tag { width:max-content; max-width:100%; display:inline-flex; min-height:23px; align-items:center; padding:0 8px; border:1px solid rgba(118,224,206,.4); border-radius:999px; color:#76e0ce !important; background:rgba(118,224,206,.08); font-size:9px; font-weight:700; letter-spacing:.65px; overflow-wrap:anywhere; }
+.health-assessment-version,.health-assessment-contract { color:var(--muted); overflow-wrap:anywhere; word-break:break-word; }
+.health-assessment-result > p { margin:9px 0 0; color:#d3e0e3; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.health-assessment-risks,.health-assessment-recommendations small { color:#ffd392; font-size:10px; }
+.health-assessment-recommendations { margin-top:12px; padding:11px 12px; border-left:2px solid #c28e4b; background:rgba(194,142,75,.08); }
+.health-assessment-recommendations h3 { margin:0; color:#f3d4a5; font-size:11px; font-weight:650; }
+.health-assessment-recommendations ul,.health-evidence-details ul { margin:8px 0 0; padding-left:18px; color:#d7e2e4; font-size:11px; line-height:1.55; overflow-wrap:anywhere; }
+.health-assessment-recommendations small { display:block; color:var(--muted); overflow-wrap:anywhere; }
+.health-pack-list { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; margin:12px 0 0; padding:0; list-style:none; }
+.health-pack-card { min-width:0; padding:11px; border:1px solid var(--line-soft); border-radius:8px; background:#0d191d; }
+.health-pack-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; color:var(--text); font-size:11px; }
+.health-pack-state { color:#76e0ce; font-size:9px; letter-spacing:.5px; overflow-wrap:anywhere; text-align:right; }
+.health-pack-state-unavailable,.health-pack-state-quarantined { color:#ffd392; }
+.health-pack-facts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin:10px 0 0; }
+.health-pack-facts > div { min-width:0; }
+.health-pack-facts dt { color:var(--muted); font-size:9px; line-height:1.4; }
+.health-pack-facts dd { margin:3px 0 0; color:#d7e2e4; font-size:10px; font-weight:600; overflow-wrap:anywhere; }
+.health-evidence-details { margin-top:10px; color:#9edbd1; font-size:10px; }
+.health-evidence-details summary { width:max-content; max-width:100%; cursor:pointer; overflow-wrap:anywhere; }
+.health-evidence-details summary:focus-visible { outline:3px solid #f2c477; outline-offset:3px; border-radius:4px; }
+.health-evidence-details ul { max-height:160px; overflow:auto; color:var(--muted); font-size:9px; }
+.health-assessment-contract { display:block; margin-top:9px; font-size:9px; }
+@media (max-width:980px) {
+  .health-pack-list { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:640px) {
+  .health-capacity-heading { flex-direction:column; }
+  .health-capacity-heading,.health-capacity-heading .button { width:100%; }
+  .health-pack-list { grid-template-columns:minmax(0,1fr); }
+  .health-assessment-status { gap:9px; }
+}

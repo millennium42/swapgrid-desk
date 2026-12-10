@@ -13,11 +13,13 @@ import {
   planMpc,
   requestMarketAssessment,
   requestServiceAssessment,
+  requestHealthCapacityAssessment,
   setPackAvailability,
 } from './api'
 import { MarketAssessmentPanel } from './MarketAssessmentPanel.mjs'
 import { ServiceAssessmentPanel } from './ServiceAssessmentPanel.mjs'
-import type { MarketAssessment, MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, ServiceAssessment, TariffProfile, TraceEvent } from './types'
+import { HealthCapacityAssessmentPanel } from './HealthCapacityAssessmentPanel.mjs'
+import type { HealthCapacityAssessment, MarketAssessment, MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, ServiceAssessment, TariffProfile, TraceEvent } from './types'
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
@@ -77,7 +79,7 @@ function App() {
   const [run, setRun] = useState<RunSnapshot | null>(null)
   const [mpcCandidate, setMpcCandidate] = useState<MpcCandidate | null>(null)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
   const [dispatchMode, setDispatchMode] = useState<'baseline' | 'mpc'>('baseline')
@@ -87,6 +89,7 @@ function App() {
   const [benchmarkError, setBenchmarkError] = useState('')
   const [marketAssessment, setMarketAssessment] = useState<MarketAssessment | null>(null)
   const [serviceAssessment, setServiceAssessment] = useState<ServiceAssessment | null>(null)
+  const [healthCapacityAssessment, setHealthCapacityAssessment] = useState<{ runId: string; result: HealthCapacityAssessment } | null>(null)
   const runIdRef = useRef<string | null>(null)
   const runRef = useRef<RunSnapshot | null>(null)
   const candidateRef = useRef<MpcCandidate | null>(null)
@@ -117,9 +120,10 @@ function App() {
   }
 
   function keepSnapshot(snapshot: RunSnapshot) {
-    if (runRef.current && runRef.current.snapshot_version !== snapshot.snapshot_version) {
+    if (runRef.current && (runRef.current.run_id !== snapshot.run_id || runRef.current.snapshot_version !== snapshot.snapshot_version)) {
       setMarketAssessment(null)
       setServiceAssessment(null)
+      setHealthCapacityAssessment(null)
     }
     runRef.current = snapshot
     setRun(snapshot)
@@ -181,6 +185,7 @@ function App() {
     setLastMpcPlan(null)
     setMarketAssessment(null)
     setServiceAssessment(null)
+    setHealthCapacityAssessment(null)
     try {
       const created = await createRun(scenario)
       runIdRef.current = created.run_id
@@ -369,6 +374,34 @@ function App() {
       }
     } catch (error) {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The service assessment could not be completed.'))
+    } finally {
+      setBusy(null)
+      restoreKeyboardFocus()
+    }
+  }
+
+  async function assessHealthCapacity() {
+    const currentRun = runRef.current
+    if (!currentRun || busy !== null || stepInFlightRef.current || playbackRef.current) return
+    const requestedRunId = currentRun.run_id
+    const requestedVersion = currentRun.snapshot_version
+    rememberKeyboardFocus()
+    setBusy('health')
+    setFailure(null)
+    setNotice('')
+    try {
+      const assessment = await requestHealthCapacityAssessment(requestedRunId)
+      const latest = await getRun(requestedRunId)
+      if (runIdRef.current !== requestedRunId) return
+      keepSnapshot(latest)
+      if (latest.snapshot_version !== requestedVersion || assessment.snapshot_version !== requestedVersion) {
+        setHealthCapacityAssessment(null)
+        setNotice('The run changed while health and capacity facts were being assessed. Request a new assessment for the current snapshot.')
+      } else {
+        setHealthCapacityAssessment({ runId: requestedRunId, result: assessment })
+      }
+    } catch (error) {
+      setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The health and capacity assessment could not be completed.'))
     } finally {
       setBusy(null)
       restoreKeyboardFocus()
@@ -639,6 +672,16 @@ function App() {
           currentVersion={run.snapshot_version}
           onRequest={() => void assessService()}
           busy={busy === 'service'}
+          disabled={busy !== null || playback !== 'paused'}
+        />}
+
+        {run && <HealthCapacityAssessmentPanel
+          assessment={healthCapacityAssessment?.result ?? null}
+          assessmentRunId={healthCapacityAssessment?.runId ?? null}
+          currentRunId={run.run_id}
+          currentVersion={run.snapshot_version}
+          onRequest={() => void assessHealthCapacity()}
+          busy={busy === 'health'}
           disabled={busy !== null || playback !== 'paused'}
         />}
 

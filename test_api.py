@@ -10,7 +10,14 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from api import _benchmark_action, _preview_mpc_action, create_app
+from api import (
+    _benchmark_action,
+    _build_health_capacity_assessment,
+    _health_capacity_assessment_input,
+    _preview_mpc_action,
+    _state_from_simulation,
+    create_app,
+)
 from mpc import PlanningError
 from simulation import Pack, Simulation
 
@@ -1167,6 +1174,184 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual((response.status_code, result["availability"], result["status"]),
                          (200, "UNAVAILABLE", "ABSTAIN"))
         self.assertEqual(result["unavailable_reason"], "provider_disabled")
+
+    def test_health_capacity_assessment_is_versioned_synthetic_allowlisted_and_read_only(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+
+        with patch("api.urlopen") as provider_client:
+            response = self.client.post(
+                f"/v1/runs/{run_id}/health-capacity-assessment", json={},
+            )
+            repeated = self.client.post(
+                f"/v1/runs/{run_id}/health-capacity-assessment", json={},
+            )
+            provider_client.assert_not_called()
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result, repeated.json())
+        self.assertEqual(result["contract_version"], "health-capacity-assessment.v1")
+        self.assertEqual(result["source"], "LOCAL_SYNTHETIC_RULES")
+        self.assertEqual(
+            result["wear_proxy_method"],
+            "CUMULATIVE_CHARGE_ADDED_PLUS_ENERGY_REMOVED_KWH",
+        )
+        self.assertEqual((result["snapshot_version"], result["status"]), (0, "OK"))
+        self.assertRegex(result["input_hash"], r"^[0-9a-f]{64}$")
+        self.assertEqual(result["risk_codes"], [])
+        self.assertEqual(result["recommendations"], [])
+        self.assertEqual(len(result["observations"]), 3)
+        observation_evidence = {
+            evidence_id
+            for observation in result["observations"]
+            for evidence_id in observation["evidence_ids"]
+        }
+        self.assertEqual(set(result["evidence_ids"]), observation_evidence)
+        self.assertEqual(len(result["evidence_ids"]), len(set(result["evidence_ids"])))
+        self.assertTrue(all(item["throughput_proxy_kwh"] == 0.0 for item in result["observations"]))
+        self.assertNotIn("provider", result)
+        self.assertNotIn("model", result)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_health_capacity_assessment_recommends_conservative_unavailability(self) -> None:
+        run_id = self.create_run()
+        initial = self.client.post(
+            f"/v1/runs/{run_id}/health-capacity-assessment", json={},
+        ).json()
+        event = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "pack.availability_changed",
+            "expected_version": 0,
+            "idempotency_key": "health-pack-unavailable",
+            "pack_id": "A",
+            "available": False,
+        })
+        self.assertEqual(event.status_code, 200, event.text)
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+
+        with patch("api.urlopen") as provider_client:
+            response = self.client.post(
+                f"/v1/runs/{run_id}/health-capacity-assessment", json={},
+            )
+            provider_client.assert_not_called()
+
+        result = response.json()
+        self.assertEqual((response.status_code, result["status"]), (200, "DEGRADED"))
+        self.assertNotEqual(result["input_hash"], initial["input_hash"])
+        self.assertEqual(result["risk_codes"], ["PACK_UNAVAILABLE"])
+        self.assertEqual(result["recommendations"], [{
+            "pack_id": "A",
+            "code": "KEEP_UNAVAILABLE",
+            "evidence_ids": ["health.pack.A.state"],
+        }])
+        self.assertIn("health.pack.A.state", result["evidence_ids"])
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_health_capacity_assessment_keeps_quarantined_return_out_of_service(self) -> None:
+        run_id = self.create_run()
+        fulfilled = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "swap.fulfilled",
+            "expected_version": 0,
+            "idempotency_key": "health-return-quarantine",
+            "reservation_id": "swap-a",
+            "delivered_pack_id": "A",
+            "returned_pack_id": "return-swap-a",
+            "returned_energy_kwh": 1.5,
+        })
+        self.assertEqual(fulfilled.status_code, 200, fulfilled.text)
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+
+        with patch("api.urlopen") as provider_client:
+            response = self.client.post(
+                f"/v1/runs/{run_id}/health-capacity-assessment", json={},
+            )
+            provider_client.assert_not_called()
+
+        result = response.json()
+        self.assertEqual((response.status_code, result["status"]), (200, "DEGRADED"))
+        self.assertIn("PACK_QUARANTINED", result["risk_codes"])
+        self.assertIn({
+            "pack_id": "return-swap-a",
+            "code": "KEEP_QUARANTINED",
+            "evidence_ids": ["health.pack.return-swap-a.state"],
+        }, result["recommendations"])
+        returned_pack = next(item for item in result["observations"] if item["pack_id"] == "return-swap-a")
+        self.assertEqual(returned_pack["availability_status"], "QUARANTINED")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_health_capacity_assessment_recommends_zero_export_at_reserve_floor(self) -> None:
+        simulation = Simulation(
+            packs=(Pack("A", "X", 1.0, 1.0, 1.0),),
+            reservations=(),
+        )
+        row = {
+            "state_json": json.dumps(_state_from_simulation(simulation)),
+            "snapshot_version": 0,
+        }
+        payload, _, _ = _health_capacity_assessment_input(row)
+        result = _build_health_capacity_assessment(payload)
+        self.assertEqual(result["status"], "DEGRADED")
+        self.assertEqual(result["risk_codes"], ["NO_EXPORT_HEADROOM"])
+        self.assertEqual(result["recommendations"], [{
+            "pack_id": "A",
+            "code": "REDUCE_EXPORT_TO_ZERO",
+            "evidence_ids": ["health.pack.A.capacity"],
+        }])
+
+    def test_health_capacity_assessment_abstains_on_hash_or_snapshot_drift(self) -> None:
+        run_id = self.create_run()
+        real_builder = _build_health_capacity_assessment
+
+        def tampered_hash(payload: dict[str, object]) -> dict[str, object]:
+            return {**real_builder(payload), "input_hash": "0" * 64}
+
+        with patch("api._build_health_capacity_assessment", side_effect=tampered_hash):
+            tampered = self.client.post(
+                f"/v1/runs/{run_id}/health-capacity-assessment", json={},
+            ).json()
+        self.assertEqual((tampered["status"], tampered["abstain_reason"]),
+                         ("ABSTAIN", "INVALID_RESPONSE"))
+        self.assertEqual(tampered["evidence_ids"], [])
+        self.assertEqual(tampered["recommendations"], [])
+
+        def unknown_evidence(payload: dict[str, object]) -> dict[str, object]:
+            result = real_builder(payload)
+            return {**result, "evidence_ids": [*result["evidence_ids"], "health.pack.not-allowed.state"]}
+
+        with patch("api._build_health_capacity_assessment", side_effect=unknown_evidence):
+            unallowlisted = self.client.post(
+                f"/v1/runs/{run_id}/health-capacity-assessment", json={},
+            ).json()
+        self.assertEqual((unallowlisted["status"], unallowlisted["abstain_reason"]),
+                         ("ABSTAIN", "INVALID_RESPONSE"))
+        self.assertEqual(unallowlisted["evidence_ids"], [])
+
+        real_input = _health_capacity_assessment_input
+        calls = 0
+
+        def changed_snapshot(row):
+            nonlocal calls
+            payload, evidence_ids, risk_evidence = real_input(row)
+            calls += 1
+            if calls == 2:
+                payload = {**payload, "snapshot_version": payload["snapshot_version"] + 1}
+            return payload, evidence_ids, risk_evidence
+
+        with patch("api._health_capacity_assessment_input", side_effect=changed_snapshot):
+            drifted = self.client.post(
+                f"/v1/runs/{run_id}/health-capacity-assessment", json={},
+            ).json()
+        self.assertEqual((drifted["status"], drifted["abstain_reason"]),
+                         ("ABSTAIN", "SNAPSHOT_CHANGED"))
+        self.assertEqual(drifted["evidence_ids"], [])
+        self.assertEqual(drifted["observations"], [])
+        self.assertEqual(drifted["recommendations"], [])
 
 
 if __name__ == "__main__":

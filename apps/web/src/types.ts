@@ -164,6 +164,40 @@ export interface ServiceAssessment {
   unavailable_reason: string | null
 }
 
+export interface HealthCapacityPackObservation {
+  pack_id: string
+  availability_status: 'AVAILABLE' | 'UNAVAILABLE' | 'QUARANTINED'
+  energy_kwh: number
+  maximum_stored_energy_kwh: number | null
+  minimum_reserve_kwh: number
+  energy_above_reserve_kwh: number
+  export_headroom_kwh: number
+  configured_charge_limit_kw: number
+  configured_export_limit_kw: number
+  throughput_proxy_kwh: number
+  evidence_ids: string[]
+}
+
+export interface HealthCapacityRecommendation {
+  pack_id: string
+  code: 'KEEP_UNAVAILABLE' | 'KEEP_QUARANTINED' | 'REDUCE_EXPORT_TO_ZERO'
+  evidence_ids: string[]
+}
+
+export interface HealthCapacityAssessment {
+  contract_version: 'health-capacity-assessment.v1'
+  snapshot_version: number
+  input_hash: string
+  status: 'OK' | 'DEGRADED' | 'ABSTAIN'
+  risk_codes: ('PACK_UNAVAILABLE' | 'PACK_QUARANTINED' | 'NO_EXPORT_HEADROOM')[]
+  evidence_ids: string[]
+  observations: HealthCapacityPackObservation[]
+  recommendations: HealthCapacityRecommendation[]
+  wear_proxy_method: 'CUMULATIVE_CHARGE_ADDED_PLUS_ENERGY_REMOVED_KWH'
+  source: 'LOCAL_SYNTHETIC_RULES'
+  abstain_reason: 'INVALID_SNAPSHOT' | 'INVALID_RESPONSE' | 'SNAPSHOT_CHANGED' | null
+}
+
 export interface TraceEvent {
   seq: number
   type: string
