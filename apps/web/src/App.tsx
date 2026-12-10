@@ -651,7 +651,10 @@ function App() {
         try {
           const current = await getEvaluationRound(requestedRunId)
           if (monitoring && runIdRef.current === requestedRunId) {
-            const value = current.round?.snapshot_version === requestedVersion ? current.round : null
+            const value = current.round?.run_id === requestedRunId
+              && current.round.snapshot_version === requestedVersion
+              ? current.round
+              : null
             setEvaluationRound(value)
           }
         } catch {
@@ -676,7 +679,7 @@ function App() {
       } else {
         setEvaluationRound(result.run_id === requestedRunId ? result : null)
         setNotice(result.status === 'retry'
-          ? 'Completed role checkpoints were saved. Resume will run only the pending roles.'
+          ? 'Completed evaluation checkpoints were saved. Resume will run only the pending roles.'
           : result.status === 'running'
             ? 'This round is still running in another worker. Refresh its progress before retrying.'
             : result.status === 'stale'

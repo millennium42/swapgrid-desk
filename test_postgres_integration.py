@@ -82,7 +82,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         ready = self.client.get("/readyz")
         self.assertEqual(ready.status_code, 200, ready.text)
         self.assertEqual(ready.json()["profile"], "postgres")
-        self.assertEqual(ready.json()["schema_version"], 5)
+        self.assertEqual(ready.json()["schema_version"], 6)
         self.assertTrue(ready.json()["database_version"].startswith("17."))
 
         with self.store.transaction() as connection:
@@ -151,7 +151,23 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
             self.assertTrue(migrated.ready())
             ready = migrated.readiness_info()
             self.assertIsNotNone(ready)
-            self.assertEqual(ready["schema_version"], 5)
+            self.assertEqual(ready["schema_version"], 6)
+            with migrated.connection() as connection:
+                migrated_round = connection.execute(
+                    "SELECT status FROM evaluation_rounds WHERE round_id = ?", (round_id,),
+                ).fetchone()
+                decision_role = connection.execute(
+                    "SELECT status FROM evaluation_briefs WHERE round_id = ? AND role = 'decision'",
+                    (round_id,),
+                ).fetchone()
+                migration_versions = {
+                    row["version"] for row in connection.execute(
+                        "SELECT version FROM schema_migrations",
+                    ).fetchall()
+                }
+            self.assertEqual(migrated_round["status"], "retry")
+            self.assertEqual(decision_role["status"], "pending")
+            self.assertEqual(migration_versions, {1, 2, 3, 4, 5, 6})
             with migrated.connection() as connection:
                 saved = connection.execute(
                     "SELECT status, brief_json, attempt, fencing_token, lease_until, worker_id "
@@ -169,18 +185,25 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
 
     def test_persisted_evaluation_round_uses_postgres_checkpoints(self) -> None:
         settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        before_run = self.client.get(f"/v1/runs/{self.run_id}").json()
+        before_trace = self.client.get(f"/v1/runs/{self.run_id}/trace").json()
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
             response = self.client.post(
                 f"/v1/runs/{self.run_id}/evaluation-round", json={},
             )
+            repeated = self.client.post(
+                f"/v1/runs/{self.run_id}/evaluation-round", json={},
+            )
         self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(repeated.status_code, 200, repeated.text)
         result = response.json()
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["pending_roles"], [])
+        self.assertEqual(repeated.json()["roles"], result["roles"])
         self.assertEqual({role["role"] for role in result["roles"]}, {
-            "market", "service", "health_capacity",
+            "market", "service", "health_capacity", "decision",
         })
-        self.assertEqual(len(result["roles"]), 3)
+        self.assertEqual(len(result["roles"]), 4)
         with self.store.connection() as connection:
             round_row = connection.execute(
                 "SELECT status, snapshot_version, input_hash FROM evaluation_rounds WHERE round_id = ?",
@@ -190,10 +213,105 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                 "SELECT COUNT(*) FROM evaluation_briefs WHERE round_id = ? AND status = 'completed'",
                 (result["round_id"],),
             ).fetchone()[0]
+            migration_versions = {
+                row["version"] for row in connection.execute("SELECT version FROM schema_migrations").fetchall()
+            }
+            candidate_sets = connection.execute(
+                "SELECT COUNT(*) FROM candidate_sets WHERE run_id = ?", (self.run_id,),
+            ).fetchone()[0]
+            quotes = connection.execute(
+                "SELECT COUNT(*) FROM decision_quotes WHERE run_id = ?", (self.run_id,),
+            ).fetchone()[0]
         self.assertEqual(round_row["status"], "complete")
         self.assertEqual(round_row["snapshot_version"], result["snapshot_version"])
         self.assertEqual(round_row["input_hash"], result["input_hash"])
-        self.assertEqual(completed, 3)
+        self.assertEqual(completed, 4)
+        self.assertEqual(migration_versions, {1, 2, 3, 4, 5, 6})
+        self.assertEqual(candidate_sets, 1)
+        self.assertEqual(quotes, 1)
+        self.assertEqual(self.client.get(f"/v1/runs/{self.run_id}").json(), before_run)
+        trace_after = self.client.get(f"/v1/runs/{self.run_id}/trace").json()
+        new_events = [item for item in trace_after["items"] if item["seq"] > len(before_trace["items"])]
+        self.assertEqual([item["type"] for item in new_events], ["plan.set_created"])
+
+    def test_postgres_v4_completed_round_migrates_to_decision_retry(self) -> None:
+        schema = f"swapgrid_round_v4_{uuid.uuid4().hex}"
+        parts = urlsplit(self.database_url)
+        query = [(key, value) for key, value in parse_qsl(parts.query) if key != "options"]
+        query.append(("options", f"-csearch_path={schema}"))
+        legacy_dsn = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+        run_id = str(uuid.uuid4())
+        round_id = str(uuid.uuid4())
+        migration_time = datetime.now(timezone.utc).isoformat()
+        try:
+            with psycopg.connect(self.database_url, autocommit=True) as raw:
+                raw.execute(f'CREATE SCHEMA "{schema}"')
+                raw.execute(f'SET search_path TO "{schema}"')
+                raw.execute(
+                    "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+                )
+                raw.cursor().executemany(
+                    "INSERT INTO schema_migrations(version, name, applied_at) VALUES (%s, %s, %s)",
+                    [(version, f"migration_{version}", migration_time) for version in range(1, 5)],
+                )
+                raw.execute(
+                    "CREATE TABLE runs (run_id TEXT PRIMARY KEY, scenario_id TEXT NOT NULL, "
+                    "scenario_version TEXT NOT NULL, snapshot_version INTEGER NOT NULL, "
+                    "state_json TEXT NOT NULL, created_at TEXT NOT NULL)"
+                )
+                raw.execute(
+                    "INSERT INTO runs VALUES (%s, 'appendix-a', '2.0', 0, '{}', %s)",
+                    (run_id, migration_time),
+                )
+                raw.execute(
+                    "CREATE TABLE evaluation_rounds (round_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), "
+                    "snapshot_version INTEGER NOT NULL, input_hash TEXT NOT NULL, "
+                    "status TEXT NOT NULL CHECK (status IN ('running', 'retry', 'complete', 'stale')), "
+                    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, snapshot_version, input_hash))"
+                )
+                raw.execute(
+                    "INSERT INTO evaluation_rounds VALUES (%s, %s, 0, %s, 'complete', %s, %s)",
+                    (round_id, run_id, "a" * 64, migration_time, migration_time),
+                )
+                raw.execute(
+                    "CREATE TABLE evaluation_briefs (round_id TEXT NOT NULL REFERENCES evaluation_rounds(round_id), "
+                    "role TEXT NOT NULL CHECK (role IN ('market', 'service', 'health_capacity')), "
+                    "status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'retry', 'completed', 'stale')), "
+                    "role_input_hash TEXT, brief_json TEXT, failure_code TEXT, updated_at TEXT NOT NULL, "
+                    "PRIMARY KEY(round_id, role), CHECK ((status = 'completed' AND brief_json IS NOT NULL) OR "
+                    "(status <> 'completed' AND brief_json IS NULL)))"
+                )
+                raw.cursor().executemany(
+                    "INSERT INTO evaluation_briefs(round_id, role, status, role_input_hash, brief_json, failure_code, updated_at) "
+                    "VALUES (%s, %s, 'completed', %s, '{}', NULL, %s)",
+                    [(round_id, role, "b" * 64, migration_time) for role in ("market", "service", "health_capacity")],
+                )
+
+            migrated = Store(profile="postgres", database_url=legacy_dsn)
+            migrated.initialize()
+            with migrated.connection() as connection:
+                round_status = connection.execute(
+                    "SELECT status FROM evaluation_rounds WHERE round_id = ?", (round_id,),
+                ).fetchone()["status"]
+                role_status = {
+                    row["role"]: row["status"] for row in connection.execute(
+                        "SELECT role, status FROM evaluation_briefs WHERE round_id = ?", (round_id,),
+                    ).fetchall()
+                }
+                versions = {
+                    row["version"] for row in connection.execute(
+                        "SELECT version FROM schema_migrations",
+                    ).fetchall()
+                }
+            self.assertEqual(round_status, "retry")
+            self.assertEqual(role_status, {
+                "market": "completed", "service": "completed", "health_capacity": "completed",
+                "decision": "pending",
+            })
+            self.assertEqual(versions, {1, 2, 3, 4, 5, 6})
+        finally:
+            with psycopg.connect(self.database_url, autocommit=True) as raw:
+                raw.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
     def test_postgres_round_reopen_retries_only_incomplete_roles(self) -> None:
         settings: dict[str, str] = {"GROQ_ADVISOR_ENABLED": "false"}
@@ -208,7 +326,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                 self.assertEqual(first_result["pending_roles"], ["market", "service"])
                 self.assertEqual(
                     [call.args[0] for call in evaluate_role.call_args_list],
-                    ["market", "service", "health_capacity"],
+                    ["market", "service", "health_capacity", "decision"],
                 )
 
                 settings["MODEL_ROUTE"] = "deterministic"
@@ -231,7 +349,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                 self.assertEqual(resumed_result["pending_roles"], [])
                 self.assertEqual(
                     [call.args[0] for call in evaluate_role.call_args_list],
-                    ["market", "service", "health_capacity", "market", "service"],
+                    ["market", "service", "health_capacity", "decision", "market", "service"],
                 )
                 with self.store.connection() as connection:
                     attempts = connection.execute(
@@ -241,7 +359,8 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                     ).fetchall()
                 self.assertEqual(
                     [(row["role"], row["attempt"], row["fencing_token"]) for row in attempts],
-                    [("health_capacity", 1, 1), ("market", 2, 2), ("service", 2, 2)],
+                    [("decision", 1, 1), ("health_capacity", 1, 1),
+                     ("market", 2, 2), ("service", 2, 2)],
                 )
 
     def test_evaluation_role_claims_are_atomic_and_fence_takeover_across_instances(self) -> None:
@@ -323,7 +442,9 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                          ("completed", 2, 2))
         self.assertEqual(json.loads(saved["brief_json"]), {"summary": "current"})
         self.assertEqual(self.client.get(f"/v1/runs/{self.run_id}").json(), run_before)
-        self.assertEqual(self.client.get(f"/v1/runs/{self.run_id}/trace").json(), trace_before)
+        trace_after = self.client.get(f"/v1/runs/{self.run_id}/trace").json()
+        new_events = [item for item in trace_after["items"] if item["seq"] > len(trace_before["items"])]
+        self.assertEqual([item["type"] for item in new_events], ["plan.set_created"])
 
     def test_late_postgres_round_result_after_snapshot_change_is_discarded(self) -> None:
         run_before = self.client.get(f"/v1/runs/{self.run_id}").json()

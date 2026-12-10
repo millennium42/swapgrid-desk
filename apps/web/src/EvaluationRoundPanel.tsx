@@ -4,12 +4,18 @@ const roleLabels: Record<EvaluationRoleState['role'], string> = {
   market: 'Market',
   service: 'Swap service',
   health_capacity: 'Health and capacity',
+  decision: 'Decisor',
 }
 
 function assessmentDescription(assessment: EvaluationRoleAssessment) {
   if (assessment.contract_version === 'market-assessment.v2') return assessment.summary
   if (assessment.contract_version === 'service-assessment.v2') {
     return assessment.risk_codes.length ? assessment.risk_codes.join(' · ') : 'No service risk codes identified.'
+  }
+  if (assessment.contract_version === 'evaluation-decision.v1') {
+    return assessment.decision === 'QUOTE' && assessment.recommended_action
+      ? `Preview only: ${assessment.recommended_action} from ${assessment.candidate_count} validated planner candidates.`
+      : `Safely abstained: ${assessment.reason_codes.join(' · ')}.`
   }
   return assessment.risk_codes.length
     ? assessment.risk_codes.join(' · ')
@@ -44,7 +50,7 @@ export function EvaluationRoundPanel({
   >
     <div className="evaluation-round-heading">
       <div>
-        <p className="panel-eyebrow">PERSISTED SPECIALIST CHECKPOINTS</p>
+        <p className="panel-eyebrow">PERSISTED EVALUATION CHECKPOINTS</p>
         <h2 id="evaluation-round-title">Coordinated evaluation round</h2>
       </div>
       <button className="button button-secondary" type="button" onClick={onRequest} disabled={busy || disabled}>
@@ -60,7 +66,7 @@ export function EvaluationRoundPanel({
       </button>
     </div>
     <p className="evaluation-round-copy">
-      Market, service, and health checks share this snapshot and cite only evidence from the current run.
+      Market, service, health, and Decisor checks share this snapshot and cite only current-run evidence. The Decisor ranks validated planner candidates deterministically and saves a preview only; it cannot dispatch or change the ledger.
     </p>
     <div className="evaluation-round-state" role="status" aria-live="polite">
       {busy && <p>Saving each role checkpoint as it finishes. The run snapshot, ledger, and trace stay unchanged.</p>}

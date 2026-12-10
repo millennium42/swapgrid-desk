@@ -1929,19 +1929,33 @@ class ApiContractTest(unittest.TestCase):
         trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
         settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
-            first = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
-            second = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+            with patch("provider_routing._PROVIDER_OPENER.open") as provider_http:
+                first = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+                second = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+                provider_http.assert_not_called()
 
         self.assertEqual((first.status_code, second.status_code), (200, 200), first.text)
         result = first.json()
         self.assertEqual(result["contract_version"], "evaluation-round.v1")
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["pending_roles"], [])
-        self.assertEqual(len(result["roles"]), 3)
+        self.assertEqual(len(result["roles"]), 4)
         self.assertEqual(result["roles"], second.json()["roles"])
         self.assertEqual({item["role"] for item in result["roles"]}, {
-            "market", "service", "health_capacity",
+            "market", "service", "health_capacity", "decision",
         })
+        decision = next(item["brief"]["assessment"] for item in result["roles"] if item["role"] == "decision")
+        self.assertEqual(decision["contract_version"], "evaluation-decision.v1")
+        self.assertEqual(decision["source"], "LOCAL_DETERMINISTIC_POLICY")
+        self.assertTrue(decision["preview_only"])
+        self.assertEqual(set(decision), {
+            "contract_version", "source", "snapshot_version", "input_hash", "candidate_set_hash",
+            "candidate_ids", "selected_candidate_id", "candidate_count", "status", "decision",
+            "recommended_action", "preview_only", "reason_codes", "evidence_ids",
+        })
+        self.assertNotIn("decision_id", json.dumps(result).lower())
+        self.assertNotIn("prompt", json.dumps(result).lower())
+        self.assertNotIn("chain_of_thought", json.dumps(result).lower())
         with Store(self.db_path).connection() as connection:
             run_row = connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             self.assertEqual(connection.execute(
@@ -1950,11 +1964,29 @@ class ApiContractTest(unittest.TestCase):
             self.assertEqual(connection.execute(
                 "SELECT COUNT(*) FROM evaluation_briefs WHERE round_id = ? AND status = 'completed'",
                 (result["round_id"],),
-            ).fetchone()[0], 3)
+            ).fetchone()[0], 4)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM candidate_sets WHERE run_id = ? AND status = 'valid'", (run_id,),
+            ).fetchone()[0], 1)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM decision_quotes WHERE run_id = ?", (run_id,),
+            ).fetchone()[0], 1)
             for item in result["roles"]:
                 brief = item["brief"]
                 assessment = brief["assessment"]
-                role_input_hash, allowed_evidence = _evaluation_role_context(run_row, item["role"])
+                if item["role"] == "decision":
+                    role_input_hash, allowed_evidence = _evaluation_role_context(run_row, "decision")
+                    selected_id = assessment["selected_candidate_id"]
+                    if selected_id:
+                        allowed_evidence.update(
+                            f"decision.candidate.{selected_id}.{suffix}"
+                            for suffix in (
+                                "action", "physical", "plan_hash", "service",
+                                "first_action_service", "margin_brl", "cycling_dc_kwh", "mode_changes",
+                            )
+                        )
+                else:
+                    role_input_hash, allowed_evidence = _evaluation_role_context(run_row, item["role"])
                 self.assertEqual(brief["round_input_hash"], result["input_hash"])
                 self.assertEqual(assessment["snapshot_version"], run_before["snapshot_version"])
                 self.assertEqual(assessment["input_hash"], role_input_hash)
@@ -1963,7 +1995,141 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}/evaluation-round").json(), {"round": result})
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), run_before)
         trace_after = self.client.get(f"/v1/runs/{run_id}/trace").json()
-        self.assertEqual(trace_after, trace_before)
+        new_events = [item for item in trace_after["items"] if item["seq"] > len(trace_before["items"])]
+        self.assertEqual([item["type"] for item in new_events], ["plan.set_created"])
+
+    def test_sqlite_v5_rounds_migrate_completed_round_to_decision_retry(self) -> None:
+        run_id = self.create_run()
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            response = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["status"], "complete")
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.execute("DROP INDEX evaluation_briefs_for_status")
+            connection.execute("DROP INDEX evaluation_briefs_for_lease")
+            connection.execute("ALTER TABLE evaluation_briefs RENAME TO evaluation_briefs_v6")
+            connection.execute(
+                """
+                CREATE TABLE evaluation_briefs (
+                    round_id TEXT NOT NULL REFERENCES evaluation_rounds(round_id),
+                    role TEXT NOT NULL CHECK (role IN ('market', 'service', 'health_capacity')),
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'retry', 'completed', 'stale')),
+                    role_input_hash TEXT,
+                    brief_json TEXT,
+                    failure_code TEXT CHECK (failure_code IS NULL OR failure_code IN (
+                        'provider_disabled', 'secret_missing', 'eligibility_unconfirmed',
+                        'provider_unavailable', 'invalid_response', 'invalid_snapshot', 'snapshot_changed'
+                    )),
+                    attempt INTEGER NOT NULL DEFAULT 0,
+                    lease_until TEXT,
+                    fencing_token INTEGER NOT NULL DEFAULT 0,
+                    worker_id TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (round_id, role),
+                    CHECK ((status = 'completed' AND brief_json IS NOT NULL) OR
+                           (status <> 'completed' AND brief_json IS NULL))
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO evaluation_briefs "
+                "(round_id, role, status, role_input_hash, brief_json, failure_code, attempt, "
+                "lease_until, fencing_token, worker_id, updated_at) "
+                "SELECT round_id, role, status, role_input_hash, brief_json, failure_code, attempt, "
+                "lease_until, fencing_token, worker_id, updated_at "
+                "FROM evaluation_briefs_v6 WHERE role != 'decision'"
+            )
+            connection.execute(
+                "UPDATE evaluation_briefs SET attempt = 2, fencing_token = 4 "
+                "WHERE round_id = ? AND role = 'market'",
+                (result["round_id"],),
+            )
+            connection.execute("DROP TABLE evaluation_briefs_v6")
+            connection.execute(
+                "CREATE INDEX evaluation_briefs_for_status ON evaluation_briefs(round_id, status, role)"
+            )
+            connection.execute(
+                "CREATE INDEX evaluation_briefs_for_lease "
+                "ON evaluation_briefs(round_id, status, lease_until)"
+            )
+            connection.execute("DELETE FROM schema_migrations WHERE version = 6")
+            connection.commit()
+
+        Store(self.db_path).initialize()
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            round_status = connection.execute(
+                "SELECT status FROM evaluation_rounds WHERE round_id = ?", (result["round_id"],),
+            ).fetchone()[0]
+            roles = {
+                row[0]: row[1] for row in connection.execute(
+                    "SELECT role, status FROM evaluation_briefs WHERE round_id = ?", (result["round_id"],),
+                )
+            }
+            migration_versions = {
+                row[0] for row in connection.execute("SELECT version FROM schema_migrations")
+            }
+            self.assertEqual(round_status, "retry")
+            self.assertEqual(roles, {
+                "market": "completed", "service": "completed", "health_capacity": "completed",
+                "decision": "pending",
+            })
+            self.assertEqual(migration_versions, {1, 2, 3, 4, 5, 6})
+            claim = connection.execute(
+                "SELECT attempt, lease_until, fencing_token, worker_id FROM evaluation_briefs "
+                "WHERE round_id = ? AND role = 'market'",
+                (result["round_id"],),
+            ).fetchone()
+            self.assertEqual(claim, (2, None, 4, None))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    "INSERT INTO evaluation_briefs "
+                    "(round_id, role, status, updated_at) VALUES (?, 'unknown', 'pending', 'now')",
+                    (result["round_id"],),
+                )
+
+    def test_decision_role_revalidates_saved_candidate_set_and_retries_idempotently(self) -> None:
+        run_id = self.create_run()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+
+        def tamper_candidate_set(role, requested_run_id, handlers):
+            result = _evaluate_round_role(role, requested_run_id, handlers)
+            if role == "decision":
+                result = dict(result)
+                result["candidate_set_hash"] = "0" * 64
+            return result
+
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with patch("api._evaluate_round_role", side_effect=tamper_candidate_set):
+                first = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+            self.assertEqual(first.status_code, 200, first.text)
+            first_result = first.json()
+            self.assertEqual(first_result["status"], "retry")
+            self.assertEqual(first_result["pending_roles"], ["decision"])
+            decision = next(item for item in first_result["roles"] if item["role"] == "decision")
+            self.assertEqual(decision["status"], "retry")
+            self.assertEqual(decision["failure_code"], "invalid_response")
+            self.assertIsNone(decision["brief"])
+
+            resumed = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+        self.assertEqual(resumed.status_code, 200, resumed.text)
+        resumed_result = resumed.json()
+        self.assertEqual(resumed_result["round_id"], first_result["round_id"])
+        self.assertEqual(resumed_result["status"], "complete")
+        self.assertEqual(resumed_result["pending_roles"], [])
+        with Store(self.db_path).connection() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM candidate_sets WHERE run_id = ?", (run_id,),
+            ).fetchone()[0], 1)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM decision_quotes WHERE run_id = ?", (run_id,),
+            ).fetchone()[0], 1)
+        trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        new_events = [item for item in trace["items"] if item["seq"] > len(trace_before["items"])]
+        self.assertEqual([item["type"] for item in new_events], ["plan.set_created"])
 
     def test_evaluation_round_resumes_after_reopen_and_retries_only_pending_roles(self) -> None:
         run_id = self.create_run()
@@ -1977,7 +2143,7 @@ class ApiContractTest(unittest.TestCase):
                 self.assertEqual(first_result["pending_roles"], ["market", "service"])
                 self.assertEqual(
                     [call.args[0] for call in evaluate_role.call_args_list],
-                    ["market", "service", "health_capacity"],
+                    ["market", "service", "health_capacity", "decision"],
                 )
 
                 settings["MODEL_ROUTE"] = "deterministic"
@@ -1992,8 +2158,15 @@ class ApiContractTest(unittest.TestCase):
                 self.assertEqual(resumed_result["pending_roles"], [])
                 self.assertEqual(
                     [call.args[0] for call in evaluate_role.call_args_list],
-                    ["market", "service", "health_capacity", "market", "service"],
+                    ["market", "service", "health_capacity", "decision", "market", "service"],
                 )
+                with Store(self.db_path).connection() as connection:
+                    self.assertEqual(connection.execute(
+                        "SELECT COUNT(*) FROM candidate_sets WHERE run_id = ?", (run_id,),
+                    ).fetchone()[0], 1)
+                    self.assertEqual(connection.execute(
+                        "SELECT COUNT(*) FROM decision_quotes WHERE run_id = ?", (run_id,),
+                    ).fetchone()[0], 1)
 
     def test_evaluation_round_rejects_late_brief_after_snapshot_change_without_extra_effects(self) -> None:
         run_id = self.create_run()
@@ -2041,7 +2214,9 @@ class ApiContractTest(unittest.TestCase):
         second_client = self.new_client(create_app(self.db_path))
         market_entered = threading.Event()
         release_market = threading.Event()
-        calls: dict[str, int] = {"market": 0, "service": 0, "health_capacity": 0}
+        calls: dict[str, int] = {
+            "market": 0, "service": 0, "health_capacity": 0, "decision": 0,
+        }
         calls_lock = threading.Lock()
         original = _evaluate_round_role
 
@@ -2075,7 +2250,9 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(first.status_code, 200, first.text)
         final_round = self.client.get(f"/v1/runs/{run_id}/evaluation-round").json()["round"]
         self.assertEqual(final_round["status"], "complete")
-        self.assertEqual(calls, {"market": 1, "service": 1, "health_capacity": 1})
+        self.assertEqual(calls, {
+            "market": 1, "service": 1, "health_capacity": 1, "decision": 1,
+        })
         with Store(self.db_path).connection() as connection:
             claims = connection.execute(
                 "SELECT role, status, attempt, fencing_token FROM evaluation_briefs "
@@ -2084,10 +2261,12 @@ class ApiContractTest(unittest.TestCase):
             ).fetchall()
         self.assertEqual(
             [(row["status"], row["attempt"], row["fencing_token"]) for row in claims],
-            [("completed", 1, 1)] * 3,
+            [("completed", 1, 1)] * 4,
         )
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), run_before)
-        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+        trace_after = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        new_events = [item for item in trace_after["items"] if item["seq"] > len(trace_before["items"])]
+        self.assertEqual([item["type"] for item in new_events], ["plan.set_created"])
 
     def test_evaluation_round_takeover_fences_late_sqlite_worker(self) -> None:
         run_id = self.create_run()
@@ -2161,7 +2340,56 @@ class ApiContractTest(unittest.TestCase):
         )
         self.assertEqual(market_calls, 2)
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), run_before)
-        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+        trace_after = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        new_events = [item for item in trace_after["items"] if item["seq"] > len(trace_before["items"])]
+        self.assertEqual([item["type"] for item in new_events], ["plan.set_created"])
+
+    def test_evaluation_round_discards_late_decision_after_snapshot_change(self) -> None:
+        run_id = self.create_run()
+        initial_run = self.client.get(f"/v1/runs/{run_id}").json()
+        initial_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        state_after_event: dict[str, object] = {}
+
+        def return_late_result(role, requested_run_id, handlers):
+            result = _evaluate_round_role(role, requested_run_id, handlers)
+            if role == "decision":
+                changed = self.client.post(f"/v1/runs/{run_id}/events", json={
+                    "type": "reservation.created",
+                    "expected_version": 0,
+                    "idempotency_key": "round-stale-decision-reservation",
+                    "reservation_id": "round-stale-decision-swap",
+                    "family": "X",
+                    "due_at": "17:15",
+                    "min_energy_kwh": 4.25,
+                })
+                self.assertEqual(changed.status_code, 200, changed.text)
+                state_after_event["run"] = self.client.get(f"/v1/runs/{run_id}").json()
+                state_after_event["trace"] = self.client.get(f"/v1/runs/{run_id}/trace").json()
+            return result
+
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with patch("api._evaluate_round_role", side_effect=return_late_result):
+                response = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["status"], "stale")
+        decision = next(item for item in result["roles"] if item["role"] == "decision")
+        self.assertEqual(decision["status"], "stale")
+        self.assertIsNone(decision["brief"])
+        self.assertEqual(decision["failure_code"], "snapshot_changed")
+        self.assertEqual(state_after_event["run"]["snapshot_version"], initial_run["snapshot_version"] + 1)
+        self.assertEqual(state_after_event["run"]["ledger"], initial_run["ledger"])
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), state_after_event["run"])
+        final_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        self.assertEqual(final_trace, state_after_event["trace"])
+        new_events = [item for item in final_trace["items"] if item["seq"] > len(initial_trace["items"])]
+        self.assertCountEqual([item["type"] for item in new_events], ["plan.set_created", "reservation.created"])
+        with Store(self.db_path).connection() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM decision_quotes WHERE run_id = ?", (run_id,),
+            ).fetchone()[0], 1)
 
     def test_three_provider_failures_return_identified_deterministic_fallback(self) -> None:
         run_id = self.create_run()

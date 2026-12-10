@@ -550,7 +550,7 @@ h1 { margin-top:11px; font-size:33px; }
 .evaluation-round-state { min-height:20px; }
 .evaluation-round-state p { margin:0; }
 .evaluation-round-state code { color:#9edbd1; font:10px ui-monospace,Consolas,monospace; }
-.evaluation-role-list { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; margin:12px 0 0; padding:0; list-style:none; }
+.evaluation-role-list { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:9px; margin:12px 0 0; padding:0; list-style:none; }
 .evaluation-role-card { min-width:0; padding:11px; border:1px solid var(--line-soft); border-radius:8px; background:#0d191d; }
 .evaluation-role-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; color:var(--text); font-size:11px; }
 .evaluation-role-heading strong { overflow-wrap:anywhere; }

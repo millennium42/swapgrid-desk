@@ -158,13 +158,14 @@ class _PostgresConnection:
         self.raw.close()
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 POSTGRES_MIGRATIONS = (
     (1, "001_core_tables"),
     (2, "002_command_receipts_and_fencing"),
     (3, "003_candidate_sets_and_session_scope"),
     (4, "004_persisted_evaluation_rounds"),
     (5, "005_durable_evaluation_role_claims"),
+    (6, "006_persisted_decision_role"),
 )
 EVALUATION_ROLE_LEASE_SECONDS = 30
 
@@ -501,7 +502,7 @@ class HealthCapacityAssessmentResponse(StrictRequest):
         return self
 
 
-EvaluationRole = Literal["market", "service", "health_capacity"]
+EvaluationRole = Literal["market", "service", "health_capacity", "decision"]
 EVALUATION_DECISION_VERSION = "evaluation-decision.v1"
 
 
@@ -579,6 +580,7 @@ EvaluationRoleAssessment = Annotated[
         MarketAssessmentResponse,
         ServiceAssessmentResponse,
         HealthCapacityAssessmentResponse,
+        EvaluationDecisionAssessment,
     ],
     Field(discriminator="contract_version"),
 ]
@@ -595,6 +597,7 @@ class EvaluationBrief(StrictRequest):
             "market": MARKET_ASSESSMENT_VERSION,
             "service": SERVICE_ASSESSMENT_VERSION,
             "health_capacity": HEALTH_CAPACITY_ASSESSMENT_VERSION,
+            "decision": EVALUATION_DECISION_VERSION,
         }[self.role]
         if self.assessment.contract_version != expected_contract:
             raise ValueError("evaluation brief role does not match its assessment contract")
@@ -628,16 +631,16 @@ class EvaluationRoundResponse(StrictRequest):
     snapshot_version: ExpectedVersion
     input_hash: Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
     status: Literal["running", "retry", "complete", "stale"]
-    roles: list[EvaluationRoleState] = Field(min_length=3, max_length=3)
-    pending_roles: list[EvaluationRole] = Field(max_length=3)
+    roles: list[EvaluationRoleState] = Field(min_length=4, max_length=4)
+    pending_roles: list[EvaluationRole] = Field(max_length=4)
     created_at: StrictStr
     updated_at: StrictStr
 
     @model_validator(mode="after")
     def validate_roles(self):
-        expected = {"market", "service", "health_capacity"}
+        expected = {"market", "service", "health_capacity", "decision"}
         if {item.role for item in self.roles} != expected:
-            raise ValueError("evaluation round must contain one state for each specialist")
+            raise ValueError("evaluation round must contain one state for each role")
         actual_pending = [item.role for item in self.roles if item.status != "completed"]
         if set(self.pending_roles) != set(actual_pending):
             raise ValueError("pending roles must match the persisted checkpoints")
@@ -1480,7 +1483,7 @@ def _health_capacity_input_hash(payload: dict[str, object]) -> str:
 
 
 EVALUATION_ROLES: tuple[EvaluationRole, ...] = (
-    "market", "service", "health_capacity",
+    "market", "service", "health_capacity", "decision",
 )
 
 
@@ -1503,8 +1506,10 @@ def _evaluation_role_context(row: sqlite3.Row, role: EvaluationRole) -> tuple[st
         payload, allowed_evidence_ids, _ = _service_assessment_input(row)
     elif role == "health_capacity":
         payload, allowed_evidence_ids, _ = _health_capacity_assessment_input(row)
+    elif role == "decision":
+        return _evaluation_round_input_hash(str(row["run_id"]), row), {"decision.snapshot.version"}
     else:
-        raise ValueError("only specialist roles can be included in an evaluation round")
+        raise ValueError("unknown evaluation role")
     return str(payload["input_hash"]), set(allowed_evidence_ids)
 
 
@@ -2593,7 +2598,7 @@ class Store:
                     ON evaluation_rounds(run_id, snapshot_version, created_at DESC);
                 CREATE TABLE IF NOT EXISTS evaluation_briefs (
                     round_id TEXT NOT NULL REFERENCES evaluation_rounds(round_id),
-                    role TEXT NOT NULL CHECK (role IN ('market', 'service', 'health_capacity')),
+                    role TEXT NOT NULL CHECK (role IN ('market', 'service', 'health_capacity', 'decision')),
                     status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'retry', 'completed', 'stale')),
                     role_input_hash TEXT,
                     brief_json TEXT,
@@ -2755,12 +2760,78 @@ class Store:
                 "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
             )
             migration_time = datetime.now(timezone.utc).isoformat()
+            self._sqlite_migration_6(connection, migration_time)
             for version, name in POSTGRES_MIGRATIONS:
                 connection.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                     (version, name, migration_time),
                 )
             connection.commit()
+
+    @staticmethod
+    def _sqlite_migration_6(connection, migration_time: str) -> None:
+        schema_row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'evaluation_briefs'"
+        ).fetchone()
+        schema_sql = str(schema_row["sql"] if schema_row else "").lower()
+        if "'decision'" not in schema_sql:
+            connection.execute("DROP INDEX IF EXISTS evaluation_briefs_for_status")
+            connection.execute("DROP INDEX IF EXISTS evaluation_briefs_for_lease")
+            connection.execute("ALTER TABLE evaluation_briefs RENAME TO evaluation_briefs_v5")
+            connection.execute(
+                """
+                CREATE TABLE evaluation_briefs (
+                    round_id TEXT NOT NULL REFERENCES evaluation_rounds(round_id),
+                    role TEXT NOT NULL CHECK (role IN ('market', 'service', 'health_capacity', 'decision')),
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'retry', 'completed', 'stale')),
+                    role_input_hash TEXT,
+                    brief_json TEXT,
+                    failure_code TEXT CHECK (failure_code IS NULL OR failure_code IN (
+                        'provider_disabled', 'secret_missing', 'eligibility_unconfirmed',
+                        'provider_unavailable', 'invalid_response', 'invalid_snapshot', 'snapshot_changed'
+                    )),
+                    attempt INTEGER NOT NULL DEFAULT 0,
+                    lease_until TEXT,
+                    fencing_token INTEGER NOT NULL DEFAULT 0,
+                    worker_id TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (round_id, role),
+                    CHECK ((status = 'completed' AND brief_json IS NOT NULL) OR
+                           (status <> 'completed' AND brief_json IS NULL))
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO evaluation_briefs "
+                "(round_id, role, status, role_input_hash, brief_json, failure_code, attempt, "
+                "lease_until, fencing_token, worker_id, updated_at) "
+                "SELECT round_id, role, status, role_input_hash, brief_json, failure_code, attempt, "
+                "lease_until, fencing_token, worker_id, updated_at FROM evaluation_briefs_v5"
+            )
+            connection.execute("DROP TABLE evaluation_briefs_v5")
+            connection.execute(
+                "CREATE INDEX evaluation_briefs_for_status ON evaluation_briefs(round_id, status, role)"
+            )
+            connection.execute(
+                "CREATE INDEX evaluation_briefs_for_lease "
+                "ON evaluation_briefs(round_id, status, lease_until)"
+            )
+        connection.execute(
+            "INSERT OR IGNORE INTO evaluation_briefs "
+            "(round_id, role, status, role_input_hash, brief_json, failure_code, updated_at) "
+            "SELECT round_id, 'decision', "
+            "CASE WHEN status = 'stale' THEN 'stale' ELSE 'pending' END, "
+            "NULL, NULL, CASE WHEN status = 'stale' THEN 'snapshot_changed' ELSE NULL END, ? "
+            "FROM evaluation_rounds",
+            (migration_time,),
+        )
+        connection.execute(
+            "UPDATE evaluation_rounds SET status = 'retry', updated_at = ? "
+            "WHERE status = 'complete' AND EXISTS ("
+            "SELECT 1 FROM evaluation_briefs WHERE evaluation_briefs.round_id = evaluation_rounds.round_id "
+            "AND role = 'decision' AND status != 'completed')",
+            (migration_time,),
+        )
 
     def _initialize_postgres(self) -> None:
         with self.connection() as connection:
@@ -2791,6 +2862,8 @@ class Store:
                         self._postgres_migration_4(connection)
                     elif version == 5:
                         self._postgres_migration_5(connection)
+                    elif version == 6:
+                        self._postgres_migration_6(connection)
                     connection.execute(
                         "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                         (version, name, datetime.now(timezone.utc).isoformat()),
@@ -3049,6 +3122,33 @@ class Store:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS evaluation_briefs_for_lease "
             "ON evaluation_briefs(round_id, status, lease_until)"
+        )
+
+    @staticmethod
+    def _postgres_migration_6(connection) -> None:
+        connection.execute(
+            "ALTER TABLE evaluation_briefs DROP CONSTRAINT IF EXISTS evaluation_briefs_role_check"
+        )
+        connection.execute(
+            "ALTER TABLE evaluation_briefs ADD CONSTRAINT evaluation_briefs_role_check "
+            "CHECK (role IN ('market', 'service', 'health_capacity', 'decision'))"
+        )
+        migration_time = datetime.now(timezone.utc).isoformat()
+        connection.execute(
+            "INSERT INTO evaluation_briefs "
+            "(round_id, role, status, role_input_hash, brief_json, failure_code, updated_at) "
+            "SELECT round_id, 'decision', "
+            "CASE WHEN status = 'stale' THEN 'stale' ELSE 'pending' END, "
+            "NULL, NULL, CASE WHEN status = 'stale' THEN 'snapshot_changed' ELSE NULL END, ? "
+            "FROM evaluation_rounds ON CONFLICT (round_id, role) DO NOTHING",
+            (migration_time,),
+        )
+        connection.execute(
+            "UPDATE evaluation_rounds SET status = 'retry', updated_at = ? "
+            "WHERE status = 'complete' AND EXISTS ("
+            "SELECT 1 FROM evaluation_briefs WHERE evaluation_briefs.round_id = evaluation_rounds.round_id "
+            "AND role = 'decision' AND status != 'completed')",
+            (migration_time,),
         )
 
     def readiness_info(self) -> dict[str, object] | None:
@@ -3961,12 +4061,35 @@ def create_app(db_path: Path | None = None,
         "market": assess_market,
         "service": assess_service,
         "health_capacity": assess_health_capacity,
+        "decision": assess_decision,
     }
     round_models = {
         "market": MarketAssessmentResponse,
         "service": ServiceAssessmentResponse,
         "health_capacity": HealthCapacityAssessmentResponse,
+        "decision": EvaluationDecisionAssessment,
     }
+
+    def decision_role_evidence(row, assessment: EvaluationDecisionAssessment) -> set[str]:
+        allowed = {"decision.snapshot.version"}
+        plan = persisted_mpc_plan(uuid.UUID(str(row["run_id"])))
+        if plan is None:
+            if assessment.candidate_ids or assessment.candidate_set_hash is not None:
+                raise ValueError("decision assessment references a candidate set that is not current")
+            return allowed
+        if (
+            assessment.snapshot_version != plan["snapshot_version"]
+            or assessment.candidate_ids != plan["candidate_ids"]
+            or assessment.candidate_set_hash != plan["candidate_set_hash"]
+        ):
+            raise ValueError("decision assessment does not match the validated planner set")
+        if assessment.selected_candidate_id is not None:
+            prefix = f"decision.candidate.{assessment.selected_candidate_id}."
+            allowed.update(prefix + suffix for suffix in (
+                "action", "physical", "plan_hash", "service",
+                "first_action_service", "margin_brl", "cycling_dc_kwh", "mode_changes",
+            ))
+        return allowed
 
     def evaluation_round_view(connection, round_row) -> dict[str, object]:
         brief_rows = connection.execute(
@@ -4136,6 +4259,9 @@ def create_app(db_path: Path | None = None,
                 try:
                     current_role_hash, allowed_evidence = _evaluation_role_context(current_run, role)
                     assessment = round_models[role].model_validate(result)
+                    if role == "decision":
+                        assert isinstance(assessment, EvaluationDecisionAssessment)
+                        allowed_evidence = decision_role_evidence(current_run, assessment)
                     evidence_ids = set(assessment.evidence_ids)
                     if (
                         current_role_hash != role_input_hash
@@ -4155,6 +4281,14 @@ def create_app(db_path: Path | None = None,
                     role in {"market", "service"}
                     and isinstance(result, dict)
                     and result.get("unavailable_reason") == "snapshot_changed"
+                ) or (
+                    role == "decision"
+                    and isinstance(result, dict)
+                    and result.get("contract_version") == EVALUATION_DECISION_VERSION
+                    and (
+                        result.get("snapshot_version") != snapshot_version
+                        or result.get("input_hash") != digest
+                    )
                 )
                 if stale_result:
                     if _save_evaluation_role_claim(

@@ -288,9 +288,26 @@ export interface HealthCapacityAssessment {
   abstain_reason: 'INVALID_SNAPSHOT' | 'INVALID_RESPONSE' | 'SNAPSHOT_CHANGED' | null
 }
 
-export type EvaluationRole = 'market' | 'service' | 'health_capacity'
+export interface EvaluationDecisionAssessment {
+  contract_version: 'evaluation-decision.v1'
+  source: 'LOCAL_DETERMINISTIC_POLICY'
+  snapshot_version: number
+  input_hash: string
+  candidate_set_hash: string | null
+  candidate_ids: string[]
+  selected_candidate_id: string | null
+  candidate_count: number
+  status: 'OK' | 'DEGRADED' | 'ABSTAIN'
+  decision: 'QUOTE' | 'ABSTAIN'
+  recommended_action: DecisionRecommendedAction | null
+  preview_only: true
+  reason_codes: DecisionReasonCode[]
+  evidence_ids: string[]
+}
+
+export type EvaluationRole = 'market' | 'service' | 'health_capacity' | 'decision'
 export type EvaluationRoleStatus = 'pending' | 'running' | 'retry' | 'completed' | 'stale'
-export type EvaluationRoleAssessment = MarketAssessment | ServiceAssessment | HealthCapacityAssessment
+export type EvaluationRoleAssessment = MarketAssessment | ServiceAssessment | HealthCapacityAssessment | EvaluationDecisionAssessment
 
 export interface EvaluationBrief {
   role: EvaluationRole
