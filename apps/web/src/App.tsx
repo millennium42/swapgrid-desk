@@ -13,11 +13,13 @@ import {
   getScenarios,
   getRunCommand,
   getTrace,
+  getEvaluationRound,
   planMpc,
   requestDecision,
   requestMarketAssessment,
   requestServiceAssessment,
   requestHealthCapacityAssessment,
+  requestEvaluationRound,
   setPackAvailability,
   submitRunCommand,
   type CommandRequest,
@@ -28,7 +30,8 @@ import { ServiceAssessmentPanel } from './ServiceAssessmentPanel.mjs'
 import { HealthCapacityAssessmentPanel } from './HealthCapacityAssessmentPanel.mjs'
 import { DecisionAgentPanel, isValidCandidateSet, isValidDecision } from './DecisionAgentPanel.mjs'
 import { CandidateComparisonPanel } from './CandidateComparisonPanel.mjs'
-import type { DecisionAgentResponse, HealthCapacityAssessment, MarketAssessment, MpcCandidate, MpcCandidateSet, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, ServiceAssessment, TariffProfile, TraceEvent } from './types'
+import { EvaluationRoundPanel } from './EvaluationRoundPanel'
+import type { DecisionAgentResponse, EvaluationRound, HealthCapacityAssessment, MarketAssessment, MpcCandidate, MpcCandidateSet, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, ServiceAssessment, TariffProfile, TraceEvent } from './types'
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
@@ -112,7 +115,7 @@ function App() {
   const [decisionState, setDecisionState] = useState<{ runId: string; result: DecisionAgentResponse } | null>(null)
   const [decisionStale, setDecisionStale] = useState(false)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | 'round' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
   const [pendingCommand, setPendingCommand] = useState<PendingCommand | null>(readPendingCommandFromSession)
@@ -124,6 +127,7 @@ function App() {
   const [marketAssessment, setMarketAssessment] = useState<MarketAssessment | null>(null)
   const [serviceAssessment, setServiceAssessment] = useState<ServiceAssessment | null>(null)
   const [healthCapacityAssessment, setHealthCapacityAssessment] = useState<{ runId: string; result: HealthCapacityAssessment } | null>(null)
+  const [evaluationRound, setEvaluationRound] = useState<EvaluationRound | null>(null)
   const runIdRef = useRef<string | null>(sessionStorage.getItem(RUN_STORAGE_KEY))
   const runRef = useRef<RunSnapshot | null>(null)
   const candidateRef = useRef<MpcCandidateSet | null>(null)
@@ -180,6 +184,7 @@ function App() {
       setMarketAssessment(null)
       setServiceAssessment(null)
       setHealthCapacityAssessment(null)
+      setEvaluationRound(null)
       keepDecision(null)
       setDecisionStale(hadDecision)
     }
@@ -218,9 +223,18 @@ function App() {
   }, [])
 
   async function syncRun(id: string) {
-    const [snapshot, tracePage] = await Promise.all([getRun(id), getTrace(id)])
+    const [snapshot, tracePage, roundPage] = await Promise.all([
+      getRun(id), getTrace(id), getEvaluationRound(id),
+    ])
+    if (runIdRef.current !== id) return snapshot
     keepSnapshot(snapshot)
     setTrace(tracePage.items)
+    const savedRound = roundPage.round
+    setEvaluationRound(
+      savedRound?.run_id === id && savedRound.snapshot_version === snapshot.snapshot_version
+        ? savedRound
+        : null,
+    )
     if (snapshot.status === 'completed' || snapshot.status === 'committed') keepCandidate(null)
     return snapshot
   }
@@ -363,6 +377,7 @@ function App() {
     setMarketAssessment(null)
     setServiceAssessment(null)
     setHealthCapacityAssessment(null)
+    setEvaluationRound(null)
     try {
       const created = await createRun(scenario)
       runIdRef.current = created.run_id
@@ -615,6 +630,64 @@ function App() {
     } catch (error) {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The health and capacity assessment could not be completed.'))
     } finally {
+      setBusy(null)
+      restoreKeyboardFocus()
+    }
+  }
+
+  async function runEvaluationRound() {
+    const currentRun = runRef.current
+    if (!currentRun || busy !== null || stepInFlightRef.current || playbackRef.current) return
+    const requestedRunId = currentRun.run_id
+    const requestedVersion = currentRun.snapshot_version
+    rememberKeyboardFocus()
+    setBusy('round')
+    setFailure(null)
+    setNotice('')
+    let monitoring = true
+    const monitorRound = async () => {
+      let delay = 250
+      while (monitoring) {
+        try {
+          const current = await getEvaluationRound(requestedRunId)
+          if (monitoring && runIdRef.current === requestedRunId) {
+            const value = current.round?.snapshot_version === requestedVersion ? current.round : null
+            setEvaluationRound(value)
+          }
+        } catch {
+          // The POST result remains authoritative if progress polling is interrupted.
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, delay))
+        delay = Math.min(delay * 2, 2000)
+      }
+    }
+    const monitor = monitorRound()
+    try {
+      const result = await requestEvaluationRound(requestedRunId)
+      const [latest, tracePage] = await Promise.all([
+        getRun(requestedRunId), getTrace(requestedRunId),
+      ])
+      if (runIdRef.current !== requestedRunId) return
+      keepSnapshot(latest)
+      setTrace(tracePage.items)
+      if (latest.snapshot_version !== requestedVersion || result.snapshot_version !== requestedVersion) {
+        setEvaluationRound(null)
+        setNotice('The run changed while this round was running. Its old briefs were discarded for the current snapshot.')
+      } else {
+        setEvaluationRound(result.run_id === requestedRunId ? result : null)
+        setNotice(result.status === 'retry'
+          ? 'Completed role checkpoints were saved. Resume will run only the pending roles.'
+          : result.status === 'running'
+            ? 'This round is still running in another worker. Refresh its progress before retrying.'
+            : result.status === 'stale'
+              ? 'The snapshot changed during this round; its result was discarded.'
+              : `The specialist round was saved for snapshot v${result.snapshot_version}.`)
+      }
+    } catch (error) {
+      setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The evaluation round could not be completed.'))
+    } finally {
+      monitoring = false
+      await monitor
       setBusy(null)
       restoreKeyboardFocus()
     }
@@ -964,6 +1037,14 @@ function App() {
           currentVersion={run.snapshot_version}
           onRequest={() => void assessHealthCapacity()}
           busy={busy === 'health'}
+          disabled={busy !== null || playback !== 'paused'}
+        />}
+
+        {run && <EvaluationRoundPanel
+          round={evaluationRound}
+          currentVersion={run.snapshot_version}
+          onRequest={() => void runEvaluationRound()}
+          busy={busy === 'round'}
           disabled={busy !== null || playback !== 'paused'}
         />}
 

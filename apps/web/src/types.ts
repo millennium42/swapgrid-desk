@@ -288,6 +288,36 @@ export interface HealthCapacityAssessment {
   abstain_reason: 'INVALID_SNAPSHOT' | 'INVALID_RESPONSE' | 'SNAPSHOT_CHANGED' | null
 }
 
+export type EvaluationRole = 'market' | 'service' | 'health_capacity'
+export type EvaluationRoleStatus = 'pending' | 'running' | 'retry' | 'completed' | 'stale'
+export type EvaluationRoleAssessment = MarketAssessment | ServiceAssessment | HealthCapacityAssessment
+
+export interface EvaluationBrief {
+  role: EvaluationRole
+  round_input_hash: string
+  assessment: EvaluationRoleAssessment
+}
+
+export interface EvaluationRoleState {
+  role: EvaluationRole
+  status: EvaluationRoleStatus
+  failure_code: string | null
+  brief: EvaluationBrief | null
+}
+
+export interface EvaluationRound {
+  contract_version: 'evaluation-round.v1'
+  round_id: string
+  run_id: string
+  snapshot_version: number
+  input_hash: string
+  status: 'running' | 'retry' | 'complete' | 'stale'
+  roles: EvaluationRoleState[]
+  pending_roles: EvaluationRole[]
+  created_at: string
+  updated_at: string
+}
+
 export interface TraceEvent {
   seq: number
   type: string

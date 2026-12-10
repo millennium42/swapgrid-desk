@@ -8,6 +8,7 @@ import os
 import threading
 import unittest
 import uuid
+from unittest.mock import patch
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
@@ -37,6 +38,12 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         cleanup = Store(profile="postgres", database_url=self.database_url)
         for run_id in self.run_ids:
             with cleanup.transaction() as connection:
+                connection.execute(
+                    "DELETE FROM evaluation_briefs WHERE round_id IN "
+                    "(SELECT round_id FROM evaluation_rounds WHERE run_id = ?)",
+                    (run_id,),
+                )
+                connection.execute("DELETE FROM evaluation_rounds WHERE run_id = ?", (run_id,))
                 for table in (
                     "decision_quotes", "candidates", "candidate_sets", "commands", "trace",
                 ):
@@ -66,7 +73,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         ready = self.client.get("/readyz")
         self.assertEqual(ready.status_code, 200, ready.text)
         self.assertEqual(ready.json()["profile"], "postgres")
-        self.assertEqual(ready.json()["schema_version"], 3)
+        self.assertEqual(ready.json()["schema_version"], 4)
         self.assertTrue(ready.json()["database_version"].startswith("17."))
 
         with self.store.transaction() as connection:
@@ -80,6 +87,34 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
             with self.store.transaction() as connection:
                 connection.execute("DELETE FROM schema_migrations WHERE version = ?", (999,))
         self.assertEqual(self.client.get("/readyz").status_code, 200)
+
+    def test_persisted_evaluation_round_uses_postgres_checkpoints(self) -> None:
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            response = self.client.post(
+                f"/v1/runs/{self.run_id}/evaluation-round", json={},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["pending_roles"], [])
+        self.assertEqual({role["role"] for role in result["roles"]}, {
+            "market", "service", "health_capacity",
+        })
+        self.assertEqual(len(result["roles"]), 3)
+        with self.store.connection() as connection:
+            round_row = connection.execute(
+                "SELECT status, snapshot_version, input_hash FROM evaluation_rounds WHERE round_id = ?",
+                (result["round_id"],),
+            ).fetchone()
+            completed = connection.execute(
+                "SELECT COUNT(*) FROM evaluation_briefs WHERE round_id = ? AND status = 'completed'",
+                (result["round_id"],),
+            ).fetchone()[0]
+        self.assertEqual(round_row["status"], "complete")
+        self.assertEqual(round_row["snapshot_version"], result["snapshot_version"])
+        self.assertEqual(round_row["input_hash"], result["input_hash"])
+        self.assertEqual(completed, 3)
 
     def test_legacy_schema_migration_preserves_run_ledger_and_command_receipt(self) -> None:
         schema = f"swapgrid_legacy_{uuid.uuid4().hex}"

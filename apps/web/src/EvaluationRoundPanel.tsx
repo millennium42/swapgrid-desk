@@ -1,0 +1,89 @@
+import type { EvaluationRound, EvaluationRoleAssessment, EvaluationRoleState } from './types'
+
+const roleLabels: Record<EvaluationRoleState['role'], string> = {
+  market: 'Market',
+  service: 'Swap service',
+  health_capacity: 'Health and capacity',
+}
+
+function assessmentDescription(assessment: EvaluationRoleAssessment) {
+  if (assessment.contract_version === 'market-assessment.v2') return assessment.summary
+  if (assessment.contract_version === 'service-assessment.v2') {
+    return assessment.risk_codes.length ? assessment.risk_codes.join(' · ') : 'No service risk codes identified.'
+  }
+  return assessment.risk_codes.length
+    ? assessment.risk_codes.join(' · ')
+    : `${assessment.observations.length} pack observations; no capacity risks identified.`
+}
+
+function assessmentSource(assessment: EvaluationRoleAssessment) {
+  if ('availability' in assessment) return assessment.availability
+  return assessment.source
+}
+
+export function EvaluationRoundPanel({
+  round,
+  currentVersion,
+  onRequest,
+  busy,
+  disabled,
+}: {
+  round: EvaluationRound | null
+  currentVersion: number
+  onRequest: () => void
+  busy: boolean
+  disabled: boolean
+}) {
+  const currentRound = round?.snapshot_version === currentVersion ? round : null
+  return <section
+    className="panel evaluation-round-panel"
+    aria-labelledby="evaluation-round-title"
+    aria-busy={busy}
+  >
+    <div className="evaluation-round-heading">
+      <div>
+        <p className="panel-eyebrow">PERSISTED SPECIALIST CHECKPOINTS</p>
+        <h2 id="evaluation-round-title">Coordinated evaluation round</h2>
+      </div>
+      <button className="button button-secondary" type="button" onClick={onRequest} disabled={busy || disabled}>
+        {busy
+          ? 'Evaluating roles…'
+          : currentRound?.status === 'retry'
+            ? 'Resume pending roles'
+            : currentRound?.status === 'running'
+              ? 'Check round progress'
+              : currentRound?.status === 'complete'
+                ? 'Reuse saved round'
+                : 'Start evaluation round'}
+      </button>
+    </div>
+    <p className="evaluation-round-copy">
+      Market, service, and health checks share this snapshot and cite only evidence from the current run.
+    </p>
+    <div className="evaluation-round-state" role="status" aria-live="polite">
+      {busy && <p>Saving each role checkpoint as it finishes. The run snapshot, ledger, and trace stay unchanged.</p>}
+      {currentRound && <p>
+        Round {currentRound.status} · snapshot v{currentRound.snapshot_version} · input <code>{currentRound.input_hash.slice(0, 12)}…</code>
+        {currentRound.pending_roles.length > 0 && ` · pending: ${currentRound.pending_roles.map((role) => roleLabels[role]).join(', ')}`}
+      </p>}
+      {!busy && !currentRound && <p>No evaluation round is saved for the current snapshot.</p>}
+    </div>
+    {currentRound && <ul className="evaluation-role-list">
+      {currentRound.roles.map((role) => <li className="evaluation-role-card" key={role.role}>
+        <div className="evaluation-role-heading">
+          <strong>{roleLabels[role.role]}</strong>
+          <span className={`evaluation-role-status evaluation-role-${role.status}`}>{role.status}</span>
+        </div>
+        {role.brief ? <>
+          <p className="evaluation-role-source">
+            {assessmentSource(role.brief.assessment)} · {role.brief.assessment.contract_version} · {role.brief.assessment.status}
+          </p>
+          <p>{assessmentDescription(role.brief.assessment)}</p>
+          <small>{role.brief.assessment.evidence_ids.length} allowlisted evidence references</small>
+        </> : role.failure_code
+          ? <p className="evaluation-role-failure">Will retry this role · {role.failure_code}</p>
+          : <p>Waiting for a saved checkpoint.</p>}
+      </li>)}
+    </ul>}
+  </section>
+}

@@ -541,12 +541,37 @@ h1 { margin-top:11px; font-size:33px; }
 .health-evidence-details summary:focus-visible { outline:3px solid #f2c477; outline-offset:3px; border-radius:4px; }
 .health-evidence-details ul { max-height:160px; overflow:auto; color:var(--muted); font-size:9px; }
 .health-assessment-contract { display:block; margin-top:9px; font-size:9px; }
+.evaluation-round-panel { min-width:0; margin:0 0 18px; }
+.evaluation-round-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; min-width:0; }
+.evaluation-round-heading > div { min-width:0; }
+.evaluation-round-heading h2 { margin:5px 0 0; color:var(--text); font-size:17px; font-weight:550; }
+.evaluation-round-heading .button { flex:0 1 auto; white-space:normal; text-align:center; }
+.evaluation-round-copy,.evaluation-round-state { margin:8px 0 0; color:var(--muted); font-size:11px; line-height:1.55; overflow-wrap:anywhere; }
+.evaluation-round-state { min-height:20px; }
+.evaluation-round-state p { margin:0; }
+.evaluation-round-state code { color:#9edbd1; font:10px ui-monospace,Consolas,monospace; }
+.evaluation-role-list { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; margin:12px 0 0; padding:0; list-style:none; }
+.evaluation-role-card { min-width:0; padding:11px; border:1px solid var(--line-soft); border-radius:8px; background:#0d191d; }
+.evaluation-role-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; color:var(--text); font-size:11px; }
+.evaluation-role-heading strong { overflow-wrap:anywhere; }
+.evaluation-role-status { flex:0 0 auto; color:#9eafb4; font-size:9px; text-transform:uppercase; letter-spacing:.5px; }
+.evaluation-role-completed { color:#76e0ce; }
+.evaluation-role-retry,.evaluation-role-stale { color:#ffd392; }
+.evaluation-role-running { color:#a6c8ff; }
+.evaluation-role-card > p { margin:8px 0 0; color:#d3e0e3; font-size:10px; line-height:1.5; overflow-wrap:anywhere; }
+.evaluation-role-card > .evaluation-role-source { color:#9edbd1; font-size:9px; }
+.evaluation-role-card > small { display:block; margin-top:7px; color:var(--muted); font-size:9px; overflow-wrap:anywhere; }
+.evaluation-role-card > .evaluation-role-failure { color:#ffd392; }
 @media (max-width:980px) {
   .health-pack-list { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .evaluation-role-list { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
 @media (max-width:640px) {
   .health-capacity-heading { flex-direction:column; }
   .health-capacity-heading,.health-capacity-heading .button { width:100%; }
   .health-pack-list { grid-template-columns:minmax(0,1fr); }
   .health-assessment-status { gap:9px; }
+  .evaluation-round-heading { flex-direction:column; }
+  .evaluation-round-heading,.evaluation-round-heading .button { width:100%; }
+  .evaluation-role-list { grid-template-columns:minmax(0,1fr); }
 }

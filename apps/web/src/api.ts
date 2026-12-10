@@ -1,4 +1,4 @@
-import type { DecisionAgentResponse, MpcCandidateSet, PolicyBenchmark, Scenario, RunSnapshot, TraceEvent, Report, MarketAssessment, ServiceAssessment, HealthCapacityAssessment } from './types'
+import type { DecisionAgentResponse, EvaluationRound, MpcCandidateSet, PolicyBenchmark, Scenario, RunSnapshot, TraceEvent, Report, MarketAssessment, ServiceAssessment, HealthCapacityAssessment } from './types'
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
 
@@ -155,6 +155,20 @@ export function requestServiceAssessment(runId: string) {
 
 export function requestHealthCapacityAssessment(runId: string) {
   return request<HealthCapacityAssessment>(`/v1/runs/${encodeURIComponent(runId)}/health-capacity-assessment`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  })
+}
+
+export function getEvaluationRound(runId: string) {
+  return request<{ round: EvaluationRound | null }>(
+    `/v1/runs/${encodeURIComponent(runId)}/evaluation-round`,
+  )
+}
+
+export function requestEvaluationRound(runId: string) {
+  return request<EvaluationRound>(`/v1/runs/${encodeURIComponent(runId)}/evaluation-round`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({}),

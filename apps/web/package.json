@@ -11,6 +11,7 @@
     "test:e2e:advance18": "node e2e/advance18-command-recovery.mjs",
     "test:e2e:advance19": "node e2e/advance19-postgres.mjs",
     "test:e2e:advance20": "node e2e/advance20-provider-routing.mjs",
+    "test:e2e:advance21": "node e2e/advance21-evaluation-round.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

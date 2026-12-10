@@ -24,6 +24,8 @@ from api import (
     _select_decision_candidate,
     _benchmark_action,
     _build_health_capacity_assessment,
+    _evaluation_role_context,
+    _evaluate_round_role,
     _health_capacity_assessment_input,
     _preview_mpc_action,
     _state_from_simulation,
@@ -1919,6 +1921,117 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_evaluation_round_persists_allowlisted_briefs_and_is_idempotent(self) -> None:
+        run_id = self.create_run()
+        run_before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            first = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+            second = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+
+        self.assertEqual((first.status_code, second.status_code), (200, 200), first.text)
+        result = first.json()
+        self.assertEqual(result["contract_version"], "evaluation-round.v1")
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["pending_roles"], [])
+        self.assertEqual(len(result["roles"]), 3)
+        self.assertEqual(result["roles"], second.json()["roles"])
+        self.assertEqual({item["role"] for item in result["roles"]}, {
+            "market", "service", "health_capacity",
+        })
+        with Store(self.db_path).connection() as connection:
+            run_row = connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM evaluation_rounds WHERE run_id = ?", (run_id,),
+            ).fetchone()[0], 1)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM evaluation_briefs WHERE round_id = ? AND status = 'completed'",
+                (result["round_id"],),
+            ).fetchone()[0], 3)
+            for item in result["roles"]:
+                brief = item["brief"]
+                assessment = brief["assessment"]
+                role_input_hash, allowed_evidence = _evaluation_role_context(run_row, item["role"])
+                self.assertEqual(brief["round_input_hash"], result["input_hash"])
+                self.assertEqual(assessment["snapshot_version"], run_before["snapshot_version"])
+                self.assertEqual(assessment["input_hash"], role_input_hash)
+                self.assertTrue(set(assessment["evidence_ids"]).issubset(allowed_evidence))
+
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/evaluation-round").json(), {"round": result})
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), run_before)
+        trace_after = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        self.assertEqual(trace_after, trace_before)
+
+    def test_evaluation_round_resumes_after_reopen_and_retries_only_pending_roles(self) -> None:
+        run_id = self.create_run()
+        settings: dict[str, str] = {"GROQ_ADVISOR_ENABLED": "false"}
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with patch("api._evaluate_round_role", wraps=_evaluate_round_role) as evaluate_role:
+                first = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+                self.assertEqual(first.status_code, 200, first.text)
+                first_result = first.json()
+                self.assertEqual(first_result["status"], "retry")
+                self.assertEqual(first_result["pending_roles"], ["market", "service"])
+                self.assertEqual(
+                    [call.args[0] for call in evaluate_role.call_args_list],
+                    ["market", "service", "health_capacity"],
+                )
+
+                settings["MODEL_ROUTE"] = "deterministic"
+                reopened = self.new_client(create_app(self.db_path))
+                with reopened:
+                    resumed = reopened.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+                    self.assertEqual(resumed.status_code, 200, resumed.text)
+
+                resumed_result = resumed.json()
+                self.assertEqual(resumed_result["round_id"], first_result["round_id"])
+                self.assertEqual(resumed_result["status"], "complete")
+                self.assertEqual(resumed_result["pending_roles"], [])
+                self.assertEqual(
+                    [call.args[0] for call in evaluate_role.call_args_list],
+                    ["market", "service", "health_capacity", "market", "service"],
+                )
+
+    def test_evaluation_round_rejects_late_brief_after_snapshot_change_without_extra_effects(self) -> None:
+        run_id = self.create_run()
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        state_after_event: dict[str, object] = {}
+
+        def return_late_result(role, requested_run_id, handlers):
+            result = _evaluate_round_role(role, requested_run_id, handlers)
+            if role == "market":
+                changed = self.client.post(f"/v1/runs/{run_id}/events", json={
+                    "type": "reservation.created",
+                    "expected_version": 0,
+                    "idempotency_key": "round-stale-reservation",
+                    "reservation_id": "round-stale-swap",
+                    "family": "X",
+                    "due_at": "17:15",
+                    "min_energy_kwh": 4.25,
+                })
+                self.assertEqual(changed.status_code, 200, changed.text)
+                state_after_event["run"] = self.client.get(f"/v1/runs/{run_id}").json()
+                state_after_event["trace"] = self.client.get(f"/v1/runs/{run_id}/trace").json()
+                state_after_event["ledger"] = state_after_event["run"]["ledger"]
+            return result
+
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with patch("api._evaluate_round_role", side_effect=return_late_result):
+                response = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["status"], "stale")
+        market = next(item for item in result["roles"] if item["role"] == "market")
+        self.assertEqual(market["status"], "stale")
+        self.assertIsNone(market["brief"])
+        self.assertEqual(market["failure_code"], "snapshot_changed")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), state_after_event["run"])
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), state_after_event["trace"])
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], state_after_event["ledger"])
+        self.assertIsNone(self.client.get(f"/v1/runs/{run_id}/evaluation-round").json()["round"])
 
     def test_three_provider_failures_return_identified_deterministic_fallback(self) -> None:
         run_id = self.create_run()
