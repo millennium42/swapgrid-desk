@@ -1,0 +1,39 @@
+{
+  "fixture_id": "swapgrid.synthetic-static-replay.v1",
+  "fixture_version": "1.0.0",
+  "fixture_kind": "synthetic_static_replay",
+  "scenario_id": "appendix-a",
+  "scenario_version": "2.0",
+  "created_on": "2026-12-10",
+  "synthetic": true,
+  "live_execution": false,
+  "provider_calls": false,
+  "notice": "Versioned illustrative fixture created for the release-preparation advance. It is not a live run or a recorded provider response.",
+  "interval_minutes": 15,
+  "rows": [
+    {
+      "cursor": 0,
+      "scenario_time": "00:00",
+      "event": "Initial synthetic snapshot",
+      "decision": "Hold and inspect the current tariff window"
+    },
+    {
+      "cursor": 1,
+      "scenario_time": "00:15",
+      "event": "Synthetic tariff interval",
+      "decision": "Keep ready stock available for the example reservation"
+    },
+    {
+      "cursor": 2,
+      "scenario_time": "00:30",
+      "event": "Synthetic reservation marker",
+      "decision": "Review pack availability before an illustrative charge"
+    },
+    {
+      "cursor": 3,
+      "scenario_time": "00:45",
+      "event": "Synthetic interval closed",
+      "decision": "Continue the deterministic example without live control"
+    }
+  ]
+}

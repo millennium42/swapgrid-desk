@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+.env
+.env.*
+!.env.example
+**/node_modules
+**/__pycache__
+**/*.py[cod]
+apps/web/dist
+docs
+test_*.py
+scripts
+compose.yaml

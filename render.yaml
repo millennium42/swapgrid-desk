@@ -1,0 +1,23 @@
+# Declarative JURY-FREE profile only. This file does not create a database.
+# DATABASE_URL must be supplied manually as an external PostgreSQL URL.
+services:
+  - type: web
+    name: swapgrid-desk
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    autoDeployTrigger: 'off'
+    healthCheckPath: /readyz
+    envVars:
+      - key: APP_PROFILE
+        value: postgres
+      - key: APP_RUNTIME_MODE
+        value: hosted
+      - key: APP_PUBLIC_HOST
+        fromService:
+          type: web
+          name: swapgrid-desk
+          envVarKey: RENDER_EXTERNAL_HOSTNAME
+      - key: DATABASE_URL
+        sync: false

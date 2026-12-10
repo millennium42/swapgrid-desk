@@ -1,6 +1,7 @@
 import type { DecisionAgentResponse, EvaluationRound, MpcCandidateSet, PolicyBenchmark, Scenario, RunSnapshot, TraceEvent, Report, MarketAssessment, ServiceAssessment, HealthCapacityAssessment } from './types'
 
-const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
+const apiBase = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
+const apiLocation = apiBase || (typeof window === 'undefined' ? 'the current origin' : window.location.origin)
 
 type ErrorBody = { code?: string; message?: string; retryable?: boolean; correlation_id?: string }
 
@@ -54,7 +55,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       headers: { Accept: 'application/json', ...(init?.headers ?? {}) },
     })
   } catch {
-    throw new ApiFailure(0, 'api_unreachable', `The local API at ${apiBase} could not be reached.`)
+    throw new ApiFailure(0, 'api_unreachable', `The API at ${apiLocation} could not be reached.`)
   }
 
   let body: unknown
@@ -78,7 +79,7 @@ async function requestText(path: string, accept: string, expectedMediaType: stri
       headers: { Accept: accept },
     })
   } catch {
-    throw new ApiFailure(0, 'api_unreachable', `The local API at ${apiBase} could not be reached.`)
+    throw new ApiFailure(0, 'api_unreachable', `The API at ${apiLocation} could not be reached.`)
   }
 
   const body = await response.text()

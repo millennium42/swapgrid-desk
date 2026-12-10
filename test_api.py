@@ -82,6 +82,66 @@ class ApiContractTest(unittest.TestCase):
         self.client.__exit__(None, None, None)
         self.temp_dir.cleanup()
 
+    def test_static_release_serves_spa_routes_without_hijacking_api_or_assets(self) -> None:
+        static_dir = Path(self.temp_dir.name) / "web"
+        replay_dir = static_dir / "replay"
+        replay_dir.mkdir(parents=True)
+        (static_dir / "index.html").write_text("<main>control-room</main>", encoding="utf-8")
+        (replay_dir / "index.html").write_text("<main>synthetic-replay</main>", encoding="utf-8")
+        client = TestClient(
+            create_app(self.db_path, static_dir=static_dir),
+            client=("127.0.0.1", 50001),
+        )
+        with client:
+            self.assertEqual(client.get("/").text, "<main>control-room</main>")
+            self.assertEqual(client.get("/control-room/runs/fixture").text, "<main>control-room</main>")
+            self.assertEqual(client.get("/replay/").text, "<main>synthetic-replay</main>")
+            self.assertEqual(client.get("/v1/scenarios").status_code, 200)
+            missing_api = client.get("/v1/unknown")
+            self.assertEqual(missing_api.status_code, 404)
+            self.assertNotIn("control-room", missing_api.text)
+            self.assertEqual(client.get("/assets/missing.js").status_code, 404)
+
+    def test_hosted_profile_allows_only_configured_hostname_and_https_origin(self) -> None:
+        app = create_app(
+            self.db_path,
+            runtime_mode="hosted",
+            public_host="swapgrid-desk.onrender.com",
+        )
+        client = TestClient(
+            app,
+            base_url="https://swapgrid-desk.onrender.com",
+            client=("198.51.100.24", 443),
+        )
+        with client:
+            self.assertEqual(client.get("/healthz").json(), {"status": "ok"})
+            same_origin = client.get(
+                "/v1/scenarios",
+                headers={"Origin": "https://swapgrid-desk.onrender.com"},
+            )
+            self.assertEqual(same_origin.status_code, 200)
+            self.assertIn("secure", same_origin.headers.get("set-cookie", "").lower())
+            self.assertEqual(
+                client.get("/healthz", headers={"Origin": "https://attacker.example"}).status_code,
+                403,
+            )
+            self.assertNotEqual(
+                client.get("/healthz", headers={"Host": "attacker.example"}).status_code,
+                200,
+            )
+
+    def test_origin_configuration_rejects_wildcards_and_non_origins(self) -> None:
+        with self.assertRaisesRegex(ValueError, "exact HTTP"):
+            create_app(self.db_path, web_origins=["*"])
+        with self.assertRaisesRegex(ValueError, "exact HTTP"):
+            create_app(self.db_path, web_origins=["https://example.test/path"])
+        with self.assertRaisesRegex(ValueError, "exact DNS hostname"):
+            create_app(self.db_path, runtime_mode="hosted", public_host="https://example.test")
+        with self.assertRaisesRegex(ValueError, "exact private IP"):
+            create_app(self.db_path, trusted_loopback_peers=["8.8.8.8"])
+        with self.assertRaisesRegex(ValueError, "exact private IP"):
+            create_app(self.db_path, trusted_loopback_peers=["172.22.0.0/16"])
+
     def test_live_round_slots_and_session_window_quotas_are_atomic(self) -> None:
         store = Store(self.db_path)
         now = datetime.now(timezone.utc)
@@ -2001,6 +2061,21 @@ class ApiContractTest(unittest.TestCase):
             response = remote.get("/healthz")
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()["code"], "loopback_only")
+
+    def test_api_trusts_only_an_explicit_exact_private_peer(self) -> None:
+        trusted = TestClient(
+            create_app(self.db_path, trusted_loopback_peers=["172.22.0.1"]),
+            client=("172.22.0.1", 50000),
+        )
+        untrusted = TestClient(
+            create_app(self.db_path, trusted_loopback_peers=["172.22.0.1"]),
+            client=("172.22.0.2", 50001),
+        )
+        with trusted, untrusted:
+            self.assertEqual(trusted.get("/healthz").status_code, 200)
+            forwarded = untrusted.get("/healthz", headers={"X-Forwarded-For": "127.0.0.1"})
+        self.assertEqual(forwarded.status_code, 403)
+        self.assertEqual(forwarded.json()["code"], "loopback_only")
 
     def test_cors_allows_only_local_web_origins_with_credentials(self) -> None:
         origin = "http://127.0.0.1:5173"

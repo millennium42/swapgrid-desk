@@ -1,0 +1,112 @@
+{
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "app_origin": "http://127.0.0.1:8181",
+  "health": {
+    "status": "ok"
+  },
+  "readiness": {
+    "status": "ready",
+    "profile": "postgres",
+    "database_version": "17.11",
+    "schema_version": 7
+  },
+  "production_bundle_api_base": "same-origin relative paths",
+  "client_bundles_scanned": [
+    "/assets/index-CdbrHeZc.js"
+  ],
+  "client_bundle_secret_scan": "DATABASE_URL/GROQ_API_KEY/CLOUDFLARE_API_TOKEN/GEMINI_API_KEY absent",
+  "app_requests": [
+    "/",
+    "/assets/index-CdbrHeZc.js",
+    "/assets/index-BjIL0MiY.css",
+    "/v1/scenarios",
+    "/favicon.svg",
+    "/v1/runs",
+    "/v1/runs/f99dcbf3-4924-4d90-8aa6-990a4cbd5e65",
+    "/v1/runs/f99dcbf3-4924-4d90-8aa6-990a4cbd5e65/trace",
+    "/v1/runs/f99dcbf3-4924-4d90-8aa6-990a4cbd5e65/evaluation-round",
+    "/v1/runs/f99dcbf3-4924-4d90-8aa6-990a4cbd5e65/step",
+    "/v1/runs/f99dcbf3-4924-4d90-8aa6-990a4cbd5e65/commands/067a1f01-0b9b-41f1-9ea2-7f0adb727698",
+    "/replay/",
+    "/replay/fixture.v1.json"
+  ],
+  "browser_console_errors": [],
+  "failed_requests": [],
+  "failed_responses": [],
+  "keyboard": {
+    "activation": "Tab and Enter",
+    "start_button_focus_visible": true,
+    "step_button_focus_visible": true,
+    "evaluation_button_focus_visible": true,
+    "replay_skip_link_focus_visible": true,
+    "round_action_enabled_after_completion": true
+  },
+  "routing": [
+    {
+      "role": "market",
+      "availability": "DETERMINISTIC",
+      "provider": null,
+      "model": null,
+      "attempts_used": 0
+    },
+    {
+      "role": "service",
+      "availability": "DETERMINISTIC",
+      "provider": null,
+      "model": null,
+      "attempts_used": 0
+    },
+    {
+      "role": "health_capacity",
+      "availability": "DETERMINISTIC",
+      "provider": null,
+      "model": null,
+      "attempts_used": 0
+    },
+    {
+      "role": "decision",
+      "availability": "DETERMINISTIC",
+      "provider": null,
+      "model": null,
+      "attempts_used": 0
+    }
+  ],
+  "viewport_results": [
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentWidth": 1280,
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    },
+    {
+      "viewportWidth": 360,
+      "documentWidth": 360,
+      "horizontalOverflow": false
+    }
+  ],
+  "replay_fixture": {
+    "fixture_id": "swapgrid.synthetic-static-replay.v1",
+    "version": "1.0.0",
+    "synthetic": true,
+    "live_execution": false,
+    "provider_calls": false,
+    "rows": 4,
+    "page_requests": [
+      "/replay/",
+      "/replay/fixture.v1.json"
+    ]
+  }
+}

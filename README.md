@@ -60,17 +60,17 @@ Start the API in one PowerShell terminal with `python api.py`, then install and 
 
 ```powershell
 cd apps\web
-npm install
+npm ci
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173`. The app reads Appendix A and its versioned synthetic tariff profile from `http://127.0.0.1:8000`, creates a local run, and offers manual steps or serial Play/Pause replay under the baseline or MPC policy. Each MPC interval plans against the current snapshot and cursor, obtains a one-use Decisor grant, commits only the quoted first action, reloads the snapshot, and replans before the next interval. Reset creates another persisted run; it does not delete earlier runs. The Control Room shows cursor 0–96, scenario time in UTC and the browser's local time zone, current buy/sell tariffs, API KPIs, a 24-hour SVG tariff chart, and one ledger row per committed step. Tariffs and results are synthetic. MPC's 32-interval (8-hour) horizon is a projection; only its first 15-minute action enters the ledger. The Run trace panel downloads JSON or CSV reports. Runs remain in the selected SQLite or PostgreSQL profile and are isolated by an anonymous 24-hour HttpOnly session cookie. The API stores only a SHA-256 hash of that credential; a missing or expired cookie starts a new session that cannot access earlier runs.
+Open `http://127.0.0.1:5173`. Vite serves the React app and proxies relative `/v1`, `/healthz`, and `/readyz` requests to the loopback API on port 8000 by default, so the browser uses one origin. The app reads Appendix A and its versioned synthetic tariff profile, creates a local run, and offers manual steps or serial Play/Pause replay under the baseline or MPC policy. Each MPC interval plans against the current snapshot and cursor, obtains a one-use Decisor grant, commits only the quoted first action, reloads the snapshot, and replans before the next interval. Reset creates another persisted run; it does not delete earlier runs. The Control Room shows cursor 0–96, scenario time in UTC and the browser's local time zone, current buy/sell tariffs, API KPIs, a 24-hour SVG tariff chart, and one ledger row per committed step. Tariffs and results are synthetic. MPC's 32-interval (8-hour) horizon is a projection; only its first 15-minute action enters the ledger. The Run trace panel downloads JSON or CSV reports. Runs remain in the selected SQLite or PostgreSQL profile and are isolated by an anonymous 24-hour HttpOnly session cookie. The API stores only a SHA-256 hash of that credential; a missing or expired cookie starts a new session that cannot access earlier runs.
 
 CSV reports use the `swapgrid-report.csv.v1` schema and include run/scenario versions, strategy, status, trace ID, aggregate metrics with units, one row per ledger step, and one row per trace event. The JSON report remains the default for `GET /v1/runs/{run_id}/report`; request CSV with `?format=csv`.
 
 Implementation and verification evidence: [advance 17 CSV report export](docs/validation/advance-17-csv-report-export.md).
 
-Vite binds to loopback only. The API allows credentialed browser requests only from `localhost` and `127.0.0.1` on the development port `5173` and preview port `4173`; it does not allow public origins. For a production bundle, run `npm run build` from `apps\web`; `npm run preview` serves it on loopback port `4173`.
+Vite binds to loopback only. The API's direct-development CORS allowlist is a set of exact `localhost` and `127.0.0.1` origins on ports `5173` and `4173`; it rejects wildcard configuration and public origins. Production requests use relative paths and need no CORS exception because React and FastAPI share one origin.
 
 ### On-demand Mercado assessment
 
@@ -216,3 +216,36 @@ The deterministic replay persists a 96-step cursor, but remains a synthetic fixt
 Calculations retain Python floating-point precision; the tests compare derived values with tolerances instead of rounding money or energy to display units.
 
 The values are not measurements or calibrated hardware parameters. This slice does not establish electrical equivalence, battery-life accuracy, operational performance, or market profitability. Dispatch uses synthetic data only, binds to loopback, and supports enumerated event types rather than free-text optimization commands. The on-demand Mercado advisor is separate from dispatch, has no tools, and cannot change the run or ledger. SQLite remains the fast development profile. PostgreSQL storage, concurrent fencing, and a container restart have passed local integration checks. Provider routing and quota mechanisms have local fake-transport and persistence tests; production provider availability, account eligibility, paid-plan behavior, deployment, multi-host failover, and external traffic remain unverified. No provider/model calls or live dispatch were used in this advance. There is no stochastic MPC, model-based automated decision-maker, or hardware connection. The local deterministic quote is a preview of an emitted candidate, not an autonomous agent or execution approval. The complete product described by the specification remains unimplemented.
+
+## Release packaging and static replay (advance 25)
+
+`Dockerfile` builds the React bundle from `apps/web/package-lock.json`, installs the exact Python set in `requirements-runtime.lock`, and serves React and FastAPI from one container origin. The frontend uses relative `/v1`, `/healthz`, and `/readyz` paths; Vite proxies those paths to the loopback API during development. The API serves the built SPA after registering API routes, falls back to `index.html` only for extensionless non-API paths, and keeps missing assets and `/v1/*` as 404s. The container runs as an unprivileged user. `/healthz` is liveness only; `/readyz` verifies the configured database and schema and is the container/Render readiness check. Neither endpoint calls a provider or exposes the connection string.
+
+The default runtime mode remains loopback-only. `APP_LOOPBACK_TRUSTED_PEERS` is empty by default and, when needed for a local container port-forward, accepts only an explicit comma-separated list of exact private source IPs; CIDRs and forwarded-IP headers are not trusted. Keep the host port bound to `127.0.0.1`. `APP_RUNTIME_MODE=hosted` requires the exact `APP_PUBLIC_HOST`, rejects other Host and Origin values, sets the session cookie Secure, and allows only the matching HTTPS origin. CORS accepts exact origins; wildcard origins are rejected. The Render manifest sets hosted mode and gets the service hostname from Render, but has no provider keys and creates no database. `DATABASE_URL` is `sync: false` and must be supplied manually from an external PostgreSQL service. For Neon, use its pooled `-pooler` connection string for web traffic; do not paste a credential into this repository. Without server-side provider opt-ins and keys the app stays `DETERMINISTIC`.
+
+`apps/web/public/replay/` is a backend-free static route. It reads only `fixture.v1.json`, whose metadata marks it synthetic, non-live, and without provider calls. It is an illustrative static fixture, not evidence of an actual live or recorded provider run. The directory is copied into the React production build and can also be published as a separate static site later; no Pages source, workflow, or deployment is configured here.
+
+There is no Makefile. On Windows, `scripts/tasks.ps1` is a thin PowerShell entry point to the shared `scripts/tasks.py` task logic:
+
+```powershell
+.\scripts\tasks.ps1 dev
+.\scripts\tasks.ps1 test
+.\scripts\tasks.ps1 replay --port 4190
+.\scripts\tasks.ps1 build
+```
+
+If the current PowerShell policy blocks the script, invoke it with a process-scoped policy: `powershell -ExecutionPolicy Bypass -NoProfile -File .\scripts\tasks.ps1 smoke --url http://127.0.0.1:8181`. This does not change the user's saved execution policy.
+
+`dev` starts the SQLite API on loopback port 8000 and Vite on 5173 by default; set `SWAPGRID_API_PORT` to change the API port. `test` runs Python unittest discovery followed by the web tests, lint, and build. `replay` serves only the static fixture directory on loopback and does not start FastAPI. `build` creates the local `swapgrid-desk:local` image. To smoke-check a container running on a free loopback port (change 8181 if occupied), run it in one terminal and the smoke task in another. If Docker port forwarding reports a private bridge gateway as its source, set `APP_LOOPBACK_TRUSTED_PEERS` to that one exact IP; leave it empty when no trusted peer is needed:
+
+```powershell
+# Replace this example IP with the exact private gateway IP observed for your Docker network.
+docker run --rm --name swapgrid-desk-smoke -p 127.0.0.1:8181:10000 -e APP_PROFILE=sqlite -e APP_RUNTIME_MODE=loopback -e APP_LOOPBACK_TRUSTED_PEERS=172.22.0.1 swapgrid-desk:local
+.\scripts\tasks.ps1 smoke --url http://127.0.0.1:8181
+```
+
+For the JURY-FREE profile, set `APP_PROFILE=postgres` and supply an external PostgreSQL `DATABASE_URL`; no database is created by `render.yaml`. Use a free loopback port for local integration and browser checks. The session's release report records exact commands, results, the R08/R12 evidence and gaps, and the current host limits: [`docs/validation/advance-25-release-prep.md`](docs/validation/advance-25-release-prep.md).
+
+On 2026-12-10, the official [Render Free documentation](https://render.com/docs/free), [Render Blueprint reference](https://render.com/docs/blueprint-spec), [Neon plan limits](https://neon.com/docs/introduction/plans), [Neon connection pooling](https://neon.com/docs/connect/connection-pooling), and [GitHub Pages overview](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages) showed the relevant Free/static options still offered. These limits can change. Render Free web services sleep after 15 minutes idle, take about a minute to wake, and have ephemeral filesystems; the official docs caution against using Free services for production. Neon Free has finite compute, storage, and egress allowances and suspends compute after five minutes idle. GitHub Pages is available for public repositories on GitHub Free. This is configuration compatibility only: no host account, external database, or deployment was created or measured.
+
+The repository still has no approved third-party license. Choosing one remains a release decision requiring owner approval; this advance adds none.

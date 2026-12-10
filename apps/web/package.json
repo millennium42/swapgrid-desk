@@ -15,6 +15,7 @@
     "test:e2e:advance22": "node e2e/advance22-round-claims.mjs",
     "test:e2e:advance23": "node e2e/advance23-decision-rounds.mjs",
     "test:e2e:advance24": "node e2e/advance24-routing-budgets.mjs",
+    "test:e2e:advance25": "node e2e/advance25-release-prep.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

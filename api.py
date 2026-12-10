@@ -1,4 +1,4 @@
-"""Loopback-only API for isolated, synthetic 24-hour runs."""
+"""Loopback API with an exact-host mode for isolated synthetic deployments."""
 
 from __future__ import annotations
 
@@ -26,8 +26,9 @@ import uuid
 from fastapi import BackgroundTasks, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, StringConstraints, model_validator
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from mpc import (
     CandidateOmission,
@@ -94,6 +95,63 @@ LOCAL_WEB_ORIGINS = [
     "http://127.0.0.1:4173",
     "http://localhost:4173",
 ]
+_HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _validated_origin_list(values: list[str]) -> list[str]:
+    origins: list[str] = []
+    for value in values:
+        origin = value.strip().rstrip("/")
+        parsed = urlsplit(origin)
+        try:
+            parsed.port
+        except ValueError as error:
+            raise ValueError("Allowed web origins must be exact HTTP(S) origins; wildcards are not supported.") from error
+        if (
+            origin == "*"
+            or parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("Allowed web origins must be exact HTTP(S) origins; wildcards are not supported.")
+        origins.append(origin)
+    return list(dict.fromkeys(origins))
+
+
+def _validated_public_host(value: str | None) -> str:
+    host = (value or "").strip().lower().rstrip(".")
+    if not host or len(host) > 253 or any(not _HOST_LABEL.fullmatch(label) for label in host.split(".")):
+        raise ValueError("APP_PUBLIC_HOST must be one exact DNS hostname without a scheme, port, or path.")
+    return host
+
+
+def _validated_loopback_trusted_peers(
+    values: list[str] | None,
+) -> frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    configured_values = values
+    if configured_values is None:
+        configured_values = os.environ.get("APP_LOOPBACK_TRUSTED_PEERS", "").split(",")
+    peers: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for value in configured_values:
+        candidate = value.strip()
+        if not candidate:
+            continue
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError as error:
+            raise ValueError(
+                "APP_LOOPBACK_TRUSTED_PEERS must contain exact private IP addresses."
+            ) from error
+        if not address.is_private or address.is_loopback or address.is_unspecified or address.is_multicast:
+            raise ValueError(
+                "APP_LOOPBACK_TRUSTED_PEERS must contain exact private IP addresses."
+            )
+        peers.add(address)
+    return frozenset(peers)
 
 
 class ApiError(Exception):
@@ -4217,7 +4275,32 @@ def create_app(db_path: Path | None = None,
                service_completion: MarketCompletion | None = None, *,
                app_profile: str | None = None,
                database_url: str | None = None,
-               provider_transport: Callable[..., object] | None = None) -> FastAPI:
+               provider_transport: Callable[..., object] | None = None,
+               runtime_mode: str | None = None,
+               public_host: str | None = None,
+               web_origins: list[str] | None = None,
+               trusted_loopback_peers: list[str] | None = None,
+               static_dir: Path | None = None) -> FastAPI:
+    configured_runtime_mode = (
+        runtime_mode if runtime_mode is not None else os.environ.get("APP_RUNTIME_MODE", "loopback")
+    ).strip().lower()
+    if configured_runtime_mode not in {"loopback", "hosted"}:
+        raise ValueError("APP_RUNTIME_MODE must be 'loopback' or 'hosted'.")
+    hosted_public_host = None
+    if configured_runtime_mode == "hosted":
+        hosted_public_host = _validated_public_host(
+            public_host if public_host is not None else os.environ.get("APP_PUBLIC_HOST")
+        )
+        allowed_origins = [f"https://{hosted_public_host}"]
+    else:
+        origin_values = web_origins
+        if origin_values is None and "LOCAL_WEB_ORIGINS" in os.environ:
+            origin_values = os.environ["LOCAL_WEB_ORIGINS"].split(",")
+        allowed_origins = _validated_origin_list(
+            origin_values if origin_values is not None else LOCAL_WEB_ORIGINS
+        )
+    loopback_trusted_peers = _validated_loopback_trusted_peers(trusted_loopback_peers)
+
     if db_path is not None and app_profile is None and database_url is None:
         profile = "sqlite"
         configured_database_url = None
@@ -4232,6 +4315,11 @@ def create_app(db_path: Path | None = None,
         profile=profile or "sqlite",
         database_url=configured_database_url,
     )
+    configured_static_dir = static_dir
+    if configured_static_dir is None:
+        configured_static_dir = Path(
+            os.environ.get("WEB_DIST_DIR", Path(__file__).resolve().parent / "apps" / "web" / "dist")
+        )
     provider_router = ProviderRouter(transport=provider_transport, timeout_seconds=12.0)
 
     def make_routing_context(
@@ -4307,18 +4395,26 @@ def create_app(db_path: Path | None = None,
             pass
         yield
 
-    app = FastAPI(title="SwapGrid Desk Local API", docs_url=None, redoc_url=None,
+    app = FastAPI(title="SwapGrid Desk API", docs_url=None, redoc_url=None,
                   openapi_url=None, lifespan=lifespan)
     @app.middleware("http")
     async def loopback_only(request: Request, call_next):
         request.state.correlation_id = str(uuid.uuid4())
-        host = request.client.host if request.client else ""
-        try:
-            allowed = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            allowed = False
-        if not allowed:
-            return _error_response(request, 403, "loopback_only", "This API accepts loopback requests only.")
+        if configured_runtime_mode == "hosted":
+            if request.url.hostname is None or request.url.hostname.lower() != hosted_public_host:
+                return _error_response(request, 421, "host_not_allowed", "This host is not configured for the service.")
+            origin = request.headers.get("origin")
+            if origin is not None and origin.rstrip("/") != f"https://{hosted_public_host}":
+                return _error_response(request, 403, "origin_not_allowed", "This origin is not configured for the service.")
+        else:
+            client_host = request.client.host if request.client else ""
+            try:
+                client_address = ipaddress.ip_address(client_host)
+                allowed = client_address.is_loopback or client_address in loopback_trusted_peers
+            except ValueError:
+                allowed = False
+            if not allowed:
+                return _error_response(request, 403, "loopback_only", "This API accepts loopback requests only.")
         if request.method == "OPTIONS":
             return await call_next(request)
         if (store.initialization_error is not None
@@ -4364,7 +4460,7 @@ def create_app(db_path: Path | None = None,
                                 value=session_token,
                                 max_age=SESSION_TTL_SECONDS,
                                 httponly=True,
-                                secure=request.url.scheme == "https",
+                                secure=configured_runtime_mode == "hosted" or request.url.scheme == "https",
                                 samesite="lax",
                                 path="/",
                             )
@@ -4377,7 +4473,7 @@ def create_app(db_path: Path | None = None,
                 value=session_token,
                 max_age=SESSION_TTL_SECONDS,
                 httponly=True,
-                secure=request.url.scheme == "https",
+                secure=configured_runtime_mode == "hosted" or request.url.scheme == "https",
                 samesite="lax",
                 path="/",
             )
@@ -4385,11 +4481,13 @@ def create_app(db_path: Path | None = None,
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=LOCAL_WEB_ORIGINS,
+        allow_origins=allowed_origins,
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type"],
         allow_credentials=True,
     )
+    if hosted_public_host is not None:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=[hosted_public_host])
 
     @app.exception_handler(ApiError)
     async def api_error_handler(request: Request, error: ApiError):
@@ -6357,6 +6455,33 @@ def create_app(db_path: Path | None = None,
             )
         return report
 
+    if configured_static_dir.is_dir() and (configured_static_dir / "index.html").is_file():
+        static_root = configured_static_dir.resolve()
+
+        def static_response(request: Request, web_path: str = ""):
+            normalized_path = web_path.lstrip("/")
+            if normalized_path == "v1" or normalized_path.startswith("v1/"):
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+            target = (static_root / normalized_path).resolve()
+            try:
+                target.relative_to(static_root)
+            except ValueError:
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+            if target.is_dir():
+                if normalized_path and not request.url.path.endswith("/"):
+                    return RedirectResponse(f"{request.url.path}/", status_code=307)
+                index_file = target / "index.html"
+                if index_file.is_file():
+                    return FileResponse(index_file)
+            if target.is_file():
+                return FileResponse(target)
+            if Path(normalized_path).suffix:
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+            return FileResponse(static_root / "index.html")
+
+        app.add_api_route("/", static_response, methods=["GET"], include_in_schema=False)
+        app.add_api_route("/{web_path:path}", static_response, methods=["GET"], include_in_schema=False)
+
     return app
 
 
@@ -6366,4 +6491,9 @@ app = create_app()
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
+    uvicorn.run(
+        app,
+        host=os.environ.get("API_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8000")),
+        log_level="info",
+    )
