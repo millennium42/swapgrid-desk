@@ -1,6 +1,6 @@
 # Advance 18: command continuity and recovery
 
-Date: 2026-12-10  
+Date: 2026-12-10
 Scope: deterministic `step` and `events` commands from §§7, 11.3, and R04/R05/R06 of §11.4 in the local Zyrelyx specification.
 
 ## Implementation
