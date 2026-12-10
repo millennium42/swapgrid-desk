@@ -5,12 +5,15 @@ from __future__ import annotations
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+import csv
 import hashlib
 import ipaddress
+import io
 import json
 import math
 import os
 import re
+import secrets
 from pathlib import Path
 import sqlite3
 import threading
@@ -21,7 +24,7 @@ import uuid
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, StringConstraints, model_validator
 
 from mpc import (
@@ -69,6 +72,9 @@ BENCHMARK_INTERVALS = HORIZON_STEPS
 BENCHMARK_SWAP_CURSOR = 2
 BENCHMARK_BUY_THRESHOLD = 0.35
 BENCHMARK_SELL_THRESHOLD = 0.60
+REPORT_CSV_VERSION = "swapgrid-report.csv.v1"
+SESSION_COOKIE_NAME = "swapgrid_session"
+SESSION_TTL_SECONDS = 86_400
 BENCHMARK_FAMILY_STOCK_FLOORS_KWH = {"X": 4.25, "Y": 2.50}
 LOCAL_WEB_ORIGINS = [
     "http://127.0.0.1:5173",
@@ -1789,6 +1795,78 @@ def _run_view(row: sqlite3.Row) -> dict[str, object]:
     }
 
 
+def _report_csv(report: dict[str, object]) -> str:
+    fields = (
+        "record_type", "schema_version", "run_id", "scenario_id", "scenario_version",
+        "snapshot_version", "status", "strategy", "trace_id", "record_seq", "cursor",
+        "virtual_time", "metric", "value", "unit", "import_kw", "export_kw",
+        "import_kwh", "export_kwh", "margin_brl", "details_json",
+    )
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=fields, lineterminator="\r\n")
+    writer.writeheader()
+
+    common = {
+        "schema_version": REPORT_CSV_VERSION,
+        "run_id": report["run_id"],
+        "scenario_id": report["scenario_id"],
+        "scenario_version": report["scenario_version"],
+        "snapshot_version": report["snapshot_version"],
+        "status": report["status"],
+        "strategy": report["strategy"],
+        "trace_id": report["trace_id"],
+    }
+    units = report["units"]
+    metrics = report["metrics"]
+    writer.writerow({
+        **common,
+        "record_type": "run",
+        "cursor": report["cursor"],
+        "virtual_time": report["virtual_time"],
+        "details_json": json.dumps({
+            "created_at": report["created_at"],
+            "replay_intervals": report["replay_intervals"],
+            "tariff_profile_version": report["tariff_profile_version"],
+            "step_hours": report["step_hours"],
+            "units": units,
+        }, sort_keys=True, separators=(",", ":")),
+    })
+
+    metric_units = {
+        "import_kwh": units["energy"],
+        "export_kwh": units["energy"],
+        "margin_brl": units["margin"],
+    }
+    for metric, unit in metric_units.items():
+        writer.writerow({**common, "record_type": "metric", "metric": metric,
+                         "value": metrics[metric], "unit": unit})
+
+    for sequence, entry in enumerate(report["ledger"], start=1):
+        writer.writerow({
+            **common,
+            "record_type": "step",
+            "record_seq": sequence,
+            "cursor": entry.get("cursor"),
+            "virtual_time": entry.get("virtual_time"),
+            "import_kw": entry.get("import_kw"),
+            "export_kw": entry.get("export_kw"),
+            "import_kwh": entry.get("import_kwh"),
+            "export_kwh": entry.get("export_kwh"),
+            "margin_brl": entry.get("margin_brl"),
+            "details_json": json.dumps(entry, sort_keys=True, separators=(",", ":")),
+        })
+
+    for event in report["trace"]:
+        writer.writerow({
+            **common,
+            "record_type": "event",
+            "record_seq": event.get("seq"),
+            "virtual_time": event.get("at"),
+            "details_json": json.dumps(event, sort_keys=True, separators=(",", ":")),
+        })
+    return output.getvalue()
+
+
 class Store:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -1816,6 +1894,32 @@ class Store:
                 connection.rollback()
                 raise
 
+    def session_for_token(self, token: str | None, now: str) -> tuple[str, str] | None:
+        if not token or len(token) > 128:
+            return None
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT session_id, expires_at FROM session_credentials "
+                "WHERE credential_hash = ? AND expires_at > ?",
+                (token_hash, now),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["session_id"]), str(row["expires_at"])
+
+    def create_session(self, session_id: str, token: str, created_at: str, expires_at: str) -> None:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self.transaction() as connection:
+            connection.execute(
+                "DELETE FROM session_credentials WHERE expires_at <= ?", (created_at,)
+            )
+            connection.execute(
+                "INSERT INTO session_credentials(session_id, credential_hash, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (session_id, token_hash, created_at, expires_at),
+            )
+
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock, self.connection() as connection:
@@ -1828,8 +1932,17 @@ class Store:
                     scenario_version TEXT NOT NULL,
                     snapshot_version INTEGER NOT NULL,
                     state_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    session_id TEXT
                 );
+                CREATE TABLE IF NOT EXISTS session_credentials (
+                    session_id TEXT PRIMARY KEY,
+                    credential_hash TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS session_credentials_expiration
+                    ON session_credentials(expires_at);
                 CREATE TABLE IF NOT EXISTS commands (
                     run_id TEXT NOT NULL REFERENCES runs(run_id),
                     idempotency_key TEXT NOT NULL,
@@ -1892,6 +2005,15 @@ class Store:
                     ON decision_quotes(run_id, snapshot_version, cursor, status);
                 """
             )
+            run_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(runs)")
+            }
+            if "session_id" not in run_columns:
+                connection.execute("ALTER TABLE runs ADD COLUMN session_id TEXT")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS runs_for_session_created "
+                "ON runs(session_id, created_at DESC)"
+            )
             candidate_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(candidates)")
             }
@@ -1948,8 +2070,16 @@ class Store:
 
     def ready(self) -> bool:
         with self.connection() as connection:
-            for table in ("runs", "commands", "trace", "candidate_sets", "candidates", "decision_quotes"):
+            for table in (
+                "runs", "commands", "trace", "candidate_sets", "candidates",
+                "decision_quotes", "session_credentials",
+            ):
                 connection.execute(f"SELECT 1 FROM {table} LIMIT 0")
+            run_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(runs)")
+            }
+            if "session_id" not in run_columns:
+                return False
             return True
 
 
@@ -2030,14 +2160,6 @@ def create_app(db_path: Path | None = None,
 
     app = FastAPI(title="SwapGrid Desk Local API", docs_url=None, redoc_url=None,
                   openapi_url=None, lifespan=lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=LOCAL_WEB_ORIGINS,
-        allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type"],
-        allow_credentials=False,
-    )
-
     @app.middleware("http")
     async def loopback_only(request: Request, call_next):
         request.state.correlation_id = str(uuid.uuid4())
@@ -2048,7 +2170,71 @@ def create_app(db_path: Path | None = None,
             allowed = False
         if not allowed:
             return _error_response(request, 403, "loopback_only", "This API accepts loopback requests only.")
-        return await call_next(request)
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
+        new_session = False
+        session_token: str | None = None
+        if request.url.path.startswith("/v1/"):
+            now = datetime.now(timezone.utc)
+            session_token = request.cookies.get(SESSION_COOKIE_NAME)
+            session = store.session_for_token(session_token, now.isoformat())
+            new_session = session is None
+            if new_session:
+                session_token = secrets.token_urlsafe(32)
+                session_id = str(uuid.uuid4())
+                expires_at = now + timedelta(seconds=SESSION_TTL_SECONDS)
+                store.create_session(session_id, session_token, now.isoformat(), expires_at.isoformat())
+            else:
+                session_id = session[0]
+            request.state.session_id = session_id
+
+            run_path = request.url.path.split("/")
+            if len(run_path) >= 4 and run_path[1:3] == ["v1", "runs"]:
+                try:
+                    run_id = str(uuid.UUID(run_path[3]))
+                except ValueError:
+                    run_id = None
+                if run_id is not None:
+                    with store.connection() as connection:
+                        owned_run = connection.execute(
+                            "SELECT 1 FROM runs WHERE run_id = ? AND session_id = ?",
+                            (run_id, session_id),
+                        ).fetchone()
+                    if owned_run is None:
+                        response = _error_response(request, 404, "run_not_found", "Run not found.")
+                        if new_session:
+                            response.set_cookie(
+                                key=SESSION_COOKIE_NAME,
+                                value=session_token,
+                                max_age=SESSION_TTL_SECONDS,
+                                httponly=True,
+                                secure=request.url.scheme == "https",
+                                samesite="lax",
+                                path="/",
+                            )
+                        return response
+
+        response = await call_next(request)
+        if new_session and session_token is not None:
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=session_token,
+                max_age=SESSION_TTL_SECONDS,
+                httponly=True,
+                secure=request.url.scheme == "https",
+                samesite="lax",
+                path="/",
+            )
+        return response
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=LOCAL_WEB_ORIGINS,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+        allow_credentials=True,
+    )
 
     @app.exception_handler(ApiError)
     async def api_error_handler(request: Request, error: ApiError):
@@ -2097,14 +2283,15 @@ def create_app(db_path: Path | None = None,
         return _policy_benchmark()
 
     @app.post("/v1/runs", status_code=201)
-    def create_run(body: CreateRunRequest):
+    def create_run(body: CreateRunRequest, request: Request):
         run_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         state = _initial_state()
         with store.transaction() as connection:
             connection.execute(
-                "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?)",
-                (run_id, body.scenario_id, body.version, 0, _json(state), now),
+                "INSERT INTO runs(run_id, scenario_id, scenario_version, snapshot_version, state_json, created_at, session_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (run_id, body.scenario_id, body.version, 0, _json(state), now, request.state.session_id),
             )
             _trace(connection, run_id, "run.created", 0, {
                 "scenario_id": body.scenario_id,
@@ -3261,20 +3448,32 @@ def create_app(db_path: Path | None = None,
         return {"items": items, "next_after": items[-1]["seq"] if items else after}
 
     @app.get("/v1/runs/{run_id}/report")
-    def get_report(run_id: uuid.UUID):
+    def get_report(
+        run_id: uuid.UUID,
+        report_format: Annotated[Literal["json", "csv"], Query(alias="format")] = "json",
+    ):
         run_key = str(run_id)
         with store.connection() as connection:
             run = _run_view(_row_or_404(connection, run_key))
             rows = connection.execute(
                 "SELECT event_json FROM trace WHERE run_id = ? ORDER BY seq", (run_key,)
             ).fetchall()
-        return {
+        report = {
             **run,
             "strategy": run["strategy"],
             "units": {"energy": "kWh", "power": "kW", "margin": "BRL"},
             "trace_id": run_key,
             "trace": [json.loads(row["event_json"]) for row in rows],
         }
+        if report_format == "csv":
+            return Response(
+                content=_report_csv(report),
+                media_type="text/csv",
+                headers={
+                    "Content-Disposition": f'attachment; filename="swapgrid-report-{run_key[:8]}.csv"'
+                },
+            )
+        return report
 
     return app
 

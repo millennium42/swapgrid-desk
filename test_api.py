@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
+import csv
 import hashlib
+import io
 import json
 import sqlite3
 import tempfile
@@ -43,6 +45,13 @@ class ApiContractTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["run_id"]
+
+    def new_client(self, app):
+        client = TestClient(app, client=("127.0.0.1", 50000))
+        session_token = self.client.cookies.get("swapgrid_session")
+        if session_token:
+            client.cookies.set("swapgrid_session", session_token)
+        return client
 
     def post_decision(self, run_id: str, candidate: dict[str, object]):
         return self.client.post(f"/v1/runs/{run_id}/decision", json={
@@ -732,6 +741,162 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(report["trace_id"], final_run)
         self.assertEqual(len(report["trace"]), 97)
 
+    def test_csv_report_has_versioned_run_metrics_ledger_and_trace(self) -> None:
+        run_id = self.create_run()
+        step = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0,
+            "idempotency_key": "csv-report-step-0",
+        })
+        self.assertEqual(step.status_code, 200, step.text)
+
+        special_event = {
+            "seq": 999,
+            "type": "csv.quote.test",
+            "at": "2026-01-01T17:15:00Z",
+            "details": {"text": 'comma, quote " and line\nbreak'},
+        }
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            next_seq = connection.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM trace WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+            special_event["seq"] = next_seq
+            connection.execute(
+                "INSERT INTO trace(run_id, seq, event_json) VALUES (?, ?, ?)",
+                (run_id, next_seq, json.dumps(special_event)),
+            )
+            connection.commit()
+
+        response = self.client.get(f"/v1/runs/{run_id}/report?format=csv")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["content-type"], "text/csv; charset=utf-8")
+        self.assertEqual(
+            response.headers["content-disposition"],
+            f'attachment; filename="swapgrid-report-{run_id[:8]}.csv"',
+        )
+        csv_reader = csv.DictReader(io.StringIO(response.text))
+        self.assertEqual(csv_reader.fieldnames, [
+            "record_type", "schema_version", "run_id", "scenario_id", "scenario_version",
+            "snapshot_version", "status", "strategy", "trace_id", "record_seq", "cursor",
+            "virtual_time", "metric", "value", "unit", "import_kw", "export_kw",
+            "import_kwh", "export_kwh", "margin_brl", "details_json",
+        ])
+        rows = list(csv_reader)
+        self.assertTrue(rows)
+
+        run_row = next(row for row in rows if row["record_type"] == "run")
+        self.assertEqual(run_row["schema_version"], "swapgrid-report.csv.v1")
+        self.assertEqual(run_row["run_id"], run_id)
+        self.assertEqual(run_row["scenario_id"], "appendix-a")
+        self.assertEqual(run_row["scenario_version"], "2.0")
+        self.assertEqual(run_row["strategy"], "deterministic-baseline")
+        self.assertEqual(run_row["trace_id"], run_id)
+        self.assertEqual(json.loads(run_row["details_json"])["units"], {
+            "energy": "kWh", "power": "kW", "margin": "BRL",
+        })
+
+        metric_rows = {row["metric"]: row for row in rows if row["record_type"] == "metric"}
+        self.assertEqual(set(metric_rows), {"import_kwh", "export_kwh", "margin_brl"})
+        self.assertEqual(metric_rows["import_kwh"]["unit"], "kWh")
+        self.assertEqual(metric_rows["export_kwh"]["unit"], "kWh")
+        self.assertEqual(metric_rows["margin_brl"]["unit"], "BRL")
+
+        step_row = next(row for row in rows if row["record_type"] == "step")
+        self.assertEqual(step_row["cursor"], "0")
+        self.assertEqual(step_row["import_kwh"], str(step.json()["ledger_entry"]["import_kwh"]))
+        self.assertEqual(json.loads(step_row["details_json"])["cursor"], 0)
+        event_rows = [row for row in rows if row["record_type"] == "event"]
+        self.assertTrue(any(
+            json.loads(row["details_json"])["type"] == "step.committed"
+            for row in event_rows
+        ))
+        quoted_event_row = next(
+            row for row in event_rows
+            if json.loads(row["details_json"])["type"] == "csv.quote.test"
+        )
+        self.assertEqual(json.loads(quoted_event_row["details_json"]), special_event)
+        self.assertIn(',"{""at"":', response.text)
+
+        json_response = self.client.get(f"/v1/runs/{run_id}/report?format=json")
+        self.assertEqual(json_response.status_code, 200)
+        self.assertEqual(json_response.headers["content-type"], "application/json")
+        self.assertEqual(json_response.json()["trace_id"], run_id)
+        invalid = self.client.get(f"/v1/runs/{run_id}/report?format=xml")
+        self.assertEqual(invalid.status_code, 422)
+
+    def test_anonymous_session_cookie_is_hashed_and_runs_are_isolated(self) -> None:
+        created = self.client.post(
+            "/v1/runs", json={"scenario_id": "appendix-a", "version": "2.0"}
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        run_id = created.json()["run_id"]
+        owner_token = self.client.cookies.get("swapgrid_session")
+        self.assertTrue(owner_token)
+        cookie_header = created.headers.get("set-cookie", "")
+        self.assertIn("httponly", cookie_header.lower())
+        self.assertIn("max-age=86400", cookie_header.lower())
+        self.assertIn("samesite=lax", cookie_header.lower())
+        preflight = self.client.options(f"/v1/runs/{run_id}/step", headers={
+            "Origin": "http://127.0.0.1:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        })
+        self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(preflight.headers.get("access-control-allow-origin"), "http://127.0.0.1:5173")
+        self.assertEqual(preflight.headers.get("access-control-allow-credentials"), "true")
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            run_session_id = connection.execute(
+                "SELECT session_id FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+            credential_hash = connection.execute(
+                "SELECT credential_hash FROM session_credentials WHERE session_id = ?",
+                (run_session_id,),
+            ).fetchone()[0]
+        self.assertEqual(credential_hash, hashlib.sha256(owner_token.encode("utf-8")).hexdigest())
+        self.assertNotEqual(credential_hash, owner_token)
+
+        other_client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50001))
+        with other_client:
+            other_run_response = other_client.post(
+                "/v1/runs", json={"scenario_id": "appendix-a", "version": "2.0"}
+            )
+            self.assertEqual(other_run_response.status_code, 201, other_run_response.text)
+            self.assertNotEqual(other_client.cookies.get("swapgrid_session"), owner_token)
+            foreign_run = other_client.get(f"/v1/runs/{run_id}", headers={
+                "Origin": "http://127.0.0.1:5173",
+            })
+            self.assertEqual(foreign_run.status_code, 404)
+            self.assertEqual(
+                foreign_run.headers.get("access-control-allow-origin"),
+                "http://127.0.0.1:5173",
+            )
+            self.assertEqual(foreign_run.headers.get("access-control-allow-credentials"), "true")
+            self.assertEqual(other_client.get(f"/v1/runs/{run_id}/trace").status_code, 404)
+            self.assertEqual(other_client.get(f"/v1/runs/{run_id}/report?format=csv").status_code, 404)
+            denied_step = other_client.post(f"/v1/runs/{run_id}/step", json={
+                "expected_version": 0,
+                "idempotency_key": "cross-session-step",
+            })
+            self.assertEqual(denied_step.status_code, 404)
+            own_run_id = other_run_response.json()["run_id"]
+            self.assertEqual(other_client.get(f"/v1/runs/{own_run_id}").status_code, 200)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").status_code, 200)
+
+    def test_expired_session_starts_new_identity_without_old_run_access(self) -> None:
+        run_id = self.create_run()
+        previous_token = self.client.cookies.get("swapgrid_session")
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.execute(
+                "UPDATE session_credentials SET expires_at = '2000-01-01T00:00:00+00:00'"
+            )
+            connection.commit()
+
+        response = self.client.get(f"/v1/runs/{run_id}")
+        self.assertEqual(response.status_code, 404)
+        next_token = self.client.cookies.get("swapgrid_session")
+        self.assertTrue(next_token)
+        self.assertNotEqual(next_token, previous_token)
+
     def test_mpc_first_action_replans_and_events_invalidate_candidates(self) -> None:
         run_id = self.create_run()
         invalid_profile = self.client.post(
@@ -1100,7 +1265,7 @@ class ApiContractTest(unittest.TestCase):
         self.assertNotIn("return-swap-a", {item["pack_id"] for item in new_plan["action"]["packs"]})
 
         self.client.__exit__(None, None, None)
-        self.client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+        self.client = self.new_client(create_app(self.db_path))
         self.client.__enter__()
         recovered = self.client.get(f"/v1/runs/{run_id}").json()
         self.assertEqual(recovered["swap_ledger"], snapshot["swap_ledger"])
@@ -1277,7 +1442,7 @@ class ApiContractTest(unittest.TestCase):
         accepted.raise_for_status()
         self.client.__exit__(None, None, None)
 
-        self.client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+        self.client = self.new_client(create_app(self.db_path))
         self.client.__enter__()
         snapshot = self.client.get(f"/v1/runs/{run_id}").json()
         self.assertEqual(snapshot["snapshot_version"], 1)
@@ -1300,7 +1465,7 @@ class ApiContractTest(unittest.TestCase):
         )
 
         self.client.__exit__(None, None, None)
-        self.client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+        self.client = self.new_client(create_app(self.db_path))
         self.client.__enter__()
         recovered = self.client.get(f"/v1/runs/{run_id}").json()
         self.assertEqual(recovered["cursor"], 1)
@@ -1324,7 +1489,7 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()["code"], "loopback_only")
 
-    def test_cors_allows_only_local_web_origins_without_credentials(self) -> None:
+    def test_cors_allows_only_local_web_origins_with_credentials(self) -> None:
         origin = "http://127.0.0.1:5173"
         preflight = self.client.options("/v1/runs", headers={
             "Origin": origin,
@@ -1333,7 +1498,7 @@ class ApiContractTest(unittest.TestCase):
         })
         self.assertEqual(preflight.status_code, 200, preflight.text)
         self.assertEqual(preflight.headers["access-control-allow-origin"], origin)
-        self.assertNotIn("access-control-allow-credentials", preflight.headers)
+        self.assertEqual(preflight.headers.get("access-control-allow-credentials"), "true")
 
         public = self.client.get("/v1/scenarios", headers={"Origin": "https://example.com"})
         self.assertNotIn("access-control-allow-origin", public.headers)
@@ -1354,9 +1519,7 @@ class ApiContractTest(unittest.TestCase):
             })
 
         run_id = self.create_run()
-        client = TestClient(
-            create_app(self.db_path, market_completion=completion), client=("127.0.0.1", 50000)
-        )
+        client = self.new_client(create_app(self.db_path, market_completion=completion))
         with client:
             response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
         self.assertEqual(response.status_code, 200, response.text)
@@ -1407,9 +1570,8 @@ class ApiContractTest(unittest.TestCase):
 
         for kind in ("schema", "power", "number_word", "evidence", "version", "contract_version", "hash"):
             with self.subTest(kind=kind):
-                client = TestClient(
-                    create_app(self.db_path, market_completion=invalid_completion(kind)),
-                    client=("127.0.0.1", 50000),
+                client = self.new_client(
+                    create_app(self.db_path, market_completion=invalid_completion(kind))
                 )
                 with client:
                     response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
@@ -1427,10 +1589,7 @@ class ApiContractTest(unittest.TestCase):
         def failing_completion(_: dict[str, object], __: dict[str, object]) -> str:
             raise RuntimeError("private provider details")
 
-        client = TestClient(
-            create_app(self.db_path, market_completion=failing_completion),
-            client=("127.0.0.1", 50000),
-        )
+        client = self.new_client(create_app(self.db_path, market_completion=failing_completion))
         with client:
             response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
         result = response.json()
@@ -1444,7 +1603,7 @@ class ApiContractTest(unittest.TestCase):
         run_id = self.create_run()
         settings = {"GROQ_API_KEY": "", "GROQ_ADVISOR_ENABLED": "true"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
-            client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+            client = self.new_client(create_app(self.db_path))
             with client:
                 response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
         result = response.json()
@@ -1458,7 +1617,7 @@ class ApiContractTest(unittest.TestCase):
         settings = {"GROQ_API_KEY": "dummy-test-key"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
             with patch("api.urlopen") as provider_client:
-                client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+                client = self.new_client(create_app(self.db_path))
                 with client:
                     response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
                 provider_client.assert_not_called()
@@ -1489,10 +1648,7 @@ class ApiContractTest(unittest.TestCase):
                 "evidence_ids": ["service.queue.slot_1"],
             })
 
-        client = TestClient(
-            create_app(self.db_path, service_completion=completion),
-            client=("127.0.0.1", 50000),
-        )
+        client = self.new_client(create_app(self.db_path, service_completion=completion))
         with client:
             response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
 
@@ -1578,9 +1734,8 @@ class ApiContractTest(unittest.TestCase):
             "inconsistent_status",
         ):
             with self.subTest(kind=kind):
-                client = TestClient(
-                    create_app(self.db_path, service_completion=invalid_completion(kind)),
-                    client=("127.0.0.1", 50000),
+                client = self.new_client(
+                    create_app(self.db_path, service_completion=invalid_completion(kind))
                 )
                 with client:
                     response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
@@ -1623,9 +1778,8 @@ class ApiContractTest(unittest.TestCase):
                 })
             return completion
 
-        family_client = TestClient(
-            create_app(self.db_path, service_completion=evidence_completion("FAMILY_COMPATIBILITY_GAP")),
-            client=("127.0.0.1", 50000),
+        family_client = self.new_client(
+            create_app(self.db_path, service_completion=evidence_completion("FAMILY_COMPATIBILITY_GAP"))
         )
         with family_client:
             family_result = family_client.post(
@@ -1650,9 +1804,8 @@ class ApiContractTest(unittest.TestCase):
                 "min_energy_kwh": minimum_energy,
             })
             self.assertEqual(added.status_code, 200, added.text)
-        stock_client = TestClient(
-            create_app(self.db_path, service_completion=evidence_completion("DISPATCHABLE_STOCK_SHORTFALL")),
-            client=("127.0.0.1", 50000),
+        stock_client = self.new_client(
+            create_app(self.db_path, service_completion=evidence_completion("DISPATCHABLE_STOCK_SHORTFALL"))
         )
         with stock_client:
             stock_response = stock_client.post(
@@ -1672,10 +1825,7 @@ class ApiContractTest(unittest.TestCase):
         def failing_completion(_: dict[str, object], __: dict[str, object]) -> str:
             raise RuntimeError("private provider details")
 
-        client = TestClient(
-            create_app(self.db_path, service_completion=failing_completion),
-            client=("127.0.0.1", 50000),
-        )
+        client = self.new_client(create_app(self.db_path, service_completion=failing_completion))
         with client:
             response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
         result = response.json()
@@ -1706,10 +1856,7 @@ class ApiContractTest(unittest.TestCase):
                 "evidence_ids": ["service.queue.summary"],
             })
 
-        client = TestClient(
-            create_app(self.db_path, service_completion=completion),
-            client=("127.0.0.1", 50000),
-        )
+        client = self.new_client(create_app(self.db_path, service_completion=completion))
         with client:
             response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
         self.assertEqual(response.json()["availability"], "UNAVAILABLE")
@@ -1722,7 +1869,7 @@ class ApiContractTest(unittest.TestCase):
         settings = {"GROQ_API_KEY": "", "GROQ_ADVISOR_ENABLED": "true"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
             with patch("api.urlopen") as provider_client:
-                client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+                client = self.new_client(create_app(self.db_path))
                 with client:
                     response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
                 provider_client.assert_not_called()
@@ -1744,7 +1891,7 @@ class ApiContractTest(unittest.TestCase):
 
         with patch("api.os.environ.get", side_effect=env_get):
             with patch("api.urlopen") as provider_client:
-                client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+                client = self.new_client(create_app(self.db_path))
                 with client:
                     response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
                 provider_client.assert_not_called()

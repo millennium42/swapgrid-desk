@@ -23,6 +23,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     response = await fetch(`${apiBase}${path}`, {
       ...init,
+      credentials: 'include',
       headers: { Accept: 'application/json', ...(init?.headers ?? {}) },
     })
   } catch {
@@ -40,6 +41,35 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id)
   }
   return body as T
+}
+
+async function requestText(path: string, accept: string, expectedMediaType: string): Promise<string> {
+  let response: Response
+  try {
+    response = await fetch(`${apiBase}${path}`, {
+      credentials: 'include',
+      headers: { Accept: accept },
+    })
+  } catch {
+    throw new ApiFailure(0, 'api_unreachable', `The local API at ${apiBase} could not be reached.`)
+  }
+
+  const body = await response.text()
+  if (!response.ok) {
+    let error: ErrorBody = {}
+    try {
+      error = JSON.parse(body) as ErrorBody
+    } catch {
+      // Keep the standard request-failure message when the API has no JSON error body.
+    }
+    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id)
+  }
+
+  const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+  if (mediaType !== expectedMediaType) {
+    throw new ApiFailure(502, 'invalid_response', `The local API did not return ${expectedMediaType}.`)
+  }
+  return body
 }
 
 function key() {
@@ -176,6 +206,10 @@ export function advanceStep(runId: string, expectedVersion: number, candidateId?
 
 export function getReport(runId: string) {
   return request<Report>(`/v1/runs/${encodeURIComponent(runId)}/report`)
+}
+
+export function getReportCsv(runId: string) {
+  return requestText(`/v1/runs/${encodeURIComponent(runId)}/report?format=csv`, 'text/csv', 'text/csv')
 }
 
 export function getPolicyBenchmark() {

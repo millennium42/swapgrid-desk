@@ -6,6 +6,7 @@ import {
   completeExampleSwap,
   createRun,
   getReport,
+  getReportCsv,
   getRun,
   getPolicyBenchmark,
   getScenarios,
@@ -326,28 +327,43 @@ function App() {
     }
   }
 
-  async function downloadReport() {
+  async function downloadReport(format: 'json' | 'csv') {
     const currentRun = runRef.current
     if (!currentRun) return
     rememberKeyboardFocus()
+    const reportFocusTarget = focusRestoreRef.current
     setBusy('report')
     setFailure(null)
+    let downloadTriggered = false
     try {
-      const report = await getReport(currentRun.run_id)
-      const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }))
+      const content = format === 'json'
+        ? JSON.stringify(await getReport(currentRun.run_id), null, 2)
+        : await getReportCsv(currentRun.run_id)
+      const mediaType = format === 'json' ? 'application/json' : 'text/csv;charset=utf-8'
+      const url = URL.createObjectURL(new Blob([content], { type: mediaType }))
       const link = document.createElement('a')
       link.href = url
-      link.download = `swapgrid-report-${currentRun.run_id.slice(0, 8)}.json`
+      link.download = `swapgrid-report-${currentRun.run_id.slice(0, 8)}.${format}`
       document.body.append(link)
       link.click()
+      downloadTriggered = true
       link.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      setNotice('JSON report downloaded.')
+      setNotice(`${format.toUpperCase()} report downloaded.`)
     } catch (error) {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'Could not export this report.'))
     } finally {
       setBusy(null)
       restoreKeyboardFocus()
+      if (downloadTriggered && reportFocusTarget?.isConnected) {
+        window.setTimeout(() => {
+          if (document.activeElement === document.body
+            && reportFocusTarget.isConnected
+            && !reportFocusTarget.matches(':disabled')) {
+            reportFocusTarget.focus({ preventScroll: true })
+          }
+        }, 100)
+      }
     }
   }
 
@@ -925,9 +941,14 @@ function App() {
           <section className="panel trace-panel" aria-labelledby="trace-title">
             <div className="trace-heading">
               <PanelHeading id="trace-title" eyebrow="AUDIT TRAIL" title="Run trace" suffix={<span className="count-chip">{trace.length} EVENTS</span>} />
-              <button className="button button-secondary export-button" type="button" onClick={() => void downloadReport()} disabled={busy !== null}>
-                <span aria-hidden="true">↓</span>{busy === 'report' ? 'Preparing…' : 'Export report JSON'}
-              </button>
+              <div className="export-actions" role="group" aria-label="Download run report">
+                <button className="button button-secondary export-button" type="button" onClick={() => void downloadReport('json')} disabled={busy !== null}>
+                  <span aria-hidden="true">↓</span>{busy === 'report' ? 'Preparing…' : 'Export report JSON'}
+                </button>
+                <button className="button button-secondary export-button" type="button" onClick={() => void downloadReport('csv')} disabled={busy !== null}>
+                  <span aria-hidden="true">↓</span>{busy === 'report' ? 'Preparing…' : 'Export report CSV'}
+                </button>
+              </div>
             </div>
             {trace.length === 0 ? <p className="subtle-copy">Trace events will appear as the API records this run.</p> :
               <ol className="trace-list">{trace.map((item) => <li className="trace-item" key={item.seq}>
