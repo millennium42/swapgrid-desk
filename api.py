@@ -125,6 +125,13 @@ MarketRiskCode = Literal[
     "INSUFFICIENT_EVIDENCE",
 ]
 MARKET_ASSESSMENT_VERSION = "market-assessment.v1"
+ServiceRiskCode = Literal[
+    "DEADLINE_PASSED",
+    "DEADLINE_AT_RISK",
+    "FAMILY_COMPATIBILITY_GAP",
+    "DISPATCHABLE_STOCK_SHORTFALL",
+]
+SERVICE_ASSESSMENT_VERSION = "service-assessment.v1"
 MARKET_PROVIDER = "groq"
 MARKET_MODEL = "openai/gpt-oss-20b"
 MARKET_RISK_CODES = [
@@ -132,6 +139,12 @@ MARKET_RISK_CODES = [
     "GROSS_SPREAD_NEGATIVE",
     "NO_FUTURE_PRICE_SIGNAL",
     "INSUFFICIENT_EVIDENCE",
+]
+SERVICE_RISK_CODES = [
+    "DEADLINE_PASSED",
+    "DEADLINE_AT_RISK",
+    "FAMILY_COMPATIBILITY_GAP",
+    "DISPATCHABLE_STOCK_SHORTFALL",
 ]
 _MARKET_SUMMARY_FORBIDDEN = re.compile(
     r"\d|R\$|\b(?:BRL|USD|EUR|reais?|dollars?|euros?|kW|kWh|MW|MWh|watts?|kilowatts?|megawatts?|"
@@ -187,6 +200,49 @@ class MarketAssessmentResponse(MarketAssessment):
         return self
 
 
+class ServiceAssessment(StrictRequest):
+    contract_version: Literal["service-assessment.v1"]
+    snapshot_version: ExpectedVersion
+    input_hash: Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+    status: Literal["OK", "DEGRADED", "ABSTAIN"]
+    risk_codes: list[ServiceRiskCode] = Field(max_length=4)
+    evidence_ids: list[Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]] = Field(max_length=12)
+
+    @model_validator(mode="after")
+    def validate_lists(self):
+        if len(set(self.risk_codes)) != len(self.risk_codes):
+            raise ValueError("risk_codes must be unique")
+        if len(set(self.evidence_ids)) != len(self.evidence_ids):
+            raise ValueError("evidence_ids must be unique")
+        if self.status == "ABSTAIN" and (self.risk_codes or self.evidence_ids):
+            raise ValueError("abstentions cannot assert risks or evidence")
+        if self.status == "OK" and self.risk_codes:
+            raise ValueError("OK assessments cannot include risks")
+        if self.status == "DEGRADED" and not self.risk_codes:
+            raise ValueError("degraded assessments require risks")
+        if self.status != "ABSTAIN" and not self.evidence_ids:
+            raise ValueError("validated assessments require evidence")
+        return self
+
+
+class ServiceAssessmentResponse(ServiceAssessment):
+    availability: Literal["LIVE", "UNAVAILABLE"]
+    provider: Literal["groq"] | None
+    model: Literal["openai/gpt-oss-20b"] | None
+    unavailable_reason: Literal[
+        "provider_disabled", "secret_missing", "provider_unavailable", "invalid_response", "snapshot_changed"
+    ] | None
+
+    @model_validator(mode="after")
+    def validate_availability(self):
+        if self.availability == "LIVE":
+            if self.provider is None or self.model is None or self.unavailable_reason is not None:
+                raise ValueError("live responses require a validated provider and model")
+        elif self.status != "ABSTAIN" or self.provider is not None or self.model is not None or not self.unavailable_reason:
+            raise ValueError("unavailable responses must abstain without a provider")
+        return self
+
+
 MarketCompletion = Callable[[dict[str, object], dict[str, object]], str]
 
 
@@ -195,7 +251,9 @@ class MarketProviderError(Exception):
         self.reason = reason
 
 
-def _groq_market_completion(payload: dict[str, object], schema: dict[str, object]) -> str:
+def _groq_completion(
+    payload: dict[str, object], schema: dict[str, object], system_prompt: str,
+) -> str:
     if os.environ.get("GROQ_ADVISOR_ENABLED", "").strip().lower() != "true":
         raise MarketProviderError("provider_disabled")
     api_key = os.environ.get("GROQ_API_KEY")
@@ -204,16 +262,7 @@ def _groq_market_completion(payload: dict[str, object], schema: dict[str, object
     body = json.dumps({
         "model": MARKET_MODEL,
         "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are the Mercado specialist for a synthetic battery-swap simulation. "
-                    "Use only the supplied server-calculated facts. Return only the requested JSON. "
-                    "Do not create prices, forecasts, evidence IDs, power values, operational actions, "
-                    "or a chain of thought. A gross spread is not proof of net profitability. "
-                    "Choose evidence IDs only from allowed_evidence_ids."
-                ),
-            },
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps(payload, sort_keys=True, separators=(",", ":"))},
         ],
         "response_format": {
@@ -245,6 +294,31 @@ def _groq_market_completion(payload: dict[str, object], schema: dict[str, object
     if not isinstance(content, str):
         raise MarketProviderError("invalid_response")
     return content
+
+
+def _groq_market_completion(payload: dict[str, object], schema: dict[str, object]) -> str:
+    return _groq_completion(
+        payload,
+        schema,
+        "You are the Mercado specialist for a synthetic battery-swap simulation. "
+        "Use only the supplied server-calculated facts. Return only the requested JSON. "
+        "Do not create prices, forecasts, evidence IDs, power values, operational actions, "
+        "or a chain of thought. A gross spread is not proof of net profitability. "
+        "Choose evidence IDs only from allowed_evidence_ids.",
+    )
+
+
+def _groq_service_completion(payload: dict[str, object], schema: dict[str, object]) -> str:
+    return _groq_completion(
+        payload,
+        schema,
+        "You are a read-only Service de Trocas risk assessor for a synthetic simulation. "
+        "Use only the server-calculated queue, deadline, family compatibility, and dispatchable stock evidence. "
+        "Return only the requested JSON. Select only risks supported by the supplied evidence and cite only "
+        "allowed_evidence_ids. Do not produce free text, recommendations, operational instructions, customer "
+        "or reservation identifiers, or prices. You cannot change or cancel orders, reserve packs, accept delays, "
+        "choose kW, dispatch, or commit anything. If evidence is insufficient, abstain.",
+    )
 
 
 class ReservationEvent(StrictRequest):
@@ -425,6 +499,200 @@ def _deadline_cursor(due_at: str, profile: KnownTariffProfile) -> int:
     if offset % profile.interval_minutes:
         raise ValueError("reservation deadline must align with a complete replay interval")
     return offset // profile.interval_minutes
+
+
+def _service_assessment_input(
+    row: sqlite3.Row,
+) -> tuple[dict[str, object], list[str], dict[str, set[str]]]:
+    state = json.loads(row["state_json"])
+    cursor = state.get("cursor")
+    if type(cursor) is not int:
+        cursor = len(state["ledger"])
+    simulation = _simulation_from_state(state, row["snapshot_version"], cursor)
+    reservations = sorted(
+        simulation.reservations,
+        key=lambda item: (
+            _deadline_cursor(item.due_at, APPENDIX_A_MPC_PROFILE),
+            item.family,
+            item.min_energy_kwh,
+        ),
+    )
+    families = sorted(
+        {pack.family for pack in simulation.packs.values()}
+        | {item.family for item in reservations}
+    )
+    dispatchable_by_family = {
+        family: [
+            pack for pack in simulation.packs.values()
+            if pack.family == family and pack.available and not pack.quarantined
+        ]
+        for family in families
+    }
+
+    evidence: list[dict[str, object]] = [{
+        "id": "service.queue.summary",
+        "cursor": cursor,
+        "active_queue_count": len(reservations),
+    }]
+    inventory_evidence_ids: dict[str, str] = {}
+    for family in families:
+        evidence_id = f"service.inventory.family_{family}"
+        inventory_evidence_ids[family] = evidence_id
+        evidence.append({
+            "id": evidence_id,
+            "family": family,
+            "dispatchable_pack_count": len(dispatchable_by_family[family]),
+        })
+
+    queue_evidence: list[dict[str, object]] = []
+    queue_evidence_by_family: dict[str, list[str]] = {family: [] for family in families}
+    deadline_remaining: list[tuple[int, str, str]] = []
+    for index, reservation in enumerate(reservations, start=1):
+        evidence_id = f"service.queue.slot_{index}"
+        other_assigned = {
+            item.pack_id for item in reservations
+            if item is not reservation and item.pack_id is not None
+        }
+        candidates = [
+            pack for pack in dispatchable_by_family.get(reservation.family, [])
+            if pack.id not in other_assigned
+        ]
+        deadline_in_intervals = (
+            _deadline_cursor(reservation.due_at, APPENDIX_A_MPC_PROFILE) - cursor
+        )
+        assigned_pack = (
+            simulation.packs.get(reservation.pack_id)
+            if reservation.pack_id is not None else None
+        )
+        queue_evidence_by_family.setdefault(reservation.family, []).append(evidence_id)
+        deadline_remaining.append((deadline_in_intervals, reservation.family, evidence_id))
+        queue_evidence.append({
+            "id": evidence_id,
+            "family": reservation.family,
+            "deadline_in_intervals": deadline_in_intervals,
+            "assigned_pack_eligible": bool(
+                assigned_pack
+                and assigned_pack.available
+                and not assigned_pack.quarantined
+                and assigned_pack.family == reservation.family
+                and assigned_pack.energy_kwh >= reservation.min_energy_kwh
+            ),
+            "compatible_dispatchable_count": len(candidates),
+            "energy_eligible_dispatchable_count": sum(
+                pack.energy_kwh >= reservation.min_energy_kwh for pack in candidates
+            ),
+        })
+    evidence.extend(queue_evidence)
+
+    risk_evidence: dict[str, set[str]] = {
+        "DEADLINE_PASSED": set(),
+        "DEADLINE_AT_RISK": set(),
+        "FAMILY_COMPATIBILITY_GAP": set(),
+        "DISPATCHABLE_STOCK_SHORTFALL": set(),
+    }
+    for deadline_in_intervals, family, evidence_id in deadline_remaining:
+        if deadline_in_intervals < 0:
+            risk_evidence["DEADLINE_PASSED"].add(evidence_id)
+        elif deadline_in_intervals <= 1:
+            risk_evidence["DEADLINE_AT_RISK"].add(evidence_id)
+        if not dispatchable_by_family.get(family):
+            risk_evidence["FAMILY_COMPATIBILITY_GAP"].update(
+                {evidence_id, inventory_evidence_ids[family]}
+            )
+
+    reservations_by_family = {
+        family: [item for item in reservations if item.family == family]
+        for family in families
+    }
+    for family, family_reservations in reservations_by_family.items():
+        if not family_reservations:
+            continue
+        family_dispatchable = dispatchable_by_family[family]
+        assigned = [item for item in family_reservations if item.pack_id is not None]
+        assigned_ids = {item.pack_id for item in assigned}
+        serviceable = sum(
+            (pack := simulation.packs.get(item.pack_id)) is not None
+            and pack.available
+            and not pack.quarantined
+            and pack.family == item.family
+            and pack.energy_kwh >= item.min_energy_kwh
+            for item in assigned
+        )
+        free_packs = sorted(
+            (pack for pack in family_dispatchable if pack.id not in assigned_ids),
+            key=lambda pack: pack.energy_kwh,
+        )
+        unassigned = sorted(
+            (item for item in family_reservations if item.pack_id is None),
+            key=lambda item: item.min_energy_kwh,
+            reverse=True,
+        )
+        for item in unassigned:
+            match_index = next(
+                (index for index, pack in enumerate(free_packs)
+                 if pack.energy_kwh >= item.min_energy_kwh),
+                None,
+            )
+            if match_index is not None:
+                serviceable += 1
+                free_packs.pop(match_index)
+        if serviceable < len(family_reservations) and family_dispatchable:
+            risk_evidence["DISPATCHABLE_STOCK_SHORTFALL"].add(
+                inventory_evidence_ids[family]
+            )
+            risk_evidence["DISPATCHABLE_STOCK_SHORTFALL"].update(
+                queue_evidence_by_family.get(family, [])
+            )
+
+    allowed_risk_codes = [
+        code for code in SERVICE_RISK_CODES if risk_evidence[code]
+    ]
+    allowed_evidence_ids = [str(item["id"]) for item in evidence]
+    core: dict[str, object] = {
+        "contract_version": SERVICE_ASSESSMENT_VERSION,
+        "snapshot_version": row["snapshot_version"],
+        "evidence": evidence,
+        "allowed_evidence_ids": allowed_evidence_ids,
+        "allowed_risk_codes": allowed_risk_codes,
+    }
+    digest = hashlib.sha256(_json(core).encode("utf-8")).hexdigest()
+    return {**core, "input_hash": digest}, allowed_evidence_ids, risk_evidence
+
+
+def _service_response_schema(allowed_evidence_ids: list[str]) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "contract_version": {"type": "string", "enum": [SERVICE_ASSESSMENT_VERSION]},
+            "snapshot_version": {"type": "integer"},
+            "input_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "status": {"type": "string", "enum": ["OK", "DEGRADED", "ABSTAIN"]},
+            "risk_codes": {"type": "array", "items": {"type": "string", "enum": SERVICE_RISK_CODES}},
+            "evidence_ids": {"type": "array", "items": {"type": "string", "enum": allowed_evidence_ids}},
+        },
+        "required": [
+            "contract_version", "snapshot_version", "input_hash", "status",
+            "risk_codes", "evidence_ids",
+        ],
+        "additionalProperties": False,
+    }
+
+
+def _unavailable_service_assessment(
+    payload: dict[str, object], reason: str,
+) -> dict[str, object]:
+    return ServiceAssessmentResponse(
+        contract_version=SERVICE_ASSESSMENT_VERSION,
+        snapshot_version=payload["snapshot_version"],
+        input_hash=payload["input_hash"],
+        status="ABSTAIN",
+        risk_codes=[],
+        evidence_ids=[],
+        availability="UNAVAILABLE",
+        provider=None,
+        model=None,
+        unavailable_reason=reason,
+    ).model_dump()
 
 
 def _deadline_step(due_at: str, profile: KnownTariffProfile, cursor: int) -> int:
@@ -1090,10 +1358,12 @@ def _error_response(request: Request, status: int, code: str, message: str,
 
 
 def create_app(db_path: Path | None = None,
-               market_completion: MarketCompletion | None = None) -> FastAPI:
+               market_completion: MarketCompletion | None = None,
+               service_completion: MarketCompletion | None = None) -> FastAPI:
     path = db_path or (Path.home() / ".swapgrid-desk" / "runs.sqlite3")
     store = Store(path)
     complete_market = market_completion if market_completion is not None else _groq_market_completion
+    complete_service = service_completion if service_completion is not None else _groq_service_completion
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -1232,6 +1502,50 @@ def create_app(db_path: Path | None = None,
         if current["snapshot_version"] != payload["snapshot_version"] or current["input_hash"] != payload["input_hash"]:
             return _unavailable_market_assessment(payload, "snapshot_changed")
         return MarketAssessmentResponse(
+            **assessment.model_dump(),
+            availability="LIVE",
+            provider=MARKET_PROVIDER,
+            model=MARKET_MODEL,
+            unavailable_reason=None,
+        ).model_dump()
+
+    @app.post("/v1/runs/{run_id}/service-assessment")
+    def assess_service(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):
+        run_key = str(run_id)
+        with store.connection() as connection:
+            row = _row_or_404(connection, run_key)
+            payload, allowed_evidence_ids, risk_evidence = _service_assessment_input(row)
+        try:
+            raw = complete_service(payload, _service_response_schema(allowed_evidence_ids))
+        except MarketProviderError as error:
+            return _unavailable_service_assessment(payload, error.reason)
+        except Exception:
+            return _unavailable_service_assessment(payload, "provider_unavailable")
+        try:
+            assessment = ServiceAssessment.model_validate_json(raw)
+        except Exception:
+            return _unavailable_service_assessment(payload, "invalid_response")
+        expected_risk_codes = set(payload["allowed_risk_codes"])
+        if (
+            assessment.contract_version != SERVICE_ASSESSMENT_VERSION
+            or assessment.snapshot_version != payload["snapshot_version"]
+            or assessment.input_hash != payload["input_hash"]
+            or not set(assessment.evidence_ids).issubset(allowed_evidence_ids)
+            or (
+                assessment.status != "ABSTAIN"
+                and set(assessment.risk_codes) != expected_risk_codes
+            )
+            or any(
+                not set(assessment.evidence_ids).intersection(risk_evidence[code])
+                for code in assessment.risk_codes
+            )
+        ):
+            return _unavailable_service_assessment(payload, "invalid_response")
+        with store.connection() as connection:
+            current, _, _ = _service_assessment_input(_row_or_404(connection, run_key))
+        if current["snapshot_version"] != payload["snapshot_version"] or current["input_hash"] != payload["input_hash"]:
+            return _unavailable_service_assessment(payload, "snapshot_changed")
+        return ServiceAssessmentResponse(
             **assessment.model_dump(),
             availability="LIVE",
             provider=MARKET_PROVIDER,

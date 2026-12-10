@@ -63,6 +63,16 @@ To reproduce the backend and component checks, run `python -m unittest discover 
 
 Implementation, test output, and local browser observations are recorded in [`docs/validation/advance-12-market-advisor.md`](docs/validation/advance-12-market-advisor.md).
 
+### On-demand Serviço de Trocas assessment
+
+After a run is open, **Request service assessment** sends `POST /v1/runs/{run_id}/service-assessment`. The API builds a minimal snapshot from the active queue and `Simulation`: cursor and queue count, anonymous queue slots with family, intervals until deadline, assigned-pack eligibility, compatible and energy-eligible dispatchable counts, and dispatchable stock count by family. It omits customer, reservation, and pack IDs, raw due-time strings, the ledger and swap ledger, free text, tariff/price facts, power values, and dispatch actions.
+
+The versioned Pydantic contract is `service-assessment.v1`: `snapshot_version`, an input SHA-256 hash, `OK` / `DEGRADED` / `ABSTAIN`, closed risk codes (`DEADLINE_PASSED`, `DEADLINE_AT_RISK`, `FAMILY_COMPATIBILITY_GAP`, `DISPATCHABLE_STOCK_SHORTFALL`), and evidence IDs. The backend derives which risks are supported by the current facts; a non-abstaining provider response must return that exact risk set and cite server-created evidence from the request allowlist. `DEADLINE_AT_RISK` means a deadline is due now or within one 15-minute interval. The response contains no model-written summary or action field. The endpoint does not change the run, orders, reservations, packs, ledger, or trace and does not persist the assessment. It rereads and checks snapshot version and hash before returning a validated provider result; drift returns `UNAVAILABLE` / `ABSTAIN`.
+
+The specialist reuses the existing Groq adapter and cost protection: `GROQ_ADVISOR_ENABLED=true` and `GROQ_API_KEY` are both required. With opt-in missing or false, it returns `UNAVAILABLE` / `ABSTAIN` before reading the key or making an HTTP request. Network failures, invalid JSON/contract/risk/evidence, or snapshot drift also abstain. Provider availability is displayed separately from assessment status, and the UI only displays `LIVE` for a current response with the expected contract, provider, model, and hash shape. Calls remain disabled by default; after opt-in they may use quota or incur charges depending on the provider account tier. No live provider call was made.
+
+The API contract and component checks are included in `python -m unittest discover -v` at the repository root and `npm test`, `npm run lint`, and `npm run build` from `apps/web`. The measured local browser findings for 1280×720 and 360×800 are recorded in [`docs/validation/advance-13-service-assessment.md`](docs/validation/advance-13-service-assessment.md).
+
 ## Deterministic MPC module
 
 `plan_mpc(MPCInput(...))` accepts a versioned snapshot and returns a plan containing only the first 15-minute action. Internally it solves 32 intervals (8 hours) with `scipy.optimize.milp`; the observed result identifies a HiGHS status. The local solver versions verified for this change are SciPy 1.18.1 and HiGHS 1.12.0.

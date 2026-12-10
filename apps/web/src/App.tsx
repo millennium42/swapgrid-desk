@@ -12,10 +12,12 @@ import {
   getTrace,
   planMpc,
   requestMarketAssessment,
+  requestServiceAssessment,
   setPackAvailability,
 } from './api'
 import { MarketAssessmentPanel } from './MarketAssessmentPanel.mjs'
-import type { MarketAssessment, MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, TariffProfile, TraceEvent } from './types'
+import { ServiceAssessmentPanel } from './ServiceAssessmentPanel.mjs'
+import type { MarketAssessment, MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, ServiceAssessment, TariffProfile, TraceEvent } from './types'
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
@@ -75,7 +77,7 @@ function App() {
   const [run, setRun] = useState<RunSnapshot | null>(null)
   const [mpcCandidate, setMpcCandidate] = useState<MpcCandidate | null>(null)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
   const [dispatchMode, setDispatchMode] = useState<'baseline' | 'mpc'>('baseline')
@@ -84,6 +86,7 @@ function App() {
   const [benchmark, setBenchmark] = useState<PolicyBenchmark | null>(null)
   const [benchmarkError, setBenchmarkError] = useState('')
   const [marketAssessment, setMarketAssessment] = useState<MarketAssessment | null>(null)
+  const [serviceAssessment, setServiceAssessment] = useState<ServiceAssessment | null>(null)
   const runIdRef = useRef<string | null>(null)
   const runRef = useRef<RunSnapshot | null>(null)
   const candidateRef = useRef<MpcCandidate | null>(null)
@@ -114,7 +117,10 @@ function App() {
   }
 
   function keepSnapshot(snapshot: RunSnapshot) {
-    if (runRef.current && runRef.current.snapshot_version !== snapshot.snapshot_version) setMarketAssessment(null)
+    if (runRef.current && runRef.current.snapshot_version !== snapshot.snapshot_version) {
+      setMarketAssessment(null)
+      setServiceAssessment(null)
+    }
     runRef.current = snapshot
     setRun(snapshot)
     const candidate = candidateRef.current
@@ -174,6 +180,7 @@ function App() {
     keepCandidate(null)
     setLastMpcPlan(null)
     setMarketAssessment(null)
+    setServiceAssessment(null)
     try {
       const created = await createRun(scenario)
       runIdRef.current = created.run_id
@@ -336,6 +343,32 @@ function App() {
       })
     } catch (error) {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The market assessment could not be completed.'))
+    } finally {
+      setBusy(null)
+      restoreKeyboardFocus()
+    }
+  }
+
+  async function assessService() {
+    const currentRun = runRef.current
+    if (!currentRun || busy !== null || stepInFlightRef.current || playbackRef.current) return
+    const requestedVersion = currentRun.snapshot_version
+    rememberKeyboardFocus()
+    setBusy('service')
+    setFailure(null)
+    setNotice('')
+    try {
+      const assessment = await requestServiceAssessment(currentRun.run_id)
+      const latest = await getRun(currentRun.run_id)
+      keepSnapshot(latest)
+      if (latest.snapshot_version !== requestedVersion || assessment.snapshot_version !== requestedVersion) {
+        setServiceAssessment(null)
+        setNotice('The run changed while the service assessment was being prepared. Request a new assessment for the current snapshot.')
+      } else {
+        setServiceAssessment(assessment)
+      }
+    } catch (error) {
+      setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The service assessment could not be completed.'))
     } finally {
       setBusy(null)
       restoreKeyboardFocus()
@@ -599,6 +632,14 @@ function App() {
           onRequest={() => void assessMarket()}
           busy={busy === 'market'}
           disabled={busy !== null || playback !== 'paused' || runComplete}
+        />}
+
+        {run && <ServiceAssessmentPanel
+          assessment={serviceAssessment}
+          currentVersion={run.snapshot_version}
+          onRequest={() => void assessService()}
+          busy={busy === 'service'}
+          disabled={busy !== null || playback !== 'paused'}
         />}
 
         <section className="panel benchmark-panel" aria-labelledby="benchmark-title" aria-busy={busy === 'benchmark'}>

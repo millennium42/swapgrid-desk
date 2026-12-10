@@ -1,4 +1,4 @@
-import type { MpcCandidate, PolicyBenchmark, Scenario, RunSnapshot, TraceEvent, Report, MarketAssessment } from './types'
+import type { MpcCandidate, PolicyBenchmark, Scenario, RunSnapshot, TraceEvent, Report, MarketAssessment, ServiceAssessment } from './types'
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
 
@@ -64,6 +64,14 @@ export function getRun(runId: string) {
 
 export function requestMarketAssessment(runId: string) {
   return request<MarketAssessment>(`/v1/runs/${encodeURIComponent(runId)}/market-assessment`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  })
+}
+
+export function requestServiceAssessment(runId: string) {
+  return request<ServiceAssessment>(`/v1/runs/${encodeURIComponent(runId)}/service-assessment`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({}),

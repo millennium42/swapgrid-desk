@@ -151,6 +151,19 @@ export interface MarketAssessment {
   unavailable_reason: string | null
 }
 
+export interface ServiceAssessment {
+  contract_version: 'service-assessment.v1'
+  snapshot_version: number
+  input_hash: string
+  status: 'OK' | 'DEGRADED' | 'ABSTAIN'
+  risk_codes: ('DEADLINE_PASSED' | 'DEADLINE_AT_RISK' | 'FAMILY_COMPATIBILITY_GAP' | 'DISPATCHABLE_STOCK_SHORTFALL')[]
+  evidence_ids: string[]
+  availability: 'LIVE' | 'UNAVAILABLE'
+  provider: 'groq' | null
+  model: 'openai/gpt-oss-20b' | null
+  unavailable_reason: string | null
+}
+
 export interface TraceEvent {
   seq: number
   type: string

@@ -882,6 +882,292 @@ class ApiContractTest(unittest.TestCase):
                          (200, "UNAVAILABLE", "ABSTAIN"))
         self.assertEqual(result["unavailable_reason"], "provider_disabled")
 
+    def test_service_assessment_accepts_only_server_evidence_and_minimal_service_facts(self) -> None:
+        run_id = self.create_run()
+        step = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0,
+            "idempotency_key": "service-risk-step",
+        })
+        self.assertEqual(step.status_code, 200, step.text)
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        calls: list[tuple[dict[str, object], dict[str, object]]] = []
+
+        def completion(payload: dict[str, object], schema: dict[str, object]) -> str:
+            calls.append((payload, schema))
+            return json.dumps({
+                "contract_version": "service-assessment.v1",
+                "snapshot_version": payload["snapshot_version"],
+                "input_hash": payload["input_hash"],
+                "status": "DEGRADED",
+                "risk_codes": ["DEADLINE_AT_RISK"],
+                "evidence_ids": ["service.queue.slot_1"],
+            })
+
+        client = TestClient(
+            create_app(self.db_path, service_completion=completion),
+            client=("127.0.0.1", 50000),
+        )
+        with client:
+            response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        payload, schema = calls[0]
+        self.assertEqual((result["availability"], result["status"]), ("LIVE", "DEGRADED"))
+        self.assertEqual(result["risk_codes"], ["DEADLINE_AT_RISK"])
+        self.assertEqual(result["provider"], "groq")
+        self.assertEqual(result["model"], "openai/gpt-oss-20b")
+        self.assertEqual(result["snapshot_version"], before["snapshot_version"])
+        self.assertIn("service.queue.slot_1", payload["allowed_evidence_ids"])
+        self.assertIn("DEADLINE_AT_RISK", payload["allowed_risk_codes"])
+        self.assertEqual(
+            schema["properties"]["evidence_ids"]["items"]["enum"],
+            payload["allowed_evidence_ids"],
+        )
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(
+            payload["input_hash"],
+            hashlib.sha256(json.dumps(
+                {key: value for key, value in payload.items() if key != "input_hash"},
+                sort_keys=True, separators=(",", ":"), allow_nan=False,
+            ).encode("utf-8")).hexdigest(),
+        )
+        self.assertNotIn("run_id", payload)
+        self.assertNotIn("packs", payload)
+        self.assertNotIn("ledger", payload)
+        self.assertNotIn("swap_ledger", payload)
+        self.assertNotIn("reservation_id", json.dumps(payload))
+        self.assertNotIn("pack_id", json.dumps(payload))
+        self.assertNotIn("swap-a", json.dumps(payload))
+        self.assertNotIn("due_at", json.dumps(payload))
+        self.assertNotIn("price", json.dumps(payload).lower())
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_service_assessment_rejects_invalid_payload_risk_evidence_hash_and_versions(self) -> None:
+        run_id = self.create_run()
+        self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0,
+            "idempotency_key": "service-invalid-step",
+        }).raise_for_status()
+
+        def invalid_completion(kind: str):
+            def completion(payload: dict[str, object], _: dict[str, object]) -> str:
+                result: dict[str, object] = {
+                    "contract_version": "service-assessment.v1",
+                    "snapshot_version": payload["snapshot_version"],
+                    "input_hash": payload["input_hash"],
+                    "status": "DEGRADED",
+                    "risk_codes": ["DEADLINE_AT_RISK"],
+                    "evidence_ids": ["service.queue.slot_1"],
+                }
+                if kind == "schema":
+                    return "{invalid json"
+                if kind == "payload":
+                    result["summary"] = "Reserve pack A now."
+                if kind == "risk":
+                    result["risk_codes"] = ["CHOOSE_DISPATCH_KW"]
+                if kind == "unsupported_risk":
+                    result["risk_codes"] = ["FAMILY_COMPATIBILITY_GAP"]
+                if kind == "evidence":
+                    result["evidence_ids"] = ["model.created.id"]
+                if kind == "unsupported_citation":
+                    result["evidence_ids"] = ["service.queue.summary"]
+                if kind == "version":
+                    result["snapshot_version"] = payload["snapshot_version"] + 1
+                if kind == "contract_version":
+                    result["contract_version"] = "service-assessment.v2"
+                if kind == "hash":
+                    result["input_hash"] = "0" * 64
+                if kind == "inconsistent_status":
+                    result["status"] = "OK"
+                    result["risk_codes"] = []
+                    result["evidence_ids"] = ["service.queue.summary"]
+                return json.dumps(result)
+            return completion
+
+        for kind in (
+            "schema", "payload", "risk", "unsupported_risk", "evidence",
+            "unsupported_citation", "version", "contract_version", "hash",
+            "inconsistent_status",
+        ):
+            with self.subTest(kind=kind):
+                client = TestClient(
+                    create_app(self.db_path, service_completion=invalid_completion(kind)),
+                    client=("127.0.0.1", 50000),
+                )
+                with client:
+                    response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["availability"], "UNAVAILABLE")
+                self.assertEqual(response.json()["status"], "ABSTAIN")
+                self.assertIsNone(response.json()["provider"])
+                self.assertEqual(response.json()["risk_codes"], [])
+                self.assertEqual(response.json()["evidence_ids"], [])
+
+    def test_service_assessment_flags_family_gap_and_dispatchable_stock_shortfall(self) -> None:
+        family_run = self.create_run()
+        for version, pack_id, key in ((0, "A", "service-no-x-a"), (1, "B", "service-no-x-b")):
+            changed = self.client.post(f"/v1/runs/{family_run}/events", json={
+                "type": "pack.availability_changed",
+                "expected_version": version,
+                "idempotency_key": key,
+                "pack_id": pack_id,
+                "available": False,
+            })
+            self.assertEqual(changed.status_code, 200, changed.text)
+
+        def evidence_completion(expected_code: str):
+            def completion(payload: dict[str, object], _: dict[str, object]) -> str:
+                risk_codes = payload["allowed_risk_codes"]
+                self.assertEqual(risk_codes, [expected_code])
+                evidence_ids = payload["allowed_evidence_ids"]
+                citations = ["service.inventory.family_X"]
+                citations.extend(
+                    item for item in evidence_ids
+                    if item.startswith("service.queue.slot_")
+                )
+                return json.dumps({
+                    "contract_version": "service-assessment.v1",
+                    "snapshot_version": payload["snapshot_version"],
+                    "input_hash": payload["input_hash"],
+                    "status": "DEGRADED",
+                    "risk_codes": risk_codes,
+                    "evidence_ids": citations,
+                })
+            return completion
+
+        family_client = TestClient(
+            create_app(self.db_path, service_completion=evidence_completion("FAMILY_COMPATIBILITY_GAP")),
+            client=("127.0.0.1", 50000),
+        )
+        with family_client:
+            family_result = family_client.post(
+                f"/v1/runs/{family_run}/service-assessment", json={},
+            ).json()
+        self.assertEqual(family_result["availability"], "LIVE")
+        self.assertEqual(family_result["risk_codes"], ["FAMILY_COMPATIBILITY_GAP"])
+        self.assertIn("service.inventory.family_X", family_result["evidence_ids"])
+
+        stock_run = self.create_run()
+        for version, reservation_id, due_at, minimum_energy in (
+            (0, "service-stock-b", "17:45", 4.25),
+            (1, "service-stock-c", "18:00", 4.00),
+        ):
+            added = self.client.post(f"/v1/runs/{stock_run}/events", json={
+                "type": "reservation.created",
+                "expected_version": version,
+                "idempotency_key": f"add-{reservation_id}",
+                "reservation_id": reservation_id,
+                "family": "X",
+                "due_at": due_at,
+                "min_energy_kwh": minimum_energy,
+            })
+            self.assertEqual(added.status_code, 200, added.text)
+        stock_client = TestClient(
+            create_app(self.db_path, service_completion=evidence_completion("DISPATCHABLE_STOCK_SHORTFALL")),
+            client=("127.0.0.1", 50000),
+        )
+        with stock_client:
+            stock_response = stock_client.post(
+                f"/v1/runs/{stock_run}/service-assessment", json={},
+            )
+        self.assertEqual(stock_response.status_code, 200, stock_response.text)
+        stock_result = stock_response.json()
+        self.assertEqual(stock_result["availability"], "LIVE")
+        self.assertEqual(stock_result["risk_codes"], ["DISPATCHABLE_STOCK_SHORTFALL"])
+        self.assertIn("service.inventory.family_X", stock_result["evidence_ids"])
+
+    def test_service_assessment_unavailable_and_provider_error_do_not_mutate_state(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+
+        def failing_completion(_: dict[str, object], __: dict[str, object]) -> str:
+            raise RuntimeError("private provider details")
+
+        client = TestClient(
+            create_app(self.db_path, service_completion=failing_completion),
+            client=("127.0.0.1", 50000),
+        )
+        with client:
+            response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
+        result = response.json()
+        self.assertEqual((response.status_code, result["availability"], result["status"]),
+                         (200, "UNAVAILABLE", "ABSTAIN"))
+        self.assertNotIn("private provider details", response.text)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_service_assessment_rejects_a_snapshot_changed_during_provider_wait(self) -> None:
+        run_id = self.create_run()
+
+        def completion(payload: dict[str, object], _: dict[str, object]) -> str:
+            changed = self.client.post(f"/v1/runs/{run_id}/events", json={
+                "type": "pack.availability_changed",
+                "expected_version": 0,
+                "idempotency_key": "service-snapshot-change",
+                "pack_id": "C",
+                "available": False,
+            })
+            self.assertEqual(changed.status_code, 200, changed.text)
+            return json.dumps({
+                "contract_version": "service-assessment.v1",
+                "snapshot_version": payload["snapshot_version"],
+                "input_hash": payload["input_hash"],
+                "status": "OK",
+                "risk_codes": [],
+                "evidence_ids": ["service.queue.summary"],
+            })
+
+        client = TestClient(
+            create_app(self.db_path, service_completion=completion),
+            client=("127.0.0.1", 50000),
+        )
+        with client:
+            response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
+        self.assertEqual(response.json()["availability"], "UNAVAILABLE")
+        self.assertEqual(response.json()["unavailable_reason"], "snapshot_changed")
+        self.assertEqual(response.json()["status"], "ABSTAIN")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["snapshot_version"], 1)
+
+    def test_service_assessment_without_secret_is_unavailable_without_http(self) -> None:
+        run_id = self.create_run()
+        settings = {"GROQ_API_KEY": "", "GROQ_ADVISOR_ENABLED": "true"}
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with patch("api.urlopen") as provider_client:
+                client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+                with client:
+                    response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
+                provider_client.assert_not_called()
+        result = response.json()
+        self.assertEqual((response.status_code, result["availability"], result["status"]),
+                         (200, "UNAVAILABLE", "ABSTAIN"))
+        self.assertEqual(result["unavailable_reason"], "secret_missing")
+        self.assertNotIn("GROQ_API_KEY", response.text)
+
+    def test_service_assessment_requires_opt_in_before_http_or_secret_read(self) -> None:
+        run_id = self.create_run()
+
+        def env_get(key: str, default: str | None = None):
+            if key == "GROQ_ADVISOR_ENABLED":
+                return "false"
+            if key == "GROQ_API_KEY":
+                raise AssertionError("secret read before opt-in")
+            return default
+
+        with patch("api.os.environ.get", side_effect=env_get):
+            with patch("api.urlopen") as provider_client:
+                client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+                with client:
+                    response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
+                provider_client.assert_not_called()
+        result = response.json()
+        self.assertEqual((response.status_code, result["availability"], result["status"]),
+                         (200, "UNAVAILABLE", "ABSTAIN"))
+        self.assertEqual(result["unavailable_reason"], "provider_disabled")
+
 
 if __name__ == "__main__":
     unittest.main()
