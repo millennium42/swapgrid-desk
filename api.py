@@ -8,17 +8,20 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import json
+import os
+import re
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Annotated, Literal, Union
+from typing import Annotated, Callable, Literal, Union
+from urllib.request import Request as UrlRequest, urlopen
 import uuid
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, StringConstraints, model_validator
 
 from mpc import (
     Economics,
@@ -115,6 +118,133 @@ class PlanRequest(StrictRequest):
     pass
 
 
+MarketRiskCode = Literal[
+    "GROSS_SPREAD_POSITIVE",
+    "GROSS_SPREAD_NEGATIVE",
+    "NO_FUTURE_PRICE_SIGNAL",
+    "INSUFFICIENT_EVIDENCE",
+]
+MARKET_ASSESSMENT_VERSION = "market-assessment.v1"
+MARKET_PROVIDER = "groq"
+MARKET_MODEL = "openai/gpt-oss-20b"
+MARKET_RISK_CODES = [
+    "GROSS_SPREAD_POSITIVE",
+    "GROSS_SPREAD_NEGATIVE",
+    "NO_FUTURE_PRICE_SIGNAL",
+    "INSUFFICIENT_EVIDENCE",
+]
+_MARKET_SUMMARY_FORBIDDEN = re.compile(
+    r"\d|R\$|\b(?:BRL|USD|EUR|reais?|dollars?|euros?|kW|kWh|MW|MWh|watts?|kilowatts?|megawatts?|"
+    r"zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|"
+    r"sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+    r"hundred|thousand|million|billion|um|uma|dois|duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|"
+    r"dez|onze|doze|treze|catorze|quatorze|quinze|dezesseis|dezessete|dezoito|dezenove|vinte|trinta|"
+    r"quarenta|cinquenta|sessenta|setenta|oitenta|noventa|cem|cento|mil|milh(?:ão|ões))\b|market\.[\w.-]+",
+    re.IGNORECASE,
+)
+
+
+class MarketAssessment(StrictRequest):
+    contract_version: Literal["market-assessment.v1"]
+    snapshot_version: ExpectedVersion
+    input_hash: Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+    status: Literal["OK", "DEGRADED", "ABSTAIN"]
+    summary: Annotated[StrictStr, StringConstraints(min_length=1, max_length=360)]
+    risk_codes: list[MarketRiskCode] = Field(max_length=4)
+    evidence_ids: list[Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]] = Field(max_length=5)
+
+    @model_validator(mode="after")
+    def validate_lists(self):
+        if len(set(self.risk_codes)) != len(self.risk_codes):
+            raise ValueError("risk_codes must be unique")
+        if len(set(self.evidence_ids)) != len(self.evidence_ids):
+            raise ValueError("evidence_ids must be unique")
+        if self.status != "ABSTAIN" and not self.evidence_ids:
+            raise ValueError("non-abstaining assessments require evidence")
+        if _MARKET_SUMMARY_FORBIDDEN.search(self.summary):
+            raise ValueError("market summaries cannot generate prices or evidence IDs")
+        return self
+
+
+MarketUnavailableReason = Literal[
+    "secret_missing", "provider_unavailable", "invalid_response", "snapshot_changed", "no_market_data"
+]
+
+
+class MarketAssessmentResponse(MarketAssessment):
+    availability: Literal["LIVE", "UNAVAILABLE"]
+    provider: Literal["groq"] | None
+    model: Literal["openai/gpt-oss-20b"] | None
+    unavailable_reason: MarketUnavailableReason | None
+
+    @model_validator(mode="after")
+    def validate_availability(self):
+        if self.availability == "LIVE":
+            if self.provider is None or self.model is None or self.unavailable_reason is not None:
+                raise ValueError("live responses require a validated provider and model")
+        elif self.status != "ABSTAIN" or self.provider is not None or self.model is not None or not self.unavailable_reason:
+            raise ValueError("unavailable responses must abstain without a provider")
+        return self
+
+
+MarketCompletion = Callable[[dict[str, object], dict[str, object]], str]
+
+
+class MarketProviderError(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
+def _groq_market_completion(payload: dict[str, object], schema: dict[str, object]) -> str:
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        raise MarketProviderError("secret_missing")
+    body = json.dumps({
+        "model": MARKET_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are the Mercado specialist for a synthetic battery-swap simulation. "
+                    "Use only the supplied server-calculated facts. Return only the requested JSON. "
+                    "Do not create prices, forecasts, evidence IDs, power values, operational actions, "
+                    "or a chain of thought. A gross spread is not proof of net profitability. "
+                    "Choose evidence IDs only from allowed_evidence_ids."
+                ),
+            },
+            {"role": "user", "content": json.dumps(payload, sort_keys=True, separators=(",", ":"))},
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "market_assessment", "strict": True, "schema": schema},
+        },
+        "max_completion_tokens": 384,
+        "reasoning_effort": "low",
+        "reasoning_format": "hidden",
+        "stream": False,
+    }, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    request = UrlRequest(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=body,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=8) as response:
+            response_body = response.read(65_537)
+    except Exception:
+        raise MarketProviderError("provider_unavailable") from None
+    if len(response_body) > 65_536:
+        raise MarketProviderError("invalid_response")
+    try:
+        content = json.loads(response_body.decode("utf-8"))["choices"][0]["message"]["content"]
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, IndexError, TypeError):
+        raise MarketProviderError("invalid_response") from None
+    if not isinstance(content, str):
+        raise MarketProviderError("invalid_response")
+    return content
+
+
 class ReservationEvent(StrictRequest):
     type: Literal["reservation.created"]
     expected_version: ExpectedVersion
@@ -152,6 +282,80 @@ EventRequest = Annotated[
 
 def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _market_assessment_input(row: sqlite3.Row) -> tuple[dict[str, object], list[str], bool]:
+    state = json.loads(row["state_json"])
+    cursor = state.get("cursor")
+    if not isinstance(cursor, int):
+        cursor = len(state["ledger"])
+    available = cursor < REPLAY_INTERVALS
+    buy = APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[cursor] if available else None
+    sell = APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[cursor] if available else None
+    evidence: list[dict[str, object]] = [
+        {"id": "market.cursor", "value": cursor, "unit": "interval"},
+        {"id": "market.tariff_profile", "value": APPENDIX_A_MPC_PROFILE.version},
+    ]
+    if available:
+        evidence.extend([
+            {"id": "market.current_buy_tariff", "value": buy, "unit": "BRL/kWh"},
+            {"id": "market.current_sell_tariff", "value": sell, "unit": "BRL/kWh"},
+            {"id": "market.current_gross_spread", "value": sell - buy, "unit": "BRL/kWh"},
+        ])
+    allowed_evidence_ids = [item["id"] for item in evidence]
+    core = {
+        "contract_version": MARKET_ASSESSMENT_VERSION,
+        "snapshot_version": row["snapshot_version"],
+        "facts": {
+            "cursor": cursor,
+            "tariff_profile_version": APPENDIX_A_MPC_PROFILE.version,
+            "current_buy_tariff_brl_per_kwh": buy,
+            "current_sell_tariff_brl_per_kwh": sell,
+            "current_gross_spread_brl_per_kwh": sell - buy if available else None,
+            "price_scope": "current interval only; no forward price signal supplied",
+        },
+        "evidence": evidence,
+        "allowed_evidence_ids": allowed_evidence_ids,
+    }
+    digest = hashlib.sha256(_json(core).encode("utf-8")).hexdigest()
+    return {**core, "input_hash": digest}, allowed_evidence_ids, available
+
+
+def _market_response_schema(allowed_evidence_ids: list[str]) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "contract_version": {"type": "string", "enum": [MARKET_ASSESSMENT_VERSION]},
+            "snapshot_version": {"type": "integer"},
+            "input_hash": {"type": "string"},
+            "status": {"type": "string", "enum": ["OK", "DEGRADED", "ABSTAIN"]},
+            "summary": {"type": "string"},
+            "risk_codes": {"type": "array", "items": {"type": "string", "enum": MARKET_RISK_CODES}},
+            "evidence_ids": {"type": "array", "items": {"type": "string", "enum": allowed_evidence_ids}},
+        },
+        "required": [
+            "contract_version", "snapshot_version", "input_hash", "status",
+            "summary", "risk_codes", "evidence_ids",
+        ],
+        "additionalProperties": False,
+    }
+
+
+def _unavailable_market_assessment(payload: dict[str, object], reason: str) -> dict[str, object]:
+    abstention = MarketAssessmentResponse(
+        contract_version=MARKET_ASSESSMENT_VERSION,
+        snapshot_version=payload["snapshot_version"],
+        input_hash=payload["input_hash"],
+        status="ABSTAIN",
+        summary="No validated market assessment is available.",
+        risk_codes=[],
+        evidence_ids=[],
+        availability="UNAVAILABLE",
+        provider=None,
+        model=None,
+        unavailable_reason=reason,
+    )
+    return abstention.model_dump()
 
 
 def _virtual_time(profile: KnownTariffProfile, cursor: int) -> str:
@@ -883,9 +1087,11 @@ def _error_response(request: Request, status: int, code: str, message: str,
     )
 
 
-def create_app(db_path: Path | None = None) -> FastAPI:
+def create_app(db_path: Path | None = None,
+               market_completion: MarketCompletion | None = None) -> FastAPI:
     path = db_path or (Path.home() / ".swapgrid-desk" / "runs.sqlite3")
     store = Store(path)
+    complete_market = market_completion if market_completion is not None else _groq_market_completion
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -993,6 +1199,43 @@ def create_app(db_path: Path | None = None) -> FastAPI:
     def get_run(run_id: uuid.UUID):
         with store.connection() as connection:
             return _run_view(_row_or_404(connection, str(run_id)))
+
+    @app.post("/v1/runs/{run_id}/market-assessment")
+    def assess_market(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):
+        run_key = str(run_id)
+        with store.connection() as connection:
+            row = _row_or_404(connection, run_key)
+            payload, allowed_evidence_ids, has_market_data = _market_assessment_input(row)
+        if not has_market_data:
+            return _unavailable_market_assessment(payload, "no_market_data")
+        try:
+            raw = complete_market(payload, _market_response_schema(allowed_evidence_ids))
+        except MarketProviderError as error:
+            return _unavailable_market_assessment(payload, error.reason)
+        except Exception:
+            return _unavailable_market_assessment(payload, "provider_unavailable")
+        try:
+            assessment = MarketAssessment.model_validate_json(raw)
+        except Exception:
+            return _unavailable_market_assessment(payload, "invalid_response")
+        if (
+            assessment.contract_version != MARKET_ASSESSMENT_VERSION
+            or assessment.snapshot_version != payload["snapshot_version"]
+            or assessment.input_hash != payload["input_hash"]
+            or not set(assessment.evidence_ids).issubset(allowed_evidence_ids)
+        ):
+            return _unavailable_market_assessment(payload, "invalid_response")
+        with store.connection() as connection:
+            current, _, _ = _market_assessment_input(_row_or_404(connection, run_key))
+        if current["snapshot_version"] != payload["snapshot_version"] or current["input_hash"] != payload["input_hash"]:
+            return _unavailable_market_assessment(payload, "snapshot_changed")
+        return MarketAssessmentResponse(
+            **assessment.model_dump(),
+            availability="LIVE",
+            provider=MARKET_PROVIDER,
+            model=MARKET_MODEL,
+            unavailable_reason=None,
+        ).model_dump()
 
     @app.post("/v1/runs/{run_id}/plan", status_code=201)
     def post_plan(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):

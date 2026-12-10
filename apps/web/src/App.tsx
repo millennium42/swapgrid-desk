@@ -11,9 +11,11 @@ import {
   getScenarios,
   getTrace,
   planMpc,
+  requestMarketAssessment,
   setPackAvailability,
 } from './api'
-import type { MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, TariffProfile, TraceEvent } from './types'
+import { MarketAssessmentPanel } from './MarketAssessmentPanel.mjs'
+import type { MarketAssessment, MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, TariffProfile, TraceEvent } from './types'
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
@@ -73,7 +75,7 @@ function App() {
   const [run, setRun] = useState<RunSnapshot | null>(null)
   const [mpcCandidate, setMpcCandidate] = useState<MpcCandidate | null>(null)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
   const [dispatchMode, setDispatchMode] = useState<'baseline' | 'mpc'>('baseline')
@@ -81,6 +83,7 @@ function App() {
   const [lastMpcPlan, setLastMpcPlan] = useState<MpcCandidate | null>(null)
   const [benchmark, setBenchmark] = useState<PolicyBenchmark | null>(null)
   const [benchmarkError, setBenchmarkError] = useState('')
+  const [marketAssessment, setMarketAssessment] = useState<MarketAssessment | null>(null)
   const runIdRef = useRef<string | null>(null)
   const runRef = useRef<RunSnapshot | null>(null)
   const candidateRef = useRef<MpcCandidate | null>(null)
@@ -111,6 +114,7 @@ function App() {
   }
 
   function keepSnapshot(snapshot: RunSnapshot) {
+    if (runRef.current && runRef.current.snapshot_version !== snapshot.snapshot_version) setMarketAssessment(null)
     runRef.current = snapshot
     setRun(snapshot)
     const candidate = candidateRef.current
@@ -169,6 +173,7 @@ function App() {
     setNotice('')
     keepCandidate(null)
     setLastMpcPlan(null)
+    setMarketAssessment(null)
     try {
       const created = await createRun(scenario)
       runIdRef.current = created.run_id
@@ -301,6 +306,36 @@ function App() {
       setNotice('Synthetic S01/S02 comparison finished. No winner is declared.')
     } catch (error) {
       setBenchmarkError(error instanceof ApiFailure ? friendlyError(error) : 'The policy comparison could not be completed.')
+    } finally {
+      setBusy(null)
+      restoreKeyboardFocus()
+    }
+  }
+
+  async function assessMarket() {
+    const currentRun = runRef.current
+    if (!currentRun || busy !== null || stepInFlightRef.current || playbackRef.current) return
+    rememberKeyboardFocus()
+    setBusy('market')
+    setFailure(null)
+    setNotice('')
+    try {
+      const assessment = await requestMarketAssessment(currentRun.run_id)
+      const latest = await getRun(currentRun.run_id)
+      keepSnapshot(latest)
+      setMarketAssessment(assessment.snapshot_version === latest.snapshot_version ? assessment : {
+        ...assessment,
+        status: 'ABSTAIN',
+        summary: 'The run changed after this request. No assessment is available for the current snapshot.',
+        risk_codes: [],
+        evidence_ids: [],
+        availability: 'UNAVAILABLE',
+        provider: null,
+        model: null,
+        unavailable_reason: 'snapshot_changed',
+      })
+    } catch (error) {
+      setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The market assessment could not be completed.'))
     } finally {
       setBusy(null)
       restoreKeyboardFocus()
@@ -557,6 +592,14 @@ function App() {
           <div><h2>No run is active</h2><p>{scenarios.length ? scenarios[0].summary : 'No scenarios are available from the local API.'}</p></div>
           <span className="empty-callout">Start a run to inspect packs and reservations.</span>
         </section>}
+
+        {run && <MarketAssessmentPanel
+          assessment={marketAssessment}
+          currentVersion={run.snapshot_version}
+          onRequest={() => void assessMarket()}
+          busy={busy === 'market'}
+          disabled={busy !== null || playback !== 'paused' || runComplete}
+        />}
 
         <section className="panel benchmark-panel" aria-labelledby="benchmark-title" aria-busy={busy === 'benchmark'}>
           <div className="benchmark-panel-heading">

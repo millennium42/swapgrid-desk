@@ -753,6 +753,120 @@ class ApiContractTest(unittest.TestCase):
         public = self.client.get("/v1/scenarios", headers={"Origin": "https://example.com"})
         self.assertNotIn("access-control-allow-origin", public.headers)
 
+    def test_market_assessment_accepts_only_validated_allowlisted_evidence(self) -> None:
+        calls: list[tuple[dict[str, object], dict[str, object]]] = []
+
+        def completion(payload: dict[str, object], schema: dict[str, object]) -> str:
+            calls.append((payload, schema))
+            return json.dumps({
+                "contract_version": "market-assessment.v1",
+                "snapshot_version": payload["snapshot_version"],
+                "input_hash": payload["input_hash"],
+                "status": "OK",
+                "summary": "Current gross spread is positive; net profitability is unassessed.",
+                "risk_codes": ["GROSS_SPREAD_POSITIVE"],
+                "evidence_ids": ["market.current_gross_spread"],
+            })
+
+        run_id = self.create_run()
+        client = TestClient(
+            create_app(self.db_path, market_completion=completion), client=("127.0.0.1", 50000)
+        )
+        with client:
+            response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual((result["availability"], result["status"]), ("LIVE", "OK"))
+        self.assertEqual(result["provider"], "groq")
+        self.assertEqual(result["model"], "openai/gpt-oss-20b")
+        self.assertEqual(result["snapshot_version"], 0)
+        self.assertIn(result["evidence_ids"][0], calls[0][0]["allowed_evidence_ids"])
+        self.assertEqual(
+            calls[0][1]["properties"]["evidence_ids"]["items"]["enum"],
+            calls[0][0]["allowed_evidence_ids"],
+        )
+        self.assertFalse(calls[0][1]["additionalProperties"])
+        self.assertNotIn("packs", calls[0][0])
+        self.assertNotIn("run_id", calls[0][0])
+
+    def test_market_assessment_rejects_invalid_schema_evidence_version_and_hash(self) -> None:
+        run_id = self.create_run()
+
+        def invalid_completion(kind: str):
+            def completion(payload: dict[str, object], _: dict[str, object]) -> str:
+                result = {
+                    "contract_version": "market-assessment.v1",
+                    "snapshot_version": payload["snapshot_version"],
+                    "input_hash": payload["input_hash"],
+                    "status": "OK",
+                    "summary": "Current gross spread is positive; net profitability is unassessed.",
+                    "risk_codes": ["GROSS_SPREAD_POSITIVE"],
+                    "evidence_ids": ["market.current_gross_spread"],
+                }
+                if kind == "schema":
+                    return "{invalid json"
+                if kind == "power":
+                    result["summary"] = "Export four kilowatts now."
+                if kind == "number_word":
+                    result["summary"] = "The tariff is three per unit."
+                if kind == "evidence":
+                    result["evidence_ids"] = ["model.created.id"]
+                if kind == "version":
+                    result["snapshot_version"] += 1
+                if kind == "contract_version":
+                    result["contract_version"] = "market-assessment.v2"
+                if kind == "hash":
+                    result["input_hash"] = "0" * 64
+                return json.dumps(result)
+            return completion
+
+        for kind in ("schema", "power", "number_word", "evidence", "version", "contract_version", "hash"):
+            with self.subTest(kind=kind):
+                client = TestClient(
+                    create_app(self.db_path, market_completion=invalid_completion(kind)),
+                    client=("127.0.0.1", 50000),
+                )
+                with client:
+                    response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["availability"], "UNAVAILABLE")
+                self.assertEqual(response.json()["status"], "ABSTAIN")
+                self.assertEqual(response.json()["provider"], None)
+                self.assertEqual(response.json()["evidence_ids"], [])
+
+    def test_market_assessment_failure_does_not_mutate_run_or_ledger(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+
+        def failing_completion(_: dict[str, object], __: dict[str, object]) -> str:
+            raise RuntimeError("private provider details")
+
+        client = TestClient(
+            create_app(self.db_path, market_completion=failing_completion),
+            client=("127.0.0.1", 50000),
+        )
+        with client:
+            response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+        result = response.json()
+        self.assertEqual((response.status_code, result["availability"], result["status"]),
+                         (200, "UNAVAILABLE", "ABSTAIN"))
+        self.assertNotIn("private provider details", response.text)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_market_assessment_without_secret_is_unavailable(self) -> None:
+        run_id = self.create_run()
+        with patch.dict("os.environ", {"GROQ_API_KEY": ""}):
+            client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+            with client:
+                response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+        result = response.json()
+        self.assertEqual((response.status_code, result["availability"], result["status"]),
+                         (200, "UNAVAILABLE", "ABSTAIN"))
+        self.assertEqual(result["unavailable_reason"], "secret_missing")
+        self.assertNotIn("GROQ_API_KEY", response.text)
+
 
 if __name__ == "__main__":
     unittest.main()

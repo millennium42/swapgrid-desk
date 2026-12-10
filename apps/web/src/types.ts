@@ -137,6 +137,20 @@ export interface RunSnapshot {
   metrics: { import_kwh: number; export_kwh: number; margin_brl: number }
 }
 
+export interface MarketAssessment {
+  contract_version: 'market-assessment.v1'
+  snapshot_version: number
+  input_hash: string
+  status: 'OK' | 'DEGRADED' | 'ABSTAIN'
+  summary: string
+  risk_codes: ('GROSS_SPREAD_POSITIVE' | 'GROSS_SPREAD_NEGATIVE' | 'NO_FUTURE_PRICE_SIGNAL' | 'INSUFFICIENT_EVIDENCE')[]
+  evidence_ids: string[]
+  availability: 'LIVE' | 'UNAVAILABLE'
+  provider: 'groq' | null
+  model: 'openai/gpt-oss-20b' | null
+  unavailable_reason: string | null
+}
+
 export interface TraceEvent {
   seq: number
   type: string

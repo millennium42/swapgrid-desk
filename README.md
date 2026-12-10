@@ -51,6 +51,18 @@ Open `http://127.0.0.1:5173`. The app reads Appendix A and its versioned synthet
 
 Vite binds to loopback only. The API allows browser origins from `localhost` and `127.0.0.1` on the development port `5173` and preview port `4173`; it does not allow credentials or public origins. For a production bundle, run `npm run build` from `apps\web`; `npm run preview` serves it on loopback port `4173`.
 
+### On-demand Mercado assessment
+
+After a run is open, **Request market assessment** sends `POST /v1/runs/{run_id}/market-assessment`. The API builds a compact input from the current snapshot version, a SHA-256 hash, the current synthetic buy/sell tariffs, their gross spread, the replay cursor, and server-created evidence IDs. It does not send pack IDs, the ledger, a free-text user prompt, future prices, or dispatch actions to the model. The summary cannot contain numeric prices or power values; `risk_codes` and `evidence_ids` are validated, and evidence IDs must come from the backend allowlist.
+
+The versioned Pydantic contract is `market-assessment.v1`: `OK`, `DEGRADED`, or `ABSTAIN`, a short summary, risk codes, snapshot version, input hash, and evidence IDs. The response reports provider availability separately. `LIVE` is returned only when the provider output passes JSON/Pydantic validation and its contract version, snapshot version, hash, and evidence references match the request. A missing `GROQ_API_KEY`, network/timeout error, malformed response, unknown evidence, or snapshot change returns `UNAVAILABLE` / `ABSTAIN`; no deterministic or local-model fallback is used. The assessment is read-only, on-demand, and not stored with the run.
+
+The optional server adapter uses Groq's Chat Completions endpoint, strict JSON Schema, and `openai/gpt-oss-20b` (verified against Groq's official [Structured Outputs](https://console.groq.com/docs/structured-outputs), [model](https://console.groq.com/docs/model/openai/gpt-oss-20b), and [API reference](https://console.groq.com/docs/api-reference) pages on 2026-12-09). It has an 8-second socket timeout, a 384-token completion limit, and no retries or tools. The API reads the key from its process environment; the browser never receives it. No live provider call was made for this implementation.
+
+To reproduce the backend and component checks, run `python -m unittest discover -v` at the repository root and `npm test`, `npm run lint`, and `npm run build` from `apps/web`. The provider is injected in API tests; the component checks use Node's built-in test runner and React's server renderer, with no new test framework.
+
+Implementation, test output, and local browser observations are recorded in [`docs/validation/advance-12-market-advisor.md`](docs/validation/advance-12-market-advisor.md).
+
 ## Deterministic MPC module
 
 `plan_mpc(MPCInput(...))` accepts a versioned snapshot and returns a plan containing only the first 15-minute action. Internally it solves 32 intervals (8 hours) with `scipy.optimize.milp`; the observed result identifies a HiGHS status. The local solver versions verified for this change are SciPy 1.18.1 and HiGHS 1.12.0.
@@ -118,4 +130,4 @@ The deterministic replay persists a 96-step cursor, but remains a synthetic fixt
 
 Calculations retain Python floating-point precision; the tests compare derived values with tolerances instead of rounding money or energy to display units.
 
-The values are not measurements or calibrated hardware parameters. This slice does not establish electrical equivalence, battery-life accuracy, operational performance, or market profitability. The API uses synthetic data only, accepts no credentials, binds to loopback, and supports enumerated event types rather than free-text optimization commands. SQLite is a development-profile persistence check; it does not prove publication-profile concurrency and does not replace PostgreSQL. There is no stochastic MPC, agents/LLM, live mode, or hardware connection. The complete product described by the specification remains unimplemented.
+The values are not measurements or calibrated hardware parameters. This slice does not establish electrical equivalence, battery-life accuracy, operational performance, or market profitability. Dispatch uses synthetic data only, binds to loopback, and supports enumerated event types rather than free-text optimization commands. The on-demand Mercado advisor is separate from dispatch, has no tools, and cannot change the run or ledger. SQLite is a development-profile persistence check; it does not prove publication-profile concurrency and does not replace PostgreSQL. There is no stochastic MPC, automated decision-maker, live dispatch, or hardware connection. The complete product described by the specification remains unimplemented.

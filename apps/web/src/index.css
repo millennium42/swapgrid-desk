@@ -386,10 +386,26 @@ h1 { margin-top:11px; font-size:33px; }
 .benchmark-audit summary { width:fit-content; color:#9edbd1; cursor:pointer; }
 .benchmark-audit p { margin:7px 0 0; overflow-wrap:anywhere; }
 .benchmark-caveat { margin:0; padding:10px 0 0; border-top:1px solid var(--line-soft); }
+.market-advisor-panel { margin:0 0 18px; }
+.market-advisor-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; }
+.market-advisor-heading h2 { margin:5px 0 0; color:var(--text); font-size:17px; font-weight:550; }
+.market-advisor-heading .button { flex:0 0 auto; }
+.market-advisor-copy,.market-assessment-empty { margin:7px 0 0; color:var(--muted); font-size:11px; line-height:1.55; }
+.market-assessment-result { margin-top:14px; padding:13px 14px; border:1px solid var(--line-soft); border-radius:9px; background:#101d22; }
+.market-assessment-status { display:flex; align-items:center; flex-wrap:wrap; gap:9px; color:var(--muted); font-size:10px; }
+.market-assessment-status strong { color:var(--text); font-size:11px; }
+.market-status-tag { display:inline-flex; min-height:23px; align-items:center; padding:0 8px; border:1px solid; border-radius:999px; font-size:9px; font-weight:700; letter-spacing:.65px; }
+.market-status-live { color:#76e0ce; border-color:rgba(118,224,206,.4); background:rgba(118,224,206,.08); }
+.market-status-unavailable { color:#ffd392; border-color:rgba(255,211,146,.4); background:rgba(255,211,146,.08); }
+.market-assessment-result > p { margin:9px 0 0; color:#d3e0e3; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.market-assessment-result > small { display:block; margin-top:7px; color:var(--muted); font-size:9px; }
+.market-assessment-result .market-assessment-codes,.market-assessment-result .market-assessment-evidence { color:#9edbd1; font-size:10px; }
 @media (max-width:980px) {
   .benchmark-policy-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
 @media (max-width:640px) {
+  .market-advisor-heading { flex-direction:column; }
+  .market-advisor-heading,.market-advisor-heading .button { width:100%; }
   .benchmark-panel-heading,.benchmark-episode-heading { align-items:flex-start; flex-direction:column; }
   .benchmark-panel-heading,.benchmark-panel-heading .panel-heading,.benchmark-panel-heading .button { width:100%; }
   .benchmark-panel-heading .panel-heading { margin-bottom:0; }
