@@ -11,6 +11,7 @@ import {
   getScenarios,
   getTrace,
   planMpc,
+  requestDecision,
   requestMarketAssessment,
   requestServiceAssessment,
   requestHealthCapacityAssessment,
@@ -19,7 +20,8 @@ import {
 import { MarketAssessmentPanel } from './MarketAssessmentPanel.mjs'
 import { ServiceAssessmentPanel } from './ServiceAssessmentPanel.mjs'
 import { HealthCapacityAssessmentPanel } from './HealthCapacityAssessmentPanel.mjs'
-import type { HealthCapacityAssessment, MarketAssessment, MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, ServiceAssessment, TariffProfile, TraceEvent } from './types'
+import { DecisionAgentPanel, isValidDecision } from './DecisionAgentPanel.mjs'
+import type { DecisionAgentResponse, HealthCapacityAssessment, MarketAssessment, MpcCandidate, Pack, PolicyBenchmark, Reservation, RunSnapshot, Scenario, ServiceAssessment, TariffProfile, TraceEvent } from './types'
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
@@ -78,6 +80,8 @@ function App() {
   const [runId, setRunId] = useState<string | null>(null)
   const [run, setRun] = useState<RunSnapshot | null>(null)
   const [mpcCandidate, setMpcCandidate] = useState<MpcCandidate | null>(null)
+  const [decisionState, setDecisionState] = useState<{ runId: string; result: DecisionAgentResponse } | null>(null)
+  const [decisionStale, setDecisionStale] = useState(false)
   const [trace, setTrace] = useState<TraceEvent[]>([])
   const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
@@ -93,6 +97,7 @@ function App() {
   const runIdRef = useRef<string | null>(null)
   const runRef = useRef<RunSnapshot | null>(null)
   const candidateRef = useRef<MpcCandidate | null>(null)
+  const decisionRef = useRef<{ runId: string; result: DecisionAgentResponse } | null>(null)
   const dispatchModeRef = useRef<'baseline' | 'mpc'>('baseline')
   const playbackRef = useRef(false)
   const stepInFlightRef = useRef(false)
@@ -119,11 +124,19 @@ function App() {
     setMpcCandidate(candidate)
   }
 
+  function keepDecision(value: { runId: string; result: DecisionAgentResponse } | null) {
+    decisionRef.current = value
+    setDecisionState(value)
+  }
+
   function keepSnapshot(snapshot: RunSnapshot) {
     if (runRef.current && (runRef.current.run_id !== snapshot.run_id || runRef.current.snapshot_version !== snapshot.snapshot_version)) {
+      const hadDecision = Boolean(decisionRef.current || candidateRef.current)
       setMarketAssessment(null)
       setServiceAssessment(null)
       setHealthCapacityAssessment(null)
+      keepDecision(null)
+      setDecisionStale(hadDecision)
     }
     runRef.current = snapshot
     setRun(snapshot)
@@ -167,6 +180,15 @@ function App() {
     return snapshot
   }
 
+  async function quoteCandidate(runId: string, snapshotVersion: number, candidate?: MpcCandidate) {
+    const result = await requestDecision(runId, snapshotVersion, candidate)
+    if (runIdRef.current === runId) {
+      keepDecision({ runId, result })
+      setDecisionStale(false)
+    }
+    return result
+  }
+
   async function startRun() {
     const scenario = scenarios[0]
     if (!scenario || stepInFlightRef.current) return
@@ -182,6 +204,8 @@ function App() {
     setFailure(null)
     setNotice('')
     keepCandidate(null)
+    keepDecision(null)
+    setDecisionStale(false)
     setLastMpcPlan(null)
     setMarketAssessment(null)
     setServiceAssessment(null)
@@ -245,14 +269,26 @@ function App() {
       const candidate = await planMpc(currentRun.run_id)
       const latest = await syncRun(currentRun.run_id)
       if (latest.snapshot_version !== candidate.snapshot_version || (latest.cursor ?? 0) !== candidate.cursor || latest.status === 'completed' || latest.status === 'committed') {
-        throw new ApiFailure(409, 'stale_candidate', 'The run changed while the MPC plan was being prepared. Replan for the latest snapshot.')
+        await quoteCandidate(currentRun.run_id, candidate.snapshot_version, candidate)
+        keepCandidate(null)
+        setFailure(new ApiFailure(409, 'stale_candidate', 'The run changed while the MPC plan was being prepared. The Decisor abstained; replan for the latest snapshot.'))
+        return
       }
       keepCandidate(candidate)
-      setNotice('MPC preview ready for 32 synthetic intervals. Only its first 15-minute action can be committed.')
+      const decision = await quoteCandidate(currentRun.run_id, candidate.snapshot_version, candidate)
+      const validDecision = isValidDecision(
+        decision, currentRun.run_id, currentRun.run_id, latest.snapshot_version, candidate,
+      )
+      if (validDecision && decision.status !== 'ABSTAIN' && decision.candidate_id === candidate.candidate_id) {
+        setNotice('The local Decisor returned a preview-only quote. Only this candidate’s validated first 15-minute action is eligible for the one-step control.')
+      } else if (!validDecision) {
+        setNotice('The Decisor response did not validate against this run, snapshot, candidate, hashes, action, or evidence. No candidate was approved.')
+      } else {
+        setNotice(`The Decisor abstained (${decision.fallback_code}). No candidate was approved for a step.`)
+      }
     } catch (error) {
       const apiError = error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'Could not plan this run.')
       keepCandidate(null)
-      setFailure(apiError)
       if (apiError.status === 409) {
         try {
           await syncRun(currentRun.run_id)
@@ -260,6 +296,12 @@ function App() {
           // Keep the planning conflict visible if the follow-up refresh also fails.
         }
       }
+      try {
+        await quoteCandidate(currentRun.run_id, currentRun.snapshot_version)
+      } catch {
+        keepDecision(null)
+      }
+      setFailure(apiError)
     } finally {
       setBusy(null)
       restoreKeyboardFocus()
@@ -426,6 +468,7 @@ function App() {
 
       const mode = dispatchModeRef.current
       let candidate: MpcCandidate | null = null
+      let selectedCandidateId: string | undefined
       if (mode === 'mpc') {
         setBusy('plan')
         const cached = !automatic ? candidateRef.current : null
@@ -435,17 +478,41 @@ function App() {
         const latest = await getRun(id)
         keepSnapshot(latest)
         if (latest.snapshot_version !== candidate.snapshot_version || (latest.cursor ?? 0) !== candidate.cursor) {
+          await quoteCandidate(id, candidate.snapshot_version, candidate)
           throw new ApiFailure(409, 'stale_candidate', 'The run changed while MPC was planning. Replan for the latest cursor and version.')
+        }
+
+        const priorDecision = decisionRef.current
+        const cachedDecision = priorDecision?.runId === id
+          && priorDecision.result.status !== 'ABSTAIN'
+          && priorDecision.result.snapshot_version === snapshot.snapshot_version
+          && priorDecision.result.input_hash === candidate.input_hash
+          && priorDecision.result.candidate_set_hash === candidate.candidate_set_hash
+          && priorDecision.result.candidate_id === candidate.candidate_id
+          ? priorDecision.result : null
+        const decision = cachedDecision ?? await quoteCandidate(id, snapshot.snapshot_version, candidate)
+        const action = candidate.plan.action
+        const expectedAction = action.import_kw > 1e-9 ? 'BUY' : action.export_kw > 1e-9 ? 'SELL' : 'HOLD'
+        const validDecision = isValidDecision(
+          decision, id, id, snapshot.snapshot_version, candidate,
+        )
+        if (!validDecision || decision.status === 'ABSTAIN' || decision.candidate_id !== candidate.candidate_id
+            || decision.recommended_action !== expectedAction) {
+          keepCandidate(candidate)
+          setNotice(validDecision
+            ? `The Decisor abstained (${decision.fallback_code}) or returned a mismatched candidate. No step was committed.`
+            : 'The Decisor response failed current run, snapshot, candidate, hash, action, or evidence checks. No step was committed.')
+          return false
         }
         if (automatic && !playbackRef.current) {
           keepCandidate(candidate)
-          await syncRun(id)
           return false
         }
+        selectedCandidateId = decision.candidate_id
       }
 
       setBusy('step')
-      await advanceStep(id, snapshot.snapshot_version, candidate?.candidate_id)
+      await advanceStep(id, snapshot.snapshot_version, selectedCandidateId)
       if (candidate) setLastMpcPlan(candidate)
       keepCandidate(null)
       await syncRun(id)
@@ -518,6 +585,8 @@ function App() {
     dispatchModeRef.current = mode
     setDispatchMode(mode)
     keepCandidate(null)
+    keepDecision(null)
+    setDecisionStale(false)
   }
 
   function stepOnce() {
@@ -645,6 +714,14 @@ function App() {
             <p className="playback-status" role="status" aria-live="polite">{playback === 'playing' ? 'Replay advances serially and refreshes the snapshot after each commit.' : playback === 'pausing' ? 'Waiting for the current API request to finish; no next step will start.' : `Paused at interval ${cursor} of ${run.replay_intervals}.`}</p>
             <p className="synthetic-note">All prices and results are synthetic. MPC evaluates 32 known intervals (8 hours), but only the current 15-minute action enters this ledger; the other 31 projected steps are not committed.</p>
             {mpcCandidate && <MpcPlanPreview candidate={mpcCandidate} stale={mpcCandidate.snapshot_version !== run.snapshot_version || mpcCandidate.cursor !== cursor} />}
+            {dispatchMode === 'mpc' && <DecisionAgentPanel
+              decision={decisionState?.result ?? null}
+              decisionRunId={decisionState?.runId ?? null}
+              currentRunId={run.run_id}
+              currentVersion={run.snapshot_version}
+              candidate={mpcCandidate}
+              staleNotice={decisionStale}
+            />}
             {lastMpcPlan && !mpcCandidate && <p className="horizon-receipt">Last MPC projection from interval {lastMpcPlan.cursor}: {brl.format(lastMpcPlan.plan.horizon_economics.net_margin_brl)} over 32 synthetic intervals. Projection only; actual committed results appear below.</p>}
             <p className="reset-note">Reset creates a new persisted run. Earlier runs remain stored in the local API history.</p>
           </section>

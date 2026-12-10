@@ -83,10 +83,12 @@ export interface MpcEconomics {
 
 export interface MpcCandidate {
   candidate_id: string
+  candidate_ids: string[]
   snapshot_version: number
   cursor: number
   virtual_time: string
   input_hash: string
+  candidate_set_hash: string
   profile_version: string
   strategy: 'deterministic-mpc'
   plan: {
@@ -114,6 +116,53 @@ export interface MpcCandidate {
     highs_version: string
     solver_message: string
   }
+}
+
+export type DecisionRecommendedAction = 'BUY' | 'HOLD' | 'SELL'
+export type DecisionReasonCode =
+  | 'PHYSICAL_VALIDATED'
+  | 'SERVICE_PRIORITY'
+  | 'ADJUSTED_MARGIN'
+  | 'LOWER_CYCLING_TIEBREAK'
+  | 'FEWER_MODE_CHANGES_TIEBREAK'
+  | 'SINGLE_CANDIDATE'
+  | 'QUOTE_ONLY'
+  | 'PLAN_ABSENT'
+  | 'STALE_SNAPSHOT'
+  | 'CANDIDATE_SET_INVALID'
+  | 'CANDIDATE_NOT_EMITTED'
+  | 'CANDIDATE_INVALID'
+  | 'ALL_CANDIDATES_INFEASIBLE'
+
+export type DecisionFallbackCode =
+  | 'NONE'
+  | 'PLAN_REQUIRED'
+  | 'STALE_PLAN'
+  | 'INVALID_CANDIDATE_SET'
+  | 'CANDIDATE_NOT_EMITTED'
+  | 'INVALID_PLAN'
+  | 'ALL_CANDIDATES_INFEASIBLE'
+
+export interface DecisionEvidence {
+  evidence_id: string
+  value: boolean | number | string
+}
+
+export interface DecisionAgentResponse {
+  contract_version: 'decision-agent.v1'
+  source: 'LOCAL_DETERMINISTIC_POLICY'
+  snapshot_version: number
+  input_hash: string | null
+  candidate_set_hash: string | null
+  candidate_id: string | null
+  candidate_count: number
+  status: 'OK' | 'DEGRADED' | 'ABSTAIN'
+  decision: 'QUOTE' | 'ABSTAIN'
+  recommended_action: DecisionRecommendedAction | null
+  preview_only: true
+  reason_codes: DecisionReasonCode[]
+  evidence: DecisionEvidence[]
+  fallback_code: DecisionFallbackCode
 }
 
 export interface RunSnapshot {

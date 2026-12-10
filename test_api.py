@@ -11,6 +11,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from api import (
+    _decision_candidate_set_hash,
     _benchmark_action,
     _build_health_capacity_assessment,
     _health_capacity_assessment_input,
@@ -39,6 +40,216 @@ class ApiContractTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["run_id"]
+
+    def post_decision(self, run_id: str, candidate: dict[str, object]):
+        return self.client.post(f"/v1/runs/{run_id}/decision", json={
+            "snapshot_version": candidate["snapshot_version"],
+            "candidate_ids": candidate["candidate_ids"],
+            "input_hash": candidate["input_hash"],
+            "candidate_set_hash": candidate["candidate_set_hash"],
+        })
+
+    def test_decision_quote_is_local_read_only_and_bound_to_the_planner_candidate(self) -> None:
+        run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate = planned.json()
+        self.assertEqual(candidate["candidate_ids"], [candidate["candidate_id"]])
+        self.assertEqual(
+            candidate["candidate_set_hash"],
+            _decision_candidate_set_hash(
+                candidate["snapshot_version"], candidate["input_hash"],
+                candidate["candidate_ids"],
+            ),
+        )
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+
+        with patch("api.urlopen") as external_client:
+            response = self.post_decision(run_id, candidate)
+            repeated = self.post_decision(run_id, candidate)
+            external_client.assert_not_called()
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result, repeated.json())
+        self.assertEqual(result["contract_version"], "decision-agent.v1")
+        self.assertEqual(result["source"], "LOCAL_DETERMINISTIC_POLICY")
+        self.assertEqual(result["status"], "DEGRADED")
+        self.assertEqual(result["decision"], "QUOTE")
+        self.assertTrue(result["preview_only"])
+        self.assertEqual(result["snapshot_version"], candidate["snapshot_version"])
+        self.assertEqual(result["input_hash"], candidate["input_hash"])
+        self.assertEqual(result["candidate_set_hash"], candidate["candidate_set_hash"])
+        self.assertIn(result["candidate_id"], candidate["candidate_ids"])
+        self.assertEqual(result["candidate_count"], 1)
+        self.assertEqual(result["recommended_action"], "BUY")
+        self.assertIn("PHYSICAL_VALIDATED", result["reason_codes"])
+        self.assertIn("SERVICE_PRIORITY", result["reason_codes"])
+        self.assertIn("ADJUSTED_MARGIN", result["reason_codes"])
+        self.assertIn("QUOTE_ONLY", result["reason_codes"])
+        evidence_ids = {item["evidence_id"] for item in result["evidence"]}
+        self.assertIn("decision.snapshot.version", evidence_ids)
+        evidence = {item["evidence_id"]: item["value"] for item in result["evidence"]}
+        self.assertEqual(evidence["decision.snapshot.version"], candidate["snapshot_version"])
+        self.assertIn(f"decision.candidate.{candidate['candidate_id']}.physical", evidence_ids)
+        self.assertIn(f"decision.candidate.{candidate['candidate_id']}.margin_brl", evidence_ids)
+        self.assertTrue(all(item.startswith("decision.") for item in evidence_ids))
+        self.assertNotIn("provider", result)
+        self.assertNotIn("model", result)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+        connection = sqlite3.connect(self.db_path)
+        try:
+            status = connection.execute(
+                "SELECT status FROM candidates WHERE candidate_id = ?",
+                (candidate["candidate_id"],),
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(status, "valid")
+
+    def test_decision_abstains_for_stale_unemitted_or_unbound_candidate_sets(self) -> None:
+        run_id = self.create_run()
+        other_run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate = planned.json()
+
+        bad_set = dict(candidate)
+        bad_set["candidate_set_hash"] = "0" * 64
+        rejected_hash = self.post_decision(run_id, bad_set).json()
+        self.assertEqual(rejected_hash["status"], "ABSTAIN")
+        self.assertEqual(rejected_hash["fallback_code"], "INVALID_CANDIDATE_SET")
+        self.assertIsNone(rejected_hash["candidate_id"])
+
+        other_run = self.post_decision(other_run_id, candidate).json()
+        self.assertEqual(other_run["status"], "ABSTAIN")
+        self.assertEqual(other_run["fallback_code"], "CANDIDATE_NOT_EMITTED")
+        self.assertIsNone(other_run["candidate_id"])
+
+        event = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "pack.availability_changed",
+            "expected_version": 0,
+            "idempotency_key": "decision-stale-event",
+            "pack_id": "C",
+            "available": False,
+        })
+        self.assertEqual(event.status_code, 200, event.text)
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        stale = self.post_decision(run_id, candidate).json()
+        self.assertEqual(stale["status"], "ABSTAIN")
+        self.assertEqual(stale["fallback_code"], "STALE_PLAN")
+        self.assertEqual(stale["reason_codes"], ["STALE_SNAPSHOT"])
+        self.assertEqual(stale["snapshot_version"], 1)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+        invalid_request = self.client.post(f"/v1/runs/{run_id}/decision", json={
+            "snapshot_version": 1,
+            "candidate_ids": candidate["candidate_ids"],
+            "input_hash": candidate["input_hash"],
+            "candidate_set_hash": candidate["candidate_set_hash"],
+            "export_kw": 99,
+        })
+        self.assertEqual(invalid_request.status_code, 422)
+
+    def test_decision_rejects_candidates_combined_from_separate_plan_emissions(self) -> None:
+        run_id = self.create_run()
+        first_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        second_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(first_response.status_code, 201, first_response.text)
+        self.assertEqual(second_response.status_code, 201, second_response.text)
+        first = first_response.json()
+        second = second_response.json()
+        self.assertNotEqual(first["candidate_id"], second["candidate_id"])
+
+        combined = dict(first)
+        combined["candidate_ids"] = [first["candidate_id"], second["candidate_id"]]
+        combined["candidate_set_hash"] = _decision_candidate_set_hash(
+            combined["snapshot_version"], combined["input_hash"],
+            combined["candidate_ids"],
+        )
+        result = self.post_decision(run_id, combined).json()
+
+        self.assertEqual(result["status"], "ABSTAIN")
+        self.assertEqual(result["fallback_code"], "INVALID_CANDIDATE_SET")
+        self.assertEqual(result["reason_codes"], ["CANDIDATE_SET_INVALID"])
+        self.assertIsNone(result["candidate_id"])
+        self.assertIsNone(result["recommended_action"])
+
+    def test_decision_falls_back_when_stored_candidate_fails_validation(self) -> None:
+        run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate = planned.json()
+        tampered = dict(candidate["plan"])
+        tampered["action"] = dict(tampered["action"])
+        tampered["action"]["export_kw"] = 99.0
+        connection = sqlite3.connect(self.db_path)
+        try:
+            connection.execute(
+                "UPDATE candidates SET candidate_json = ? WHERE candidate_id = ?",
+                (json.dumps(tampered), candidate["candidate_id"]),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        result = self.post_decision(run_id, candidate).json()
+        self.assertEqual(result["status"], "ABSTAIN")
+        self.assertEqual(result["fallback_code"], "INVALID_PLAN")
+        self.assertEqual(result["reason_codes"], ["CANDIDATE_INVALID"])
+        self.assertIsNone(result["candidate_id"])
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+
+    def test_decision_abstains_without_export_approval_when_service_is_infeasible(self) -> None:
+        run_id = self.create_run()
+        event = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "pack.availability_changed",
+            "expected_version": 0,
+            "idempotency_key": "decision-unavailable-reserved-pack",
+            "pack_id": "A",
+            "available": False,
+        })
+        self.assertEqual(event.status_code, 200, event.text)
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+
+        result = self.post_decision(run_id, planned.json()).json()
+        self.assertEqual(result["status"], "ABSTAIN")
+        self.assertEqual(result["fallback_code"], "ALL_CANDIDATES_INFEASIBLE")
+        self.assertEqual(result["reason_codes"], ["ALL_CANDIDATES_INFEASIBLE"])
+        self.assertIsNone(result["candidate_id"])
+        evidence = {item["evidence_id"]: item["value"] for item in result["evidence"]}
+        self.assertFalse(evidence[f"decision.candidate.{planned.json()['candidate_id']}.service"])
+        self.assertFalse(evidence[
+            f"decision.candidate.{planned.json()['candidate_id']}.reservation.swap-a.assigned_pack_eligible"
+        ])
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_decision_abstains_when_first_action_service_preview_is_infeasible(self) -> None:
+        run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate = planned.json()
+
+        with patch("api._preview_mpc_action", return_value=SimpleNamespace(service_feasible=False)):
+            result = self.post_decision(run_id, candidate).json()
+
+        self.assertEqual(result["status"], "ABSTAIN")
+        self.assertEqual(result["fallback_code"], "ALL_CANDIDATES_INFEASIBLE")
+        self.assertEqual(result["reason_codes"], ["ALL_CANDIDATES_INFEASIBLE"])
+        self.assertIsNone(result["candidate_id"])
+        self.assertIsNone(result["recommended_action"])
+        evidence = {item["evidence_id"]: item["value"] for item in result["evidence"]}
+        self.assertFalse(evidence[f"decision.candidate.{candidate['candidate_id']}.service"])
+        self.assertFalse(evidence[
+            f"decision.candidate.{candidate['candidate_id']}.first_action_service"
+        ])
 
     def test_health_scenario_and_run_contract(self) -> None:
         self.assertEqual(self.client.get("/healthz").json(), {"status": "ok"})

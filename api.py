@@ -168,6 +168,42 @@ HEALTH_CAPACITY_RECOMMENDATION_RISK = {
     "KEEP_QUARANTINED": "PACK_QUARANTINED",
     "REDUCE_EXPORT_TO_ZERO": "NO_EXPORT_HEADROOM",
 }
+DECISION_AGENT_VERSION = "decision-agent.v1"
+DECISION_AGENT_SOURCE = "LOCAL_DETERMINISTIC_POLICY"
+DECISION_CANDIDATE_SET_VERSION = "decision-candidate-set.v1"
+DecisionCandidateId = Annotated[
+    StrictStr,
+    StringConstraints(
+        min_length=36, max_length=36,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    ),
+]
+Sha256Digest = Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+DecisionAction = Literal["BUY", "HOLD", "SELL"]
+DecisionReasonCode = Literal[
+    "PHYSICAL_VALIDATED",
+    "SERVICE_PRIORITY",
+    "ADJUSTED_MARGIN",
+    "LOWER_CYCLING_TIEBREAK",
+    "FEWER_MODE_CHANGES_TIEBREAK",
+    "SINGLE_CANDIDATE",
+    "QUOTE_ONLY",
+    "PLAN_ABSENT",
+    "STALE_SNAPSHOT",
+    "CANDIDATE_SET_INVALID",
+    "CANDIDATE_NOT_EMITTED",
+    "CANDIDATE_INVALID",
+    "ALL_CANDIDATES_INFEASIBLE",
+]
+DecisionFallbackCode = Literal[
+    "NONE",
+    "PLAN_REQUIRED",
+    "STALE_PLAN",
+    "INVALID_CANDIDATE_SET",
+    "CANDIDATE_NOT_EMITTED",
+    "INVALID_PLAN",
+    "ALL_CANDIDATES_INFEASIBLE",
+]
 _MARKET_SUMMARY_FORBIDDEN = re.compile(
     r"\d|R\$|\b(?:BRL|USD|EUR|reais?|dollars?|euros?|kW|kWh|MW|MWh|watts?|kilowatts?|megawatts?|"
     r"zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|"
@@ -335,6 +371,81 @@ class HealthCapacityAssessmentResponse(StrictRequest):
         }
         if not expected_risks.issubset(self.risk_codes):
             raise ValueError("recommendations must be supported by a risk code")
+        return self
+
+
+class DecisionRequest(StrictRequest):
+    snapshot_version: ExpectedVersion
+    candidate_ids: list[DecisionCandidateId] = Field(default_factory=list, max_length=3)
+    input_hash: Sha256Digest | None = None
+    candidate_set_hash: Sha256Digest | None = None
+
+    @model_validator(mode="after")
+    def validate_candidate_set(self):
+        if len(set(self.candidate_ids)) != len(self.candidate_ids):
+            raise ValueError("candidate IDs must be unique")
+        if self.candidate_ids and (self.input_hash is None or self.candidate_set_hash is None):
+            raise ValueError("candidate sets require an input hash and candidate-set hash")
+        if not self.candidate_ids and (self.input_hash is not None or self.candidate_set_hash is not None):
+            raise ValueError("empty candidate sets cannot claim plan hashes")
+        return self
+
+
+class DecisionEvidence(StrictRequest):
+    evidence_id: Annotated[StrictStr, StringConstraints(min_length=1, max_length=192)]
+    value: StrictBool | StrictInt | StrictFloat | StrictStr
+
+    @model_validator(mode="after")
+    def validate_finite_value(self):
+        if isinstance(self.value, float) and not math.isfinite(self.value):
+            raise ValueError("decision evidence values must be finite")
+        return self
+
+
+class DecisionAgentResponse(StrictRequest):
+    contract_version: Literal["decision-agent.v1"]
+    source: Literal["LOCAL_DETERMINISTIC_POLICY"]
+    snapshot_version: ExpectedVersion
+    input_hash: Sha256Digest | None
+    candidate_set_hash: Sha256Digest | None
+    candidate_id: DecisionCandidateId | None
+    candidate_count: StrictInt = Field(ge=0, le=3)
+    status: Literal["OK", "DEGRADED", "ABSTAIN"]
+    decision: Literal["QUOTE", "ABSTAIN"]
+    recommended_action: DecisionAction | None
+    preview_only: Literal[True]
+    reason_codes: list[DecisionReasonCode] = Field(min_length=1, max_length=8)
+    evidence: list[DecisionEvidence] = Field(max_length=192)
+    fallback_code: DecisionFallbackCode
+
+    @model_validator(mode="after")
+    def validate_decision(self):
+        evidence_ids = [item.evidence_id for item in self.evidence]
+        if len(set(evidence_ids)) != len(evidence_ids):
+            raise ValueError("decision evidence IDs must be unique")
+        if len(set(self.reason_codes)) != len(self.reason_codes):
+            raise ValueError("decision reason codes must be unique")
+        if self.status in {"OK", "DEGRADED"}:
+            if (self.decision != "QUOTE" or self.candidate_id is None
+                    or self.input_hash is None or self.candidate_set_hash is None
+                    or self.recommended_action is None or self.fallback_code != "NONE"
+                    or self.candidate_count < 1 or not evidence_ids):
+                raise ValueError("selected decisions must be a bound, evidence-backed quote")
+            evidence_by_id = {item.evidence_id: item.value for item in self.evidence}
+            if evidence_by_id.get("decision.snapshot.version") != self.snapshot_version:
+                raise ValueError("selected decisions must cite the current snapshot version")
+            candidate_prefix = f"decision.candidate.{self.candidate_id}."
+            margin = evidence_by_id.get(f"{candidate_prefix}margin_brl")
+            if (evidence_by_id.get(f"{candidate_prefix}physical") is not True
+                    or evidence_by_id.get(f"{candidate_prefix}action") != self.recommended_action
+                    or isinstance(margin, bool) or not isinstance(margin, (int, float))):
+                raise ValueError("selected decisions must cite physical, action, and margin evidence")
+            expected_status = "DEGRADED" if margin < -1e-9 else "OK"
+            if self.status != expected_status:
+                raise ValueError("decision status must match adjusted first-step margin evidence")
+        elif (self.decision != "ABSTAIN" or self.candidate_id is not None
+              or self.recommended_action is not None or self.fallback_code == "NONE"):
+            raise ValueError("abstentions must identify a fallback and select no candidate")
         return self
 
 
@@ -1070,6 +1181,78 @@ def _candidate_from_json(value: object) -> MPCPlan:
         )
     except (KeyError, TypeError, ValueError) as error:
         raise InvalidPlan("stored candidate is malformed") from error
+
+
+def _decision_candidate_set_hash(
+    snapshot_version: int, digest: str, candidate_ids: list[str],
+) -> str:
+    payload = {
+        "contract_version": DECISION_CANDIDATE_SET_VERSION,
+        "snapshot_version": snapshot_version,
+        "input_hash": digest,
+        "candidate_ids": sorted(candidate_ids),
+    }
+    return hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def _decision_action(plan: MPCPlan) -> DecisionAction:
+    if plan.action.import_kw > 1e-9:
+        return "BUY"
+    if plan.action.export_kw > 1e-9:
+        return "SELL"
+    return "HOLD"
+
+
+def _decision_mode_changes(state: dict[str, object], plan: MPCPlan) -> int:
+    previous_modes: dict[str, str] = {}
+    previous_site_mode = "HOLD"
+    ledger = state.get("ledger")
+    if isinstance(ledger, list) and ledger and isinstance(ledger[-1], dict):
+        previous = ledger[-1]
+        for allocation in previous.get("charge_allocations", []):
+            if isinstance(allocation, dict) and isinstance(allocation.get("pack_id"), str):
+                previous_modes[allocation["pack_id"]] = "BUY"
+        for allocation in previous.get("allocations", []):
+            if isinstance(allocation, dict) and isinstance(allocation.get("pack_id"), str):
+                previous_modes[allocation["pack_id"]] = "SELL"
+        previous_site_mode = {
+            "charge": "BUY", "export": "SELL", "hold": "HOLD",
+        }.get(str(previous.get("mode")), "HOLD")
+
+    changes = sum(
+        1 for item in plan.action.packs
+        if ("BUY" if item.charge_kw > 1e-9 else
+            "SELL" if item.discharge_kw > 1e-9 else "HOLD")
+        != previous_modes.get(item.pack_id, "HOLD")
+    )
+    return changes + int(_decision_action(plan) != previous_site_mode)
+
+
+def _decision_abstain(
+    snapshot_version: int,
+    fallback_code: DecisionFallbackCode,
+    reason_code: DecisionReasonCode,
+    *,
+    input_digest: str | None = None,
+    evidence: list[dict[str, object]] | None = None,
+    candidate_count: int = 0,
+) -> dict[str, object]:
+    return DecisionAgentResponse(
+        contract_version=DECISION_AGENT_VERSION,
+        source=DECISION_AGENT_SOURCE,
+        snapshot_version=snapshot_version,
+        input_hash=input_digest,
+        candidate_set_hash=None,
+        candidate_id=None,
+        candidate_count=candidate_count,
+        status="ABSTAIN",
+        decision="ABSTAIN",
+        recommended_action=None,
+        preview_only=True,
+        reason_codes=[reason_code],
+        evidence=[DecisionEvidence.model_validate(item) for item in (evidence or [])],
+        fallback_code=fallback_code,
+    ).model_dump()
 
 
 def _preview_mpc_action(simulation: Simulation, action: StepAction) -> Preview:
@@ -1979,14 +2162,339 @@ def create_app(db_path: Path | None = None,
             })
         return JSONResponse(status_code=201, content={
             "candidate_id": candidate_id,
+            "candidate_ids": [candidate_id],
             "snapshot_version": version,
             "cursor": cursor,
             "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
             "input_hash": input_digest,
+            "candidate_set_hash": _decision_candidate_set_hash(
+                version, input_digest, [candidate_id],
+            ),
             "profile_version": APPENDIX_A_MPC_PROFILE.version,
             "strategy": MPC_STRATEGY,
             "plan": plan_data,
         })
+
+    @app.post("/v1/runs/{run_id}/decision")
+    def decide_run(run_id: uuid.UUID, body: DecisionRequest):
+        run_key = str(run_id)
+        with store.connection() as connection:
+            row = _row_or_404(connection, run_key)
+            state = json.loads(row["state_json"])
+            current_version = int(row["snapshot_version"])
+            cursor = state.get("cursor")
+            if cursor is None:
+                cursor = len(state.get("ledger", []))
+
+            current_digest: str | None = None
+            simulation: Simulation | None = None
+            data: MPCInput | None = None
+            try:
+                simulation = _simulation_from_state(state, current_version, cursor)
+                data = _mpc_input(
+                    simulation, current_version, APPENDIX_A_MPC_PROFILE, cursor,
+                )
+                current_digest = input_hash(data)
+            except (KeyError, TypeError, ValueError, IndexError):
+                if body.candidate_ids:
+                    return _decision_abstain(
+                        current_version, "INVALID_PLAN", "CANDIDATE_INVALID",
+                        evidence=[{
+                            "evidence_id": "decision.snapshot.version",
+                            "value": current_version,
+                        }],
+                        candidate_count=len(body.candidate_ids),
+                    )
+
+            snapshot_evidence = [{
+                "evidence_id": "decision.snapshot.version",
+                "value": current_version,
+            }]
+            if body.snapshot_version != current_version:
+                return _decision_abstain(
+                    current_version, "STALE_PLAN", "STALE_SNAPSHOT",
+                    input_digest=current_digest, evidence=snapshot_evidence,
+                    candidate_count=len(body.candidate_ids),
+                )
+            if not body.candidate_ids:
+                return _decision_abstain(
+                    current_version, "PLAN_REQUIRED", "PLAN_ABSENT",
+                    input_digest=current_digest, evidence=snapshot_evidence,
+                )
+            # The current planner emits each candidate as its own singleton set.
+            # Do not let callers combine IDs from separate plan responses.
+            if len(body.candidate_ids) != 1:
+                return _decision_abstain(
+                    current_version, "INVALID_CANDIDATE_SET", "CANDIDATE_SET_INVALID",
+                    input_digest=current_digest, evidence=snapshot_evidence,
+                    candidate_count=len(body.candidate_ids),
+                )
+            if (data is None or simulation is None or current_digest is None
+                    or body.input_hash != current_digest):
+                return _decision_abstain(
+                    current_version, "STALE_PLAN", "STALE_SNAPSHOT",
+                    input_digest=current_digest, evidence=snapshot_evidence,
+                    candidate_count=len(body.candidate_ids),
+                )
+
+            expected_set_hash = _decision_candidate_set_hash(
+                body.snapshot_version, body.input_hash, body.candidate_ids,
+            )
+            if body.candidate_set_hash != expected_set_hash:
+                return _decision_abstain(
+                    current_version, "INVALID_CANDIDATE_SET", "CANDIDATE_SET_INVALID",
+                    input_digest=current_digest, evidence=snapshot_evidence,
+                    candidate_count=len(body.candidate_ids),
+                )
+
+            candidate_rows = []
+            for candidate_id in body.candidate_ids:
+                candidate_row = connection.execute(
+                    "SELECT * FROM candidates WHERE candidate_id = ? AND run_id = ?",
+                    (candidate_id, run_key),
+                ).fetchone()
+                if candidate_row is None:
+                    return _decision_abstain(
+                        current_version, "CANDIDATE_NOT_EMITTED", "CANDIDATE_NOT_EMITTED",
+                        input_digest=current_digest, evidence=snapshot_evidence,
+                        candidate_count=len(body.candidate_ids),
+                    )
+                if (candidate_row["snapshot_version"] != current_version
+                        or candidate_row["input_hash"] != current_digest
+                        or candidate_row["profile_version"] != APPENDIX_A_MPC_PROFILE.version
+                        or candidate_row["status"] != "valid"):
+                    return _decision_abstain(
+                        current_version, "STALE_PLAN", "STALE_SNAPSHOT",
+                        input_digest=current_digest, evidence=snapshot_evidence,
+                        candidate_count=len(body.candidate_ids),
+                    )
+                candidate_rows.append(candidate_row)
+
+            scored_candidates: list[dict[str, object]] = []
+            pack_by_id = {pack.id: pack for pack in data.packs}
+            reservation_by_id = {
+                item.id: item for item in simulation.reservations
+            }
+            try:
+                for candidate_row in candidate_rows:
+                    plan = _candidate_from_json(json.loads(candidate_row["candidate_json"]))
+                    validate_plan(data, plan)
+                    preview = _preview_mpc_action(simulation, plan.action)
+                    reservations = sorted(
+                        plan.reservations,
+                        key=lambda item: (item.due_step, item.reservation_id),
+                    )
+                    reservation_eligibility: dict[str, bool] = {}
+                    for item in reservations:
+                        current_reservation = reservation_by_id.get(item.reservation_id)
+                        assigned_pack = (
+                            simulation.packs.get(current_reservation.pack_id)
+                            if current_reservation is not None
+                            and current_reservation.pack_id is not None else None
+                        )
+                        reservation_eligibility[item.reservation_id] = bool(
+                            current_reservation is not None and assigned_pack is not None
+                            and assigned_pack.available and not assigned_pack.quarantined
+                            and assigned_pack.family == current_reservation.family
+                        )
+                    service_by_reservation = {
+                        item.reservation_id: (
+                            reservation_eligibility[item.reservation_id] and item.feasible
+                        )
+                        for item in reservations
+                    }
+                    service_profile = tuple(
+                        (int(service_by_reservation[item.reservation_id]),
+                         -round(item.shortfall_kwh, 9))
+                        for item in reservations
+                    ) + ((int(preview.service_feasible), 0.0),)
+                    cycling_kwh = sum(
+                        item.charge_kw * simulation.step_hours * pack_by_id[item.pack_id].eta_charge
+                        + item.discharge_kw * simulation.step_hours
+                        / pack_by_id[item.pack_id].eta_discharge
+                        for item in plan.action.packs
+                    )
+                    scored_candidates.append({
+                        "candidate_id": candidate_row["candidate_id"],
+                        "plan": plan,
+                        "action": _decision_action(plan),
+                        "service_profile": service_profile,
+                        "service_feasible": (
+                            all(service_by_reservation.values())
+                            and preview.service_feasible
+                        ),
+                        "preview_service_feasible": preview.service_feasible,
+                        "margin": plan.action_economics.net_margin_brl,
+                        "cycling_kwh": cycling_kwh,
+                        "mode_changes": _decision_mode_changes(state, plan),
+                        "reservations": reservations,
+                        "reservation_eligibility": reservation_eligibility,
+                    })
+            except (InvalidPlan, StalePlan, InvalidPreview, ValueError,
+                    TypeError, KeyError, json.JSONDecodeError):
+                return _decision_abstain(
+                    current_version, "INVALID_PLAN", "CANDIDATE_INVALID",
+                    input_digest=current_digest, evidence=snapshot_evidence,
+                    candidate_count=len(body.candidate_ids),
+                )
+
+            evidence_by_id: dict[str, dict[str, object]] = {
+                "decision.snapshot.version": snapshot_evidence[0],
+            }
+            allowed_evidence_ids = {"decision.snapshot.version"}
+            for item in scored_candidates:
+                candidate_id = str(item["candidate_id"])
+                plan = item["plan"]
+                assert isinstance(plan, MPCPlan)
+                facts: list[tuple[str, object]] = [
+                    ("action", item["action"]),
+                    ("physical", True),
+                    ("service", item["service_feasible"]),
+                    ("first_action_service", item["preview_service_feasible"]),
+                    ("margin_brl", item["margin"]),
+                    ("cycling_dc_kwh", item["cycling_kwh"]),
+                    ("mode_changes", item["mode_changes"]),
+                ]
+                for suffix, value in facts:
+                    evidence_id = f"decision.candidate.{candidate_id}.{suffix}"
+                    allowed_evidence_ids.add(evidence_id)
+                    evidence_by_id[evidence_id] = {
+                        "evidence_id": evidence_id,
+                        "value": value,
+                    }
+                for reservation in item["reservations"]:
+                    reservation_id = reservation.reservation_id
+                    for suffix, value in (
+                        ("reachable_by_deadline", reservation.feasible),
+                        ("assigned_pack_eligible", item["reservation_eligibility"][reservation_id]),
+                        ("shortfall_kwh", reservation.shortfall_kwh),
+                    ):
+                        evidence_id = (
+                            f"decision.candidate.{candidate_id}.reservation."
+                            f"{reservation_id}.{suffix}"
+                        )
+                        allowed_evidence_ids.add(evidence_id)
+                        evidence_by_id[evidence_id] = {
+                            "evidence_id": evidence_id,
+                            "value": value,
+                        }
+
+            evidence = list(evidence_by_id.values())
+            if not any(bool(item["service_feasible"]) for item in scored_candidates):
+                response = DecisionAgentResponse(
+                    contract_version=DECISION_AGENT_VERSION,
+                    source=DECISION_AGENT_SOURCE,
+                    snapshot_version=current_version,
+                    input_hash=current_digest,
+                    candidate_set_hash=expected_set_hash,
+                    candidate_id=None,
+                    candidate_count=len(scored_candidates),
+                    status="ABSTAIN",
+                    decision="ABSTAIN",
+                    recommended_action=None,
+                    preview_only=True,
+                    reason_codes=["ALL_CANDIDATES_INFEASIBLE"],
+                    evidence=[DecisionEvidence.model_validate(item) for item in evidence],
+                    fallback_code="ALL_CANDIDATES_INFEASIBLE",
+                )
+            else:
+                best_quality = max(
+                    (
+                        item["service_profile"],
+                        round(float(item["margin"]), 12),
+                        -round(float(item["cycling_kwh"]), 12),
+                        -int(item["mode_changes"]),
+                    )
+                    for item in scored_candidates
+                )
+                selected = min(
+                    (
+                        item for item in scored_candidates
+                        if (
+                            item["service_profile"],
+                            round(float(item["margin"]), 12),
+                            -round(float(item["cycling_kwh"]), 12),
+                            -int(item["mode_changes"]),
+                        ) == best_quality
+                    ),
+                    key=lambda item: str(item["candidate_id"]),
+                )
+                reasons: list[DecisionReasonCode] = [
+                    "PHYSICAL_VALIDATED", "SERVICE_PRIORITY", "ADJUSTED_MARGIN",
+                ]
+                if len(scored_candidates) == 1:
+                    reasons.append("SINGLE_CANDIDATE")
+                else:
+                    equal_service_and_margin = [
+                        item for item in scored_candidates
+                        if (item["service_profile"], round(float(item["margin"]), 12))
+                        == (selected["service_profile"], round(float(selected["margin"]), 12))
+                    ]
+                    if len(equal_service_and_margin) > 1:
+                        if any(
+                            round(float(item["cycling_kwh"]), 12)
+                            != round(float(selected["cycling_kwh"]), 12)
+                            for item in equal_service_and_margin
+                        ):
+                            reasons.append("LOWER_CYCLING_TIEBREAK")
+                        elif any(
+                            item["mode_changes"] != selected["mode_changes"]
+                            for item in equal_service_and_margin
+                        ):
+                            reasons.append("FEWER_MODE_CHANGES_TIEBREAK")
+                reasons.append("QUOTE_ONLY")
+                response = DecisionAgentResponse(
+                    contract_version=DECISION_AGENT_VERSION,
+                    source=DECISION_AGENT_SOURCE,
+                    snapshot_version=current_version,
+                    input_hash=current_digest,
+                    candidate_set_hash=expected_set_hash,
+                    candidate_id=str(selected["candidate_id"]),
+                    candidate_count=len(scored_candidates),
+                    status="DEGRADED" if float(selected["margin"]) < -1e-9 else "OK",
+                    decision="QUOTE",
+                    recommended_action=selected["action"],
+                    preview_only=True,
+                    reason_codes=reasons,
+                    evidence=[DecisionEvidence.model_validate(item) for item in evidence],
+                    fallback_code="NONE",
+                )
+
+            if not {item.evidence_id for item in response.evidence}.issubset(allowed_evidence_ids):
+                return _decision_abstain(
+                    current_version, "INVALID_PLAN", "CANDIDATE_INVALID",
+                    input_digest=current_digest, evidence=snapshot_evidence,
+                    candidate_count=len(body.candidate_ids),
+                )
+
+        with store.connection() as connection:
+            latest_row = _row_or_404(connection, run_key)
+            latest_version = int(latest_row["snapshot_version"])
+            latest_state = json.loads(latest_row["state_json"])
+            latest_cursor = latest_state.get("cursor")
+            if latest_cursor is None:
+                latest_cursor = len(latest_state.get("ledger", []))
+            try:
+                latest_simulation = _simulation_from_state(
+                    latest_state, latest_version, latest_cursor,
+                )
+                latest_data = _mpc_input(
+                    latest_simulation, latest_version, APPENDIX_A_MPC_PROFILE, latest_cursor,
+                )
+                latest_digest = input_hash(latest_data)
+            except (KeyError, TypeError, ValueError, IndexError):
+                latest_digest = None
+        if latest_version != current_version or latest_digest != current_digest:
+            return _decision_abstain(
+                latest_version, "STALE_PLAN", "STALE_SNAPSHOT",
+                input_digest=latest_digest,
+                evidence=[{
+                    "evidence_id": "decision.snapshot.version",
+                    "value": latest_version,
+                }],
+                candidate_count=len(body.candidate_ids),
+            )
+        return response.model_dump()
 
     @app.post("/v1/runs/{run_id}/events")
     def post_event(run_id: uuid.UUID, body: EventRequest):

@@ -7,7 +7,7 @@
     "dev": "vite --host 127.0.0.1 --port 5173 --strictPort",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "test": "node --test src/MarketAssessmentPanel.test.mjs src/ServiceAssessmentPanel.test.mjs src/HealthCapacityAssessmentPanel.test.mjs",
+    "test": "node --test src/MarketAssessmentPanel.test.mjs src/ServiceAssessmentPanel.test.mjs src/HealthCapacityAssessmentPanel.test.mjs src/DecisionAgentPanel.test.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

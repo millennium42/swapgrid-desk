@@ -1,4 +1,4 @@
-import type { MpcCandidate, PolicyBenchmark, Scenario, RunSnapshot, TraceEvent, Report, MarketAssessment, ServiceAssessment, HealthCapacityAssessment } from './types'
+import type { DecisionAgentResponse, MpcCandidate, PolicyBenchmark, Scenario, RunSnapshot, TraceEvent, Report, MarketAssessment, ServiceAssessment, HealthCapacityAssessment } from './types'
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
 
@@ -141,6 +141,21 @@ export function planMpc(runId: string) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({}),
+  })
+}
+
+export function requestDecision(runId: string, snapshotVersion: number, candidate?: MpcCandidate) {
+  return request<DecisionAgentResponse>(`/v1/runs/${encodeURIComponent(runId)}/decision`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      snapshot_version: snapshotVersion,
+      ...(candidate ? {
+        candidate_ids: candidate.candidate_ids,
+        input_hash: candidate.input_hash,
+        candidate_set_hash: candidate.candidate_set_hash,
+      } : {}),
+    }),
   })
 }
 
