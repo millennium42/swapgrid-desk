@@ -1,6 +1,6 @@
 # Avanço 10 — ciclo sintético de swap
 
-**Data:** 2026-12-09  
+**Data:** 2026-12-09
 **Escopo:** troca sintética local, ledger de serviço separado do ledger de energia, persistência SQLite e Control Room.
 
 ## Evidência automatizada
