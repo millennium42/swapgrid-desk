@@ -167,7 +167,7 @@ class MarketAssessment(StrictRequest):
 
 
 MarketUnavailableReason = Literal[
-    "secret_missing", "provider_unavailable", "invalid_response", "snapshot_changed", "no_market_data"
+    "provider_disabled", "secret_missing", "provider_unavailable", "invalid_response", "snapshot_changed", "no_market_data"
 ]
 
 
@@ -196,6 +196,8 @@ class MarketProviderError(Exception):
 
 
 def _groq_market_completion(payload: dict[str, object], schema: dict[str, object]) -> str:
+    if os.environ.get("GROQ_ADVISOR_ENABLED", "").strip().lower() != "true":
+        raise MarketProviderError("provider_disabled")
     api_key = os.environ.get("GROQ_API_KEY")
     if not api_key:
         raise MarketProviderError("secret_missing")

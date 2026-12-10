@@ -20,6 +20,7 @@ export function MarketAssessmentPanel({ assessment, currentVersion, onRequest, b
       h('p', { className: 'panel-eyebrow' }, 'MARKET SPECIALIST'),
       h('h2', { id: 'market-advisor-title' }, 'Market assessment'),
       h('p', { className: 'market-advisor-copy' }, 'Read-only view of the current synthetic tariffs. It cannot plan or commit dispatch.'),
+      h('p', { className: 'market-advisor-copy' }, 'Provider calls are disabled by default. After API opt-in, this click sends only current synthetic tariff facts with snapshot and evidence metadata; it may use quota or incur charges depending on the provider account tier.'),
     ),
     h('button', {
       className: 'button button-secondary',

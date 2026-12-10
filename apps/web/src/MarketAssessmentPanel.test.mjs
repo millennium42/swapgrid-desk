@@ -59,3 +59,9 @@ test('does not show a live result for a previous snapshot', () => {
   assert.match(html, /run changed after this request/i)
   assert.doesNotMatch(html, /market\.current_gross_spread/)
 })
+
+test('warns that provider calls need opt-in and may incur charges', () => {
+  const html = render(null)
+  assert.match(html, /disabled by default/i)
+  assert.match(html, /may use quota or incur charges/i)
+})

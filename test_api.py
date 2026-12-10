@@ -857,7 +857,8 @@ class ApiContractTest(unittest.TestCase):
 
     def test_market_assessment_without_secret_is_unavailable(self) -> None:
         run_id = self.create_run()
-        with patch.dict("os.environ", {"GROQ_API_KEY": ""}):
+        settings = {"GROQ_API_KEY": "", "GROQ_ADVISOR_ENABLED": "true"}
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
             client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
             with client:
                 response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
@@ -866,6 +867,20 @@ class ApiContractTest(unittest.TestCase):
                          (200, "UNAVAILABLE", "ABSTAIN"))
         self.assertEqual(result["unavailable_reason"], "secret_missing")
         self.assertNotIn("GROQ_API_KEY", response.text)
+
+    def test_market_assessment_requires_explicit_opt_in_before_network(self) -> None:
+        run_id = self.create_run()
+        settings = {"GROQ_API_KEY": "dummy-test-key"}
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with patch("api.urlopen") as provider_client:
+                client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+                with client:
+                    response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+                provider_client.assert_not_called()
+        result = response.json()
+        self.assertEqual((response.status_code, result["availability"], result["status"]),
+                         (200, "UNAVAILABLE", "ABSTAIN"))
+        self.assertEqual(result["unavailable_reason"], "provider_disabled")
 
 
 if __name__ == "__main__":
