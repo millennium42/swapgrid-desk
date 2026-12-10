@@ -87,6 +87,14 @@ export function EvaluationRoundPanel({
             {assessmentSource(role.brief.assessment)} · {role.brief.assessment.contract_version} · {role.brief.assessment.status}
           </p>
           <p>{assessmentDescription(role.brief.assessment)}</p>
+          {role.brief.routing && <small className="evaluation-routing-receipt">
+            {role.brief.routing.provider && role.brief.routing.model
+              ? `${role.brief.routing.provider} · ${role.brief.routing.model}`
+              : 'No provider used'}
+            {' · '}{role.brief.routing.latency_ms} ms
+            {' · '}{role.brief.routing.usage.input_tokens ?? '—'} / {role.brief.routing.usage.output_tokens ?? '—'} tokens ({role.brief.routing.usage.basis})
+            {' · '}{role.brief.routing.budget.attempts_used}/{role.brief.routing.budget.max_http_attempts} attempts
+          </small>}
           <small>{role.brief.assessment.evidence_ids.length} allowlisted evidence references</small>
         </> : role.failure_code
           ? <p className="evaluation-role-failure">Will retry this role · {role.failure_code}</p>

@@ -3,16 +3,23 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from io import BytesIO
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
+import time
 from urllib.error import HTTPError
 from urllib.request import Request
 import unittest
 
 from provider_routing import (
+    AttemptReservation,
+    MAX_REQUEST_BYTES,
+    PlanToolOrAnswerRequest,
+    RoutingBudget,
     MAX_PROVIDER_ATTEMPTS,
     PROVIDER_MODELS,
     ProviderRouter,
     ProviderRoutingError,
+    _provider_transport,
     has_deterministic_fallback,
     parse_model_route,
 )
@@ -117,6 +124,174 @@ class ProviderRoutingTests(unittest.TestCase):
             with self.subTest(route=route), self.assertRaises(ProviderRoutingError):
                 parse_model_route(route)
         self.assertEqual(MAX_PROVIDER_ATTEMPTS, len(PROVIDER_MODELS))
+
+    def test_shared_routing_budget_caps_eight_http_attempts_across_roles(self) -> None:
+        attempts: list[tuple[str, str]] = []
+        transport = FakeTransport(*[
+            http_error("https://provider.invalid/", 503) for _ in range(8)
+        ])
+
+        def reserve(role: str, provider: str, model: str, task_id: str) -> AttemptReservation:
+            if len(attempts) >= 8:
+                raise ProviderRoutingError("budget_exhausted")
+            attempts.append((role, provider))
+            return AttemptReservation(len(attempts), "initial" if len(attempts) == 1 else "fallback", str(len(attempts)))
+
+        budget = RoutingBudget(max_http_attempts=8, reserve_attempt=reserve)
+        router = ProviderRouter(transport=transport)
+        roles = ("market", "service", "health_capacity", "decision")
+        for role in roles:
+            request = PlanToolOrAnswerRequest(
+                role=role, input_version=4, input_hash="a" * 64,
+                task_id=f"task-{role}", allowed_tools=(), budget=budget,
+            )
+            try:
+                router.plan_tool_or_answer(
+                    request=request,
+                    payload={"snapshot_version": 4, "input_hash": "a" * 64},
+                    schema={"type": "object"}, system_prompt="Return a bounded answer.",
+                    model_route="groq,cloudflare,gemini", environ=test_env(),
+                )
+            except ProviderRoutingError as error:
+                if error.reason == "budget_exhausted":
+                    break
+                self.assertEqual(error.reason, "provider_unavailable")
+
+        self.assertEqual(len(transport.calls), 8)
+        self.assertEqual(len(attempts), 8)
+        self.assertEqual({role for role, _ in attempts}, {"market", "service", "health_capacity"})
+
+    def test_routing_deadline_prevents_transport_and_clamps_timeout(self) -> None:
+        now = [10.0]
+        transport = FakeTransport(openai_response('{"ok":true}'))
+        router = ProviderRouter(transport=transport, monotonic=lambda: now[0])
+        expired = RoutingBudget(deadline_monotonic=10.0)
+        request = PlanToolOrAnswerRequest(
+            role="market", input_version=4, input_hash="a" * 64,
+            task_id="expired-task", allowed_tools=(), budget=expired,
+        )
+        with self.assertRaises(ProviderRoutingError) as error:
+            router.plan_tool_or_answer(
+                request=request,
+                payload={"snapshot_version": 4, "input_hash": "a" * 64},
+                schema={"type": "object"}, system_prompt="Return JSON.",
+                model_route="groq", environ=test_env(),
+            )
+        self.assertEqual(error.exception.reason, "deadline_exceeded")
+        self.assertEqual(transport.calls, [])
+
+        budget = RoutingBudget(deadline_monotonic=11.25)
+        request = PlanToolOrAnswerRequest(
+            role="market", input_version=4, input_hash="a" * 64,
+            task_id="bounded-task", allowed_tools=(), budget=budget,
+        )
+        result = router.plan_tool_or_answer(
+            request=request,
+            payload={"snapshot_version": 4, "input_hash": "a" * 64},
+            schema={"type": "object"}, system_prompt="Return JSON.",
+            model_route="groq", environ=test_env(), validate_response=lambda _: None,
+        )
+        self.assertEqual(result.task_id, "bounded-task")
+        self.assertLessEqual(transport.calls[0][1], 1.25)
+        self.assertEqual(result.status, "validated")
+        self.assertEqual(result.input_hash, "a" * 64)
+
+    def test_routing_budget_allows_one_continuation_per_role(self) -> None:
+        budget = RoutingBudget()
+        self.assertTrue(budget.claim_continuation("market"))
+        self.assertFalse(budget.claim_continuation("market"))
+        self.assertTrue(budget.claim_continuation("service"))
+
+    def test_plan_contract_rejects_role_input_hash_mismatch_before_http(self) -> None:
+        transport = FakeTransport()
+        router = ProviderRouter(transport=transport)
+        request = PlanToolOrAnswerRequest(
+            role="market", input_version=4, input_hash="a" * 64,
+            task_id="mismatched-task", allowed_tools=(), budget=RoutingBudget(),
+        )
+        with self.assertRaises(ProviderRoutingError) as error:
+            router.plan_tool_or_answer(
+                request=request,
+                payload={"snapshot_version": 3, "input_hash": "b" * 64},
+                schema={}, system_prompt="", model_route="groq", environ=test_env(),
+            )
+        self.assertEqual(error.exception.reason, "invalid_response")
+        self.assertEqual(transport.calls, [])
+
+    def test_oversized_provider_request_is_rejected_before_http(self) -> None:
+        transport = FakeTransport()
+        router = ProviderRouter(transport=transport)
+        request = PlanToolOrAnswerRequest(
+            role="market", input_version=4, input_hash="a" * 64,
+            task_id="oversized-task", allowed_tools=(), budget=RoutingBudget(),
+        )
+        with self.assertRaises(ProviderRoutingError) as error:
+            router.plan_tool_or_answer(
+                request=request,
+                payload={
+                    "snapshot_version": 4,
+                    "input_hash": "a" * 64,
+                    "summary": "x" * MAX_REQUEST_BYTES,
+                },
+                schema={"type": "object"}, system_prompt="Return JSON.",
+                model_route="groq", environ=test_env(),
+            )
+        self.assertEqual(error.exception.reason, "invalid_response")
+        self.assertEqual(transport.calls, [])
+
+    def test_provider_transport_enforces_total_wall_deadline_for_slow_stream(self) -> None:
+        class SlowResponseHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Length", "12")
+                self.end_headers()
+                for _ in range(40):
+                    try:
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+
+            def log_message(self, *_: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowResponseHandler)
+        server.daemon_threads = True
+        listener = threading.Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        request = Request(
+            f"http://127.0.0.1:{server.server_port}/synthetic-stub",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        started = time.monotonic()
+        try:
+            with self.assertRaises(TimeoutError):
+                _provider_transport(request, timeout=0.15)
+            self.assertLess(time.monotonic() - started, 1.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            listener.join(timeout=1)
+
+    def test_plan_contract_rejects_tools_without_role_permission_before_http(self) -> None:
+        transport = FakeTransport()
+        router = ProviderRouter(transport=transport)
+        request = PlanToolOrAnswerRequest(
+            role="market", input_version=4, input_hash="a" * 64,
+            task_id="unauthorized-tool-task", allowed_tools=("dispatch.commit",),
+            budget=RoutingBudget(),
+        )
+        with self.assertRaises(ProviderRoutingError) as error:
+            router.plan_tool_or_answer(
+                request=request,
+                payload={"snapshot_version": 4, "input_hash": "a" * 64},
+                schema={}, system_prompt="", model_route="groq", environ=test_env(),
+            )
+        self.assertEqual(error.exception.reason, "invalid_response")
+        self.assertEqual(transport.calls, [])
 
     def test_route_disabled_or_without_secrets_never_calls_transport(self) -> None:
         transport = FakeTransport()
@@ -300,6 +475,30 @@ class ProviderRoutingTests(unittest.TestCase):
             transport.calls[2][0].full_url,
             "https://generativelanguage.googleapis.com/v1beta/interactions",
         )
+
+    def test_payload_4xx_stops_the_route_without_repeating_the_invalid_request(self) -> None:
+        transport = FakeTransport(
+            http_error("https://api.groq.com/openai/v1/chat/completions", 400),
+            openai_response('{"ok":true}'),
+        )
+        router = ProviderRouter(transport=transport)
+        with self.assertRaises(ProviderRoutingError) as error:
+            self.complete(router, "groq,cloudflare", test_env())
+        self.assertEqual(error.exception.reason, "invalid_response")
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_missing_model_404_disables_that_provider_and_fails_over(self) -> None:
+        transport = FakeTransport(
+            http_error("https://api.groq.com/openai/v1/chat/completions", 404),
+            openai_response('{"ok":true}'),
+            openai_response('{"ok":true}'),
+        )
+        router = ProviderRouter(transport=transport)
+        first = self.complete(router, "groq,cloudflare", test_env())
+        second = self.complete(router, "groq,cloudflare", test_env())
+        self.assertEqual((first.provider, first.fallback), ("cloudflare", True))
+        self.assertEqual((second.provider, second.fallback), ("cloudflare", True))
+        self.assertEqual(len(transport.calls), 3)
 
     def test_invalid_json_and_schema_fall_through_then_all_invalid_abstains_safely(self) -> None:
         def only_valid(content: str) -> None:

@@ -19,6 +19,12 @@ const fallbackReasons = new Set([
   'eligibility_unconfirmed',
   'provider_unavailable',
   'invalid_response',
+  'deadline_exceeded',
+  'budget_exhausted',
+  'live_quota_exhausted',
+  'daily_quota_exhausted',
+  'provider_daily_quota_exhausted',
+  'live_concurrency_limited',
 ])
 
 const fallbackReasonLabels = {
@@ -27,6 +33,12 @@ const fallbackReasonLabels = {
   eligibility_unconfirmed: 'provider eligibility was not confirmed',
   provider_unavailable: 'configured providers were unavailable',
   invalid_response: 'provider responses did not validate',
+  deadline_exceeded: 'the 12-second live response deadline was reached',
+  budget_exhausted: 'the round reached its HTTP attempt budget',
+  live_quota_exhausted: 'this session reached its live round quota',
+  daily_quota_exhausted: 'the demo reached its shared daily attempt quota',
+  provider_daily_quota_exhausted: 'this provider reached its configured daily quota',
+  live_concurrency_limited: 'both live round slots are in use',
 }
 
 function isValidatedAssessment(assessment, currentVersion) {

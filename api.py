@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, contextmanager, nullcontext
-from dataclasses import asdict, dataclass, replace
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import csv
 import hashlib
@@ -17,6 +18,7 @@ import secrets
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from typing import Annotated, Callable, Literal, Union
 from urllib.parse import urlsplit
 import uuid
@@ -50,11 +52,13 @@ from mpc import (
 )
 from scenarios import APPENDIX_A_MPC_PROFILE, REPLAY_INTERVALS, KnownTariffProfile, appendix_a
 from provider_routing import (
+    AttemptReservation,
+    RoutingBudget,
+    PlanToolOrAnswerRequest,
     PROVIDER_MODELS,
     ProviderCompletion,
     ProviderRouter,
     ProviderRoutingError,
-    has_deterministic_fallback,
 )
 from simulation import (
     AlreadyCommitted,
@@ -158,7 +162,7 @@ class _PostgresConnection:
         self.raw.close()
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 POSTGRES_MIGRATIONS = (
     (1, "001_core_tables"),
     (2, "002_command_receipts_and_fencing"),
@@ -166,8 +170,81 @@ POSTGRES_MIGRATIONS = (
     (4, "004_persisted_evaluation_rounds"),
     (5, "005_durable_evaluation_role_claims"),
     (6, "006_persisted_decision_role"),
+    (7, "007_persisted_live_routing_budgets"),
 )
 EVALUATION_ROLE_LEASE_SECONDS = 30
+DEFAULT_LIVE_ROUND_DEADLINE_SECONDS = 12.0
+DEFAULT_LIVE_SESSION_ROUNDS = 3
+DEFAULT_LIVE_SESSION_WINDOW_SECONDS = 900
+DEFAULT_LIVE_MAX_CONCURRENT_ROUNDS = 2
+DEFAULT_LIVE_ATTEMPTS_PER_DAY = 120
+MAX_LIVE_HTTP_ATTEMPTS_PER_ROUND = 8
+MAX_INITIAL_CALLS_PER_ROUND = 4
+MAX_TOOL_CONTINUATIONS_PER_ROLE = 1
+
+
+def _bounded_env_int(name: str, default: int, ceiling: int) -> int:
+    raw = os.environ.get(name)
+    try:
+        value = int(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, ceiling))
+
+
+def _bounded_env_float(name: str, default: float, ceiling: float) -> float:
+    raw = os.environ.get(name)
+    try:
+        value = float(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        value = default
+    if not math.isfinite(value) or value <= 0:
+        value = default
+    return min(value, ceiling)
+
+
+def live_routing_limits() -> dict[str, int | float]:
+    global_daily = _bounded_env_int(
+        "LIVE_ATTEMPTS_PER_DAY", DEFAULT_LIVE_ATTEMPTS_PER_DAY,
+        DEFAULT_LIVE_ATTEMPTS_PER_DAY,
+    )
+    return {
+        "deadline_seconds": _bounded_env_float(
+            "LIVE_ROUND_DEADLINE_SECONDS", DEFAULT_LIVE_ROUND_DEADLINE_SECONDS,
+            DEFAULT_LIVE_ROUND_DEADLINE_SECONDS,
+        ),
+        "http_timeout_seconds": _bounded_env_float("LIVE_HTTP_TIMEOUT_SECONDS", 3.5, 12.0),
+        "attempts_per_round": _bounded_env_int(
+            "LIVE_HTTP_ATTEMPTS_PER_ROUND", MAX_LIVE_HTTP_ATTEMPTS_PER_ROUND,
+            MAX_LIVE_HTTP_ATTEMPTS_PER_ROUND,
+        ),
+        "initial_calls_per_round": _bounded_env_int(
+            "LIVE_INITIAL_CALLS_PER_ROUND", MAX_INITIAL_CALLS_PER_ROUND,
+            MAX_INITIAL_CALLS_PER_ROUND,
+        ),
+        "rounds_per_session": _bounded_env_int(
+            "LIVE_ROUNDS_PER_SESSION", DEFAULT_LIVE_SESSION_ROUNDS,
+            DEFAULT_LIVE_SESSION_ROUNDS,
+        ),
+        "session_window_seconds": _bounded_env_int(
+            "LIVE_SESSION_WINDOW_SECONDS", DEFAULT_LIVE_SESSION_WINDOW_SECONDS,
+            DEFAULT_LIVE_SESSION_WINDOW_SECONDS,
+        ),
+        "max_concurrent_rounds": _bounded_env_int(
+            "LIVE_MAX_CONCURRENT_ROUNDS", DEFAULT_LIVE_MAX_CONCURRENT_ROUNDS,
+            DEFAULT_LIVE_MAX_CONCURRENT_ROUNDS,
+        ),
+        "attempts_per_day": global_daily,
+        "groq_attempts_per_day": min(global_daily, _bounded_env_int(
+            "LIVE_GROQ_ATTEMPTS_PER_DAY", global_daily, DEFAULT_LIVE_ATTEMPTS_PER_DAY,
+        )),
+        "cloudflare_attempts_per_day": min(global_daily, _bounded_env_int(
+            "LIVE_CLOUDFLARE_ATTEMPTS_PER_DAY", global_daily, DEFAULT_LIVE_ATTEMPTS_PER_DAY,
+        )),
+        "gemini_attempts_per_day": min(global_daily, _bounded_env_int(
+            "LIVE_GEMINI_ATTEMPTS_PER_DAY", global_daily, DEFAULT_LIVE_ATTEMPTS_PER_DAY,
+        )),
+    }
 
 
 class StrictRequest(BaseModel):
@@ -338,7 +415,9 @@ class MarketAssessment(StrictRequest):
 
 MarketUnavailableReason = Literal[
     "provider_disabled", "secret_missing", "eligibility_unconfirmed", "provider_unavailable",
-    "invalid_response", "snapshot_changed", "no_market_data"
+    "invalid_response", "snapshot_changed", "no_market_data", "deadline_exceeded",
+    "budget_exhausted", "live_quota_exhausted", "daily_quota_exhausted",
+    "provider_daily_quota_exhausted", "live_concurrency_limited",
 ]
 
 
@@ -362,7 +441,9 @@ class MarketAssessmentResponse(MarketAssessment):
             if (self.status == "ABSTAIN" or self.provider is not None or self.model is not None
                     or self.unavailable_reason is not None or self.fallback_reason not in {
                         "provider_disabled", "secret_missing", "eligibility_unconfirmed",
-                        "provider_unavailable", "invalid_response",
+                        "provider_unavailable", "invalid_response", "deadline_exceeded",
+                        "budget_exhausted", "live_quota_exhausted", "daily_quota_exhausted",
+                        "provider_daily_quota_exhausted", "live_concurrency_limited",
                     }):
                 raise ValueError("deterministic responses require local evidence and a fallback reason")
         elif self.status != "ABSTAIN" or self.provider is not None or self.model is not None or not self.unavailable_reason:
@@ -408,7 +489,9 @@ class ServiceAssessmentResponse(ServiceAssessment):
         "invalid_response", "snapshot_changed"
     ] | None
     fallback_reason: Literal[
-        "provider_disabled", "secret_missing", "eligibility_unconfirmed", "provider_unavailable", "invalid_response"
+        "provider_disabled", "secret_missing", "eligibility_unconfirmed", "provider_unavailable",
+        "invalid_response", "deadline_exceeded", "budget_exhausted", "live_quota_exhausted",
+        "daily_quota_exhausted", "provider_daily_quota_exhausted", "live_concurrency_limited"
     ] | None = None
 
     @model_validator(mode="after")
@@ -590,6 +673,7 @@ class EvaluationBrief(StrictRequest):
     role: EvaluationRole
     round_input_hash: Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
     assessment: EvaluationRoleAssessment
+    routing: dict[str, object] | None = None
 
     @model_validator(mode="after")
     def validate_role_contract(self):
@@ -766,6 +850,127 @@ class MarketProviderError(Exception):
         self.reason = reason
 
 
+@dataclass
+class RoundRoutingContext:
+    store: "Store"
+    budget_id: str
+    session_id: str
+    snapshot_version: int
+    round_input_hash: str
+    deadline_at: str
+    limits: dict[str, int | float]
+    receipts: dict[str, dict[str, object]] = field(default_factory=dict)
+    attempts_used: int = 0
+    task_ids: dict[str, str] = field(default_factory=dict)
+    budget: RoutingBudget = field(init=False)
+
+    def __post_init__(self) -> None:
+        deadline = datetime.fromisoformat(self.deadline_at.replace("Z", "+00:00"))
+        remaining = max(0.0, deadline.timestamp() - time.time())
+        self.budget = RoutingBudget(
+            max_http_attempts=int(self.limits["attempts_per_round"]),
+            request_timeout_seconds=float(self.limits["http_timeout_seconds"]),
+            deadline_monotonic=time.monotonic() + remaining,
+            max_continuations_per_role=MAX_TOOL_CONTINUATIONS_PER_ROLE,
+            reserve_attempt=self.reserve_attempt,
+            finish_attempt=self.finish_attempt,
+            reserve_continuation=self.reserve_continuation,
+        )
+
+    def task_id(self, role: str, input_version: int, input_hash: str) -> str:
+        return self.task_ids.setdefault(
+            role,
+            str(uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"swapgrid-plan:{self.budget_id}:{role}:{input_version}:{input_hash}",
+            )),
+        )
+
+    def reserve_attempt(self, role: str, provider: str, model: str, task_id: str) -> AttemptReservation:
+        reservation = self.store.reserve_model_provider_attempt(
+            budget_id=self.budget_id,
+            session_id=self.session_id,
+            role=role,
+            task_id=task_id,
+            provider=provider,
+            model=model,
+            limits=self.limits,
+        )
+        self.attempts_used = max(self.attempts_used, reservation.attempt_index)
+        return reservation
+
+    def finish_attempt(
+        self,
+        reservation: AttemptReservation,
+        provider: str,
+        status: str,
+        usage: dict[str, object],
+        latency_ms: int,
+        retry_after_seconds: float | None,
+    ) -> None:
+        self.store.finish_model_provider_attempt(
+            reservation, provider, status, usage, latency_ms, retry_after_seconds,
+        )
+
+    def reserve_continuation(self, role: str) -> bool:
+        return self.store.reserve_model_continuation(self.budget_id, role)
+
+    def record_provider(self, role: str, completion: ProviderCompletion) -> None:
+        self.receipts[role] = {
+            "task_id": completion.task_id,
+            "input_version": completion.input_version,
+            "input_hash": completion.input_hash,
+            "allowed_tools": list(completion.allowed_tools),
+            "provider": completion.provider,
+            "model": completion.model,
+            "usage": completion.usage,
+            "latency_ms": completion.latency_ms,
+            "status": completion.status,
+            "availability": "PROVIDER_FALLBACK" if completion.fallback else "LIVE",
+            "fallback_reason": None,
+            "budget": self.budget_receipt(),
+        }
+
+    def record_deterministic(
+        self, role: str, input_version: int, input_hash: str, reason: str,
+    ) -> None:
+        self.receipts[role] = {
+            "task_id": self.task_id(role, input_version, input_hash),
+            "input_version": input_version,
+            "input_hash": input_hash,
+            "allowed_tools": [],
+            "provider": None,
+            "model": None,
+            "usage": {"input_tokens": None, "output_tokens": None, "basis": "not_applicable"},
+            "latency_ms": 0,
+            "status": "deterministic",
+            "availability": "DETERMINISTIC",
+            "fallback_reason": reason,
+            "budget": self.budget_receipt(),
+        }
+
+    def receipt_for(self, role: str, role_input_hash: str) -> dict[str, object]:
+        receipt = self.receipts.get(role)
+        if receipt is None or receipt.get("input_hash") != role_input_hash:
+            self.record_deterministic(role, self.snapshot_version, role_input_hash, "provider_disabled")
+            receipt = self.receipts[role]
+        return receipt
+
+    def budget_receipt(self) -> dict[str, object]:
+        return {
+            "max_http_attempts": int(self.limits["attempts_per_round"]),
+            "attempts_used": self.attempts_used,
+            "max_initial_calls": int(self.limits["initial_calls_per_round"]),
+            "max_continuations_per_role": MAX_TOOL_CONTINUATIONS_PER_ROLE,
+            "deadline_at": self.deadline_at,
+        }
+
+
+_ACTIVE_ROUTING_CONTEXT: ContextVar[RoundRoutingContext | None] = ContextVar(
+    "swapgrid_active_routing_context", default=None,
+)
+
+
 def _validated_market_assessment(
     raw: str,
     payload: dict[str, object],
@@ -844,9 +1049,25 @@ def _routed_completion(
     deterministic_fallback: Callable[[], str],
 ) -> ProviderCompletion | DeterministicAssessmentCompletion:
     model_route = os.environ.get("MODEL_ROUTE")
+    context = _ACTIVE_ROUTING_CONTEXT.get()
     try:
-        return router.complete(
+        if context is None:
+            raise ProviderRoutingError("provider_disabled")
+        input_version = payload.get("snapshot_version")
+        input_hash = payload.get("input_hash")
+        if type(input_version) is not int or not isinstance(input_hash, str):
+            raise ProviderRoutingError("invalid_response")
+        task_id = context.task_id(role, input_version, input_hash)
+        request = PlanToolOrAnswerRequest(
             role=role,
+            input_version=input_version,
+            input_hash=input_hash,
+            task_id=task_id,
+            allowed_tools=(),
+            budget=context.budget,
+        )
+        completion = router.plan_tool_or_answer(
+            request=request,
             payload=payload,
             schema=schema,
             system_prompt=system_prompt,
@@ -854,19 +1075,19 @@ def _routed_completion(
             environ=os.environ,
             validate_response=validate_response,
         )
+        context.record_provider(role, completion)
+        return completion
     except ProviderRoutingError as error:
         try:
-            fallback_enabled = has_deterministic_fallback(model_route)
-        except ProviderRoutingError:
-            fallback_enabled = False
-        if fallback_enabled:
-            try:
-                content = deterministic_fallback()
-                validate_response(content)
-            except Exception:
-                raise MarketProviderError("invalid_response") from None
-            return DeterministicAssessmentCompletion(content, error.reason)
-        raise MarketProviderError(error.reason) from None
+            content = deterministic_fallback()
+            validate_response(content)
+        except Exception:
+            raise MarketProviderError("invalid_response") from None
+        if context is not None and type(payload.get("snapshot_version")) is int and isinstance(payload.get("input_hash"), str):
+            context.record_deterministic(
+                role, int(payload["snapshot_version"]), str(payload["input_hash"]), error.reason,
+            )
+        return DeterministicAssessmentCompletion(content, error.reason)
 
 
 MARKET_SYSTEM_PROMPT = (
@@ -2468,6 +2689,323 @@ class Store:
                 (session_id, token_hash, created_at, expires_at),
             )
 
+    def ensure_model_routing_budget(
+        self,
+        budget_id: str,
+        session_id: str,
+        input_version: int,
+        input_hash: str,
+        created_at: str,
+        deadline_at: str,
+    ) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO model_routing_budgets "
+                "(budget_id, session_id, input_version, input_hash, created_at, deadline_at, attempts) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT(budget_id) DO NOTHING",
+                (budget_id, session_id, input_version, input_hash, created_at, deadline_at),
+            )
+            row = connection.execute(
+                "SELECT session_id, input_version, input_hash FROM model_routing_budgets WHERE budget_id = ?",
+                (budget_id,),
+            ).fetchone()
+            if row is None or (
+                str(row["session_id"]) != session_id
+                or int(row["input_version"]) != input_version
+                or str(row["input_hash"]) != input_hash
+            ):
+                raise ValueError("routing budget identity does not match the persisted task")
+
+    def reserve_model_provider_attempt(
+        self,
+        *,
+        budget_id: str,
+        session_id: str,
+        role: str,
+        task_id: str,
+        provider: str,
+        model: str,
+        limits: dict[str, int | float],
+        now: datetime | None = None,
+    ) -> AttemptReservation:
+        now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        now_text = now_dt.isoformat()
+        quota_day = now_dt.date().isoformat()
+        is_postgres = self.profile == "postgres"
+        lock = " FOR UPDATE" if is_postgres else ""
+        with self.transaction() as connection:
+            budget = connection.execute(
+                "SELECT * FROM model_routing_budgets WHERE budget_id = ?" + lock,
+                (budget_id,),
+            ).fetchone()
+            if budget is None or str(budget["session_id"]) != session_id:
+                raise ProviderRoutingError("provider_disabled")
+            if datetime.fromisoformat(str(budget["deadline_at"]).replace("Z", "+00:00")) <= now_dt:
+                raise ProviderRoutingError("deadline_exceeded")
+            max_attempts = int(limits["attempts_per_round"])
+            if int(budget["attempts"]) >= max_attempts:
+                raise ProviderRoutingError("budget_exhausted")
+
+            connection.execute(
+                "INSERT INTO model_daily_quotas(quota_day, attempts) VALUES (?, 0) "
+                "ON CONFLICT(quota_day) DO NOTHING",
+                (quota_day,),
+            )
+            daily = connection.execute(
+                "SELECT attempts FROM model_daily_quotas WHERE quota_day = ?" + lock,
+                (quota_day,),
+            ).fetchone()
+            global_limit = int(limits["attempts_per_day"])
+            if daily is None or int(daily["attempts"]) >= global_limit:
+                raise ProviderRoutingError("daily_quota_exhausted")
+
+            connection.execute(
+                "INSERT INTO model_provider_daily_quotas(quota_day, provider, attempts) "
+                "VALUES (?, ?, 0) ON CONFLICT(quota_day, provider) DO NOTHING",
+                (quota_day, provider),
+            )
+            provider_daily = connection.execute(
+                "SELECT attempts FROM model_provider_daily_quotas "
+                "WHERE quota_day = ? AND provider = ?" + lock,
+                (quota_day, provider),
+            ).fetchone()
+            provider_limit = int(limits.get(f"{provider}_attempts_per_day", global_limit))
+            if provider_daily is None or int(provider_daily["attempts"]) >= provider_limit:
+                raise ProviderRoutingError("provider_daily_quota_exhausted")
+
+            connection.execute(
+                "INSERT INTO model_provider_state(provider, updated_at) VALUES (?, ?) "
+                "ON CONFLICT(provider) DO NOTHING",
+                (provider, now_text),
+            )
+            provider_state = connection.execute(
+                "SELECT disabled, cooldown_until, probe_lease_until FROM model_provider_state "
+                "WHERE provider = ?" + lock,
+                (provider,),
+            ).fetchone()
+            if provider_state is None or bool(provider_state["disabled"]):
+                raise ProviderRoutingError("provider_disabled")
+            cooldown_value = provider_state["cooldown_until"]
+            cooldown_until = (
+                datetime.fromisoformat(str(cooldown_value).replace("Z", "+00:00"))
+                if cooldown_value is not None else None
+            )
+            probe_value = provider_state["probe_lease_until"]
+            probe_until = (
+                datetime.fromisoformat(str(probe_value).replace("Z", "+00:00"))
+                if probe_value is not None else None
+            )
+            if cooldown_until is not None and cooldown_until > now_dt:
+                raise ProviderRoutingError("provider_unavailable")
+            is_probe = cooldown_until is not None
+            if is_probe and probe_until is not None and probe_until > now_dt:
+                raise ProviderRoutingError("provider_unavailable")
+
+            reservation = connection.execute(
+                "SELECT 1 FROM live_round_reservations WHERE budget_id = ?",
+                (budget_id,),
+            ).fetchone()
+            slot = connection.execute(
+                "SELECT slot FROM live_round_slots WHERE budget_id = ?",
+                (budget_id,),
+            ).fetchone()
+            if slot is None:
+                if reservation is None:
+                    cutoff = (now_dt - timedelta(seconds=int(limits["session_window_seconds"]))).isoformat()
+                    connection.execute(
+                        "INSERT INTO model_session_quota_locks(session_id, updated_at) VALUES (?, ?) "
+                        "ON CONFLICT(session_id) DO NOTHING",
+                        (session_id, now_text),
+                    )
+                    connection.execute(
+                        "SELECT session_id FROM model_session_quota_locks WHERE session_id = ?" + lock,
+                        (session_id,),
+                    ).fetchone()
+                    session_rounds = connection.execute(
+                        "SELECT COUNT(*) FROM live_round_reservations "
+                        "WHERE session_id = ? AND created_at > ?",
+                        (session_id, cutoff),
+                    ).fetchone()[0]
+                    if int(session_rounds) >= int(limits["rounds_per_session"]):
+                        raise ProviderRoutingError("live_quota_exhausted")
+                concurrency_limit = int(limits["max_concurrent_rounds"])
+                slot_sql = (
+                    "SELECT slot FROM live_round_slots WHERE slot < ? "
+                    "AND (expires_at IS NULL OR expires_at <= ?) ORDER BY slot LIMIT 1"
+                )
+                if is_postgres:
+                    slot_sql += " FOR UPDATE SKIP LOCKED"
+                slot = connection.execute(slot_sql, (concurrency_limit, now_text)).fetchone()
+                if slot is None:
+                    raise ProviderRoutingError("live_concurrency_limited")
+                deadline_dt = datetime.fromisoformat(str(budget["deadline_at"]).replace("Z", "+00:00"))
+                lease_until = (deadline_dt + timedelta(seconds=5)).isoformat()
+                connection.execute(
+                    "UPDATE live_round_slots SET budget_id = ?, expires_at = ? WHERE slot = ?",
+                    (budget_id, lease_until, int(slot["slot"])),
+                )
+                if reservation is None:
+                    connection.execute(
+                        "INSERT INTO live_round_reservations(budget_id, session_id, created_at) "
+                        "VALUES (?, ?, ?)",
+                        (budget_id, session_id, now_text),
+                    )
+            elif reservation is None:
+                connection.execute(
+                    "INSERT INTO live_round_reservations(budget_id, session_id, created_at) "
+                    "VALUES (?, ?, ?)",
+                    (budget_id, session_id, now_text),
+                )
+
+            prior_initial = connection.execute(
+                "SELECT 1 FROM model_provider_attempts WHERE budget_id = ? AND role = ? LIMIT 1",
+                (budget_id, role),
+            ).fetchone()
+            if prior_initial is None:
+                initial_count = connection.execute(
+                    "SELECT COUNT(DISTINCT role) FROM model_provider_attempts WHERE budget_id = ? "
+                    "AND attempt_kind IN ('initial', 'probe')",
+                    (budget_id,),
+                ).fetchone()[0]
+                if int(initial_count) >= int(limits["initial_calls_per_round"]):
+                    raise ProviderRoutingError("budget_exhausted")
+                attempt_kind = "probe" if is_probe else "initial"
+            else:
+                attempt_kind = "probe" if is_probe else "fallback"
+
+            attempt_index = int(budget["attempts"]) + 1
+            attempt_id = f"{budget_id}:{attempt_index}"
+            connection.execute(
+                "UPDATE model_daily_quotas SET attempts = attempts + 1 WHERE quota_day = ?",
+                (quota_day,),
+            )
+            connection.execute(
+                "UPDATE model_provider_daily_quotas SET attempts = attempts + 1 "
+                "WHERE quota_day = ? AND provider = ?",
+                (quota_day, provider),
+            )
+            connection.execute(
+                "UPDATE model_routing_budgets SET attempts = attempts + 1 WHERE budget_id = ?",
+                (budget_id,),
+            )
+            connection.execute(
+                "INSERT INTO model_provider_attempts "
+                "(budget_id, attempt_index, attempt_id, role, task_id, provider, model, attempt_kind, status, reserved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'started', ?)",
+                (budget_id, attempt_index, attempt_id, role, task_id, provider, model, attempt_kind, now_text),
+            )
+            if is_probe:
+                probe_lease = (now_dt + timedelta(seconds=DEFAULT_LIVE_ROUND_DEADLINE_SECONDS + 2)).isoformat()
+                connection.execute(
+                    "UPDATE model_provider_state SET probe_lease_until = ?, updated_at = ? WHERE provider = ?",
+                    (probe_lease, now_text, provider),
+                )
+            return AttemptReservation(attempt_index, attempt_kind, attempt_id)
+
+    def finish_model_provider_attempt(
+        self,
+        reservation: AttemptReservation,
+        provider: str,
+        status: str,
+        usage: dict[str, object],
+        latency_ms: int,
+        retry_after_seconds: float | None,
+    ) -> None:
+        now_dt = datetime.now(timezone.utc)
+        now_text = now_dt.isoformat()
+        with self.transaction() as connection:
+            connection.execute(
+                "UPDATE model_provider_attempts SET status = ?, finished_at = ?, latency_ms = ?, usage_json = ? "
+                "WHERE attempt_id = ?",
+                (status, now_text, max(0, int(latency_ms)), _json(usage), reservation.attempt_id),
+            )
+            connection.execute(
+                "INSERT INTO model_provider_state(provider, updated_at) VALUES (?, ?) "
+                "ON CONFLICT(provider) DO NOTHING",
+                (provider, now_text),
+            )
+            state = connection.execute(
+                "SELECT probe_lease_until FROM model_provider_state WHERE provider = ?",
+                (provider,),
+            ).fetchone()
+            if status == "rate_limited":
+                cooldown = max(0.0, 60.0 if retry_after_seconds is None else retry_after_seconds)
+                try:
+                    cooldown_until = (now_dt + timedelta(seconds=cooldown)).isoformat()
+                except OverflowError:
+                    cooldown_until = datetime.max.replace(tzinfo=timezone.utc).isoformat()
+                connection.execute(
+                    "UPDATE model_provider_state SET cooldown_until = ?, probe_lease_until = NULL, updated_at = ? "
+                    "WHERE provider = ?",
+                    (cooldown_until, now_text, provider),
+                )
+            elif status == "auth_error":
+                connection.execute(
+                    "UPDATE model_provider_state SET disabled = 1, probe_lease_until = NULL, "
+                    "alert_code = 'provider_auth_rejected', alert_at = ?, updated_at = ? WHERE provider = ?",
+                    (now_text, now_text, provider),
+                )
+                connection.execute(
+                    "INSERT INTO model_route_alerts(provider, code, created_at) "
+                    "VALUES (?, 'provider_auth_rejected', ?)",
+                    (provider, now_text),
+                )
+            elif status == "model_unavailable":
+                connection.execute(
+                    "UPDATE model_provider_state SET disabled = 1, probe_lease_until = NULL, "
+                    "alert_code = 'provider_model_unavailable', alert_at = ?, updated_at = ? WHERE provider = ?",
+                    (now_text, now_text, provider),
+                )
+                connection.execute(
+                    "INSERT INTO model_route_alerts(provider, code, created_at) "
+                    "VALUES (?, 'provider_model_unavailable', ?)",
+                    (provider, now_text),
+                )
+            elif status == "validated":
+                connection.execute(
+                    "UPDATE model_provider_state SET cooldown_until = NULL, probe_lease_until = NULL, "
+                    "updated_at = ? WHERE provider = ? AND disabled = 0",
+                    (now_text, provider),
+                )
+            elif state is not None and state["probe_lease_until"] is not None:
+                cooldown_until = (now_dt + timedelta(seconds=60)).isoformat()
+                connection.execute(
+                    "UPDATE model_provider_state SET cooldown_until = ?, probe_lease_until = NULL, "
+                    "updated_at = ? WHERE provider = ?",
+                    (cooldown_until, now_text, provider),
+                )
+
+    def reserve_model_continuation(self, budget_id: str, role: str) -> bool:
+        now_text = datetime.now(timezone.utc).isoformat()
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT deadline_at FROM model_routing_budgets WHERE budget_id = ?",
+                (budget_id,),
+            ).fetchone()
+            if row is None or datetime.fromisoformat(str(row["deadline_at"]).replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+                return False
+            cursor = connection.execute(
+                "INSERT INTO model_role_continuations(budget_id, role, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(budget_id, role) DO NOTHING",
+                (budget_id, role, now_text),
+            )
+            return cursor.rowcount == 1
+
+    def release_live_round(self, budget_id: str, *, evaluation_round: bool = True) -> None:
+        with self.transaction() as connection:
+            if evaluation_round:
+                running = connection.execute(
+                    "SELECT 1 FROM evaluation_briefs WHERE round_id = ? AND status = 'running' "
+                    "AND lease_until > ? LIMIT 1",
+                    (budget_id, datetime.now(timezone.utc).isoformat()),
+                ).fetchone()
+                if running is not None:
+                    return
+            connection.execute(
+                "UPDATE live_round_slots SET budget_id = NULL, expires_at = NULL WHERE budget_id = ?",
+                (budget_id,),
+            )
+
     def initialize(self) -> None:
         self.initialization_error = None
         try:
@@ -2761,6 +3299,7 @@ class Store:
             )
             migration_time = datetime.now(timezone.utc).isoformat()
             self._sqlite_migration_6(connection, migration_time)
+            self._sqlite_migration_7(connection, migration_time)
             for version, name in POSTGRES_MIGRATIONS:
                 connection.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
@@ -2833,6 +3372,108 @@ class Store:
             (migration_time,),
         )
 
+    @staticmethod
+    def _sqlite_migration_7(connection, migration_time: str) -> None:
+        round_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(evaluation_rounds)")
+        }
+        if "routing_deadline_at" not in round_columns:
+            connection.execute("ALTER TABLE evaluation_rounds ADD COLUMN routing_deadline_at TEXT")
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS model_routing_budgets (
+                budget_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                input_version INTEGER NOT NULL,
+                input_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                deadline_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS live_round_reservations (
+                budget_id TEXT PRIMARY KEY REFERENCES model_routing_budgets(budget_id),
+                session_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS live_round_reservations_for_session
+                ON live_round_reservations(session_id, created_at);
+            CREATE TABLE IF NOT EXISTS model_session_quota_locks (
+                session_id TEXT PRIMARY KEY,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS live_round_slots (
+                slot INTEGER PRIMARY KEY CHECK (slot IN (0, 1)),
+                budget_id TEXT,
+                expires_at TEXT
+            );
+            INSERT OR IGNORE INTO live_round_slots(slot) VALUES (0);
+            INSERT OR IGNORE INTO live_round_slots(slot) VALUES (1);
+            CREATE TABLE IF NOT EXISTS model_daily_quotas (
+                quota_day TEXT PRIMARY KEY,
+                attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS model_provider_daily_quotas (
+                quota_day TEXT NOT NULL,
+                provider TEXT NOT NULL CHECK (provider IN ('groq', 'cloudflare', 'gemini')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (quota_day, provider)
+            );
+            CREATE TABLE IF NOT EXISTS model_provider_attempts (
+                budget_id TEXT NOT NULL REFERENCES model_routing_budgets(budget_id),
+                attempt_index INTEGER NOT NULL,
+                attempt_id TEXT NOT NULL UNIQUE,
+                role TEXT NOT NULL CHECK (role IN ('market', 'service', 'health_capacity', 'decision')),
+                task_id TEXT NOT NULL,
+                provider TEXT NOT NULL CHECK (provider IN ('groq', 'cloudflare', 'gemini')),
+                model TEXT NOT NULL,
+                attempt_kind TEXT NOT NULL CHECK (attempt_kind IN ('initial', 'fallback', 'continuation', 'probe')),
+                status TEXT NOT NULL CHECK (status IN (
+                    'started', 'validated', 'rate_limited', 'auth_error', 'timeout',
+                    'transport_error', 'server_error', 'invalid_response', 'deadline_exceeded',
+                    'model_unavailable'
+                )),
+                reserved_at TEXT NOT NULL,
+                finished_at TEXT,
+                latency_ms INTEGER,
+                usage_json TEXT,
+                PRIMARY KEY (budget_id, attempt_index)
+            );
+            CREATE INDEX IF NOT EXISTS model_provider_attempts_for_day
+                ON model_provider_attempts(reserved_at, provider);
+            CREATE TABLE IF NOT EXISTS model_role_continuations (
+                budget_id TEXT NOT NULL REFERENCES model_routing_budgets(budget_id),
+                role TEXT NOT NULL CHECK (role IN ('market', 'service', 'health_capacity', 'decision')),
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (budget_id, role)
+            );
+            CREATE TABLE IF NOT EXISTS model_provider_state (
+                provider TEXT PRIMARY KEY CHECK (provider IN ('groq', 'cloudflare', 'gemini')),
+                disabled INTEGER NOT NULL DEFAULT 0,
+                cooldown_until TEXT,
+                probe_lease_until TEXT,
+                updated_at TEXT NOT NULL,
+                alert_code TEXT,
+                alert_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS model_route_alerts (
+                alert_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                code TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        connection.execute(
+            "UPDATE evaluation_rounds SET routing_deadline_at = "
+            "strftime('%Y-%m-%dT%H:%M:%f+00:00', created_at, '+12 seconds') "
+            "WHERE routing_deadline_at IS NULL"
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO model_provider_state(provider, updated_at) VALUES "
+            "('groq', ?), ('cloudflare', ?), ('gemini', ?)",
+            (migration_time, migration_time, migration_time),
+        )
+
     def _initialize_postgres(self) -> None:
         with self.connection() as connection:
             # The advisory lock serializes migrations across concurrently starting API processes.
@@ -2864,6 +3505,8 @@ class Store:
                         self._postgres_migration_5(connection)
                     elif version == 6:
                         self._postgres_migration_6(connection)
+                    elif version == 7:
+                        self._postgres_migration_7(connection)
                     connection.execute(
                         "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                         (version, name, datetime.now(timezone.utc).isoformat()),
@@ -3151,6 +3794,104 @@ class Store:
             (migration_time,),
         )
 
+    @staticmethod
+    def _postgres_migration_7(connection) -> None:
+        connection.execute(
+            "ALTER TABLE evaluation_rounds ADD COLUMN IF NOT EXISTS routing_deadline_at TIMESTAMPTZ"
+        )
+        connection.execute(
+            "UPDATE evaluation_rounds SET routing_deadline_at = created_at::timestamptz + INTERVAL '12 seconds' "
+            "WHERE routing_deadline_at IS NULL"
+        )
+        statements = """
+        CREATE TABLE IF NOT EXISTS model_routing_budgets (
+            budget_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            input_version INTEGER NOT NULL,
+            input_hash TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL,
+            deadline_at TIMESTAMPTZ NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS live_round_reservations (
+            budget_id TEXT PRIMARY KEY REFERENCES model_routing_budgets(budget_id),
+            session_id TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS live_round_reservations_for_session
+            ON live_round_reservations(session_id, created_at);
+        CREATE TABLE IF NOT EXISTS model_session_quota_locks (
+            session_id TEXT PRIMARY KEY,
+            updated_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS live_round_slots (
+            slot INTEGER PRIMARY KEY CHECK (slot IN (0, 1)),
+            budget_id TEXT,
+            expires_at TIMESTAMPTZ
+        );
+        INSERT INTO live_round_slots(slot) VALUES (0) ON CONFLICT DO NOTHING;
+        INSERT INTO live_round_slots(slot) VALUES (1) ON CONFLICT DO NOTHING;
+        CREATE TABLE IF NOT EXISTS model_daily_quotas (
+            quota_day TEXT PRIMARY KEY,
+            attempts INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS model_provider_daily_quotas (
+            quota_day TEXT NOT NULL,
+            provider TEXT NOT NULL CHECK (provider IN ('groq', 'cloudflare', 'gemini')),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (quota_day, provider)
+        );
+        CREATE TABLE IF NOT EXISTS model_provider_attempts (
+            budget_id TEXT NOT NULL REFERENCES model_routing_budgets(budget_id),
+            attempt_index INTEGER NOT NULL,
+            attempt_id TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL CHECK (role IN ('market', 'service', 'health_capacity', 'decision')),
+            task_id TEXT NOT NULL,
+            provider TEXT NOT NULL CHECK (provider IN ('groq', 'cloudflare', 'gemini')),
+            model TEXT NOT NULL,
+            attempt_kind TEXT NOT NULL CHECK (attempt_kind IN ('initial', 'fallback', 'continuation', 'probe')),
+            status TEXT NOT NULL CHECK (status IN (
+                'started', 'validated', 'rate_limited', 'auth_error', 'timeout',
+            'transport_error', 'server_error', 'invalid_response', 'deadline_exceeded',
+            'model_unavailable'
+            )),
+            reserved_at TIMESTAMPTZ NOT NULL,
+            finished_at TIMESTAMPTZ,
+            latency_ms INTEGER,
+            usage_json TEXT,
+            PRIMARY KEY (budget_id, attempt_index)
+        );
+        CREATE INDEX IF NOT EXISTS model_provider_attempts_for_day
+            ON model_provider_attempts(reserved_at, provider);
+        CREATE TABLE IF NOT EXISTS model_role_continuations (
+            budget_id TEXT NOT NULL REFERENCES model_routing_budgets(budget_id),
+            role TEXT NOT NULL CHECK (role IN ('market', 'service', 'health_capacity', 'decision')),
+            created_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (budget_id, role)
+        );
+        CREATE TABLE IF NOT EXISTS model_provider_state (
+            provider TEXT PRIMARY KEY CHECK (provider IN ('groq', 'cloudflare', 'gemini')),
+            disabled INTEGER NOT NULL DEFAULT 0,
+            cooldown_until TIMESTAMPTZ,
+            probe_lease_until TIMESTAMPTZ,
+            updated_at TIMESTAMPTZ NOT NULL,
+            alert_code TEXT,
+            alert_at TIMESTAMPTZ
+        );
+        CREATE TABLE IF NOT EXISTS model_route_alerts (
+            alert_id BIGSERIAL PRIMARY KEY,
+            provider TEXT NOT NULL,
+            code TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL
+        );
+        INSERT INTO model_provider_state(provider, updated_at) VALUES
+            ('groq', CURRENT_TIMESTAMP), ('cloudflare', CURRENT_TIMESTAMP), ('gemini', CURRENT_TIMESTAMP)
+            ON CONFLICT DO NOTHING;
+        """
+        for statement in statements.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+
     def readiness_info(self) -> dict[str, object] | None:
         if self.initialization_error is not None:
             try:
@@ -3182,6 +3923,10 @@ class Store:
                 for table in (
                     "runs", "commands", "trace", "candidate_sets", "candidates",
                     "decision_quotes", "session_credentials", "evaluation_rounds", "evaluation_briefs",
+                    "model_routing_budgets", "live_round_reservations", "live_round_slots",
+                    "model_session_quota_locks",
+                    "model_daily_quotas", "model_provider_daily_quotas", "model_provider_attempts",
+                    "model_role_continuations", "model_provider_state", "model_route_alerts",
                 ):
                     connection.execute(f"SELECT 1 FROM {table} LIMIT 0")
 
@@ -3204,6 +3949,8 @@ class Store:
                 }.issubset(command_columns):
                     return None
                 if "session_id" not in columns("runs"):
+                    return None
+                if "routing_deadline_at" not in columns("evaluation_rounds"):
                     return None
                 if "candidate_set_id" not in columns("candidates"):
                     return None
@@ -3485,7 +4232,45 @@ def create_app(db_path: Path | None = None,
         profile=profile or "sqlite",
         database_url=configured_database_url,
     )
-    provider_router = ProviderRouter(transport=provider_transport)
+    provider_router = ProviderRouter(transport=provider_transport, timeout_seconds=12.0)
+
+    def make_routing_context(
+        budget_id: str,
+        session_id: str,
+        input_version: int,
+        input_hash: str,
+        created_at: str,
+        deadline_at: str,
+    ) -> RoundRoutingContext:
+        limits = live_routing_limits()
+        store.ensure_model_routing_budget(
+            budget_id, session_id, input_version, input_hash, created_at, deadline_at,
+        )
+        return RoundRoutingContext(
+            store=store,
+            budget_id=budget_id,
+            session_id=session_id,
+            snapshot_version=input_version,
+            round_input_hash=input_hash,
+            deadline_at=deadline_at,
+            limits=limits,
+        )
+
+    def standalone_routing_context(
+        session_id: str, run_id: str, role: str, payload: dict[str, object], request_id: str,
+    ) -> RoundRoutingContext:
+        created = datetime.now(timezone.utc)
+        limits = live_routing_limits()
+        deadline = created + timedelta(seconds=float(limits["deadline_seconds"]))
+        version = int(payload["snapshot_version"])
+        digest = str(payload["input_hash"])
+        budget_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"swapgrid-single-assessment:{request_id}:{session_id}:{run_id}:{role}:{version}:{digest}",
+        ))
+        return make_routing_context(
+            budget_id, session_id, version, digest, created.isoformat(), deadline.isoformat(),
+        )
     def complete_market(
         payload: dict[str, object],
         schema: dict[str, object],
@@ -3696,7 +4481,7 @@ def create_app(db_path: Path | None = None,
             return _run_view(_row_or_404(connection, str(run_id)))
 
     @app.post("/v1/runs/{run_id}/market-assessment")
-    def assess_market(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):
+    def assess_market(run_id: uuid.UUID, request: Request, _body: PlanRequest = PlanRequest()):
         run_key = str(run_id)
         with store.connection() as connection:
             row = _row_or_404(connection, run_key)
@@ -3705,17 +4490,26 @@ def create_app(db_path: Path | None = None,
             return _unavailable_market_assessment(payload, "no_market_data")
         risk_evidence = _market_risk_evidence(payload)
         allowed_risk_codes = [code for code in MARKET_RISK_CODES if code in risk_evidence]
+        routing = standalone_routing_context(
+            str(request.state.session_id), run_key, "market", payload,
+            str(request.state.correlation_id),
+        )
         try:
-            completion = complete_market(
-                payload,
-                _market_response_schema(allowed_evidence_ids, allowed_risk_codes),
-                lambda raw: _validated_market_assessment(
-                    raw, payload, allowed_evidence_ids, risk_evidence,
-                ),
-                lambda: _deterministic_market_assessment(
-                    payload, allowed_evidence_ids, risk_evidence,
-                ),
-            )
+            token = _ACTIVE_ROUTING_CONTEXT.set(routing)
+            try:
+                completion = complete_market(
+                    payload,
+                    _market_response_schema(allowed_evidence_ids, allowed_risk_codes),
+                    lambda raw: _validated_market_assessment(
+                        raw, payload, allowed_evidence_ids, risk_evidence,
+                    ),
+                    lambda: _deterministic_market_assessment(
+                        payload, allowed_evidence_ids, risk_evidence,
+                    ),
+                )
+            finally:
+                _ACTIVE_ROUTING_CONTEXT.reset(token)
+                store.release_live_round(routing.budget_id, evaluation_round=False)
             raw, provider, model, availability, fallback_reason = _completion_details(completion)
         except MarketProviderError as error:
             reason = error.reason
@@ -3749,20 +4543,29 @@ def create_app(db_path: Path | None = None,
         ).model_dump()
 
     @app.post("/v1/runs/{run_id}/service-assessment")
-    def assess_service(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):
+    def assess_service(run_id: uuid.UUID, request: Request, _body: PlanRequest = PlanRequest()):
         run_key = str(run_id)
         with store.connection() as connection:
             row = _row_or_404(connection, run_key)
             payload, allowed_evidence_ids, risk_evidence = _service_assessment_input(row)
+        routing = standalone_routing_context(
+            str(request.state.session_id), run_key, "service", payload,
+            str(request.state.correlation_id),
+        )
         try:
-            completion = complete_service(
-                payload,
-                _service_response_schema(allowed_evidence_ids),
-                lambda raw: _validated_service_assessment(
-                    raw, payload, allowed_evidence_ids, risk_evidence,
-                ),
-                lambda: _deterministic_service_assessment(payload, allowed_evidence_ids, risk_evidence),
-            )
+            token = _ACTIVE_ROUTING_CONTEXT.set(routing)
+            try:
+                completion = complete_service(
+                    payload,
+                    _service_response_schema(allowed_evidence_ids),
+                    lambda raw: _validated_service_assessment(
+                        raw, payload, allowed_evidence_ids, risk_evidence,
+                    ),
+                    lambda: _deterministic_service_assessment(payload, allowed_evidence_ids, risk_evidence),
+                )
+            finally:
+                _ACTIVE_ROUTING_CONTEXT.reset(token)
+                store.release_live_round(routing.budget_id, evaluation_round=False)
             raw, provider, model, availability, fallback_reason = _completion_details(completion)
         except MarketProviderError as error:
             reason = error.reason
@@ -4057,9 +4860,71 @@ def create_app(db_path: Path | None = None,
             evidence_ids=evidence_ids,
         ).model_dump()
 
+    def evaluate_market_role(run_id: uuid.UUID) -> dict[str, object]:
+        run_key = str(run_id)
+        with store.connection() as connection:
+            row = _row_or_404(connection, run_key)
+            payload, allowed_evidence_ids, has_market_data = _market_assessment_input(row)
+        if not has_market_data:
+            return _unavailable_market_assessment(payload, "no_market_data")
+        risk_evidence = _market_risk_evidence(payload)
+        allowed_risk_codes = [code for code in MARKET_RISK_CODES if code in risk_evidence]
+        try:
+            completion = complete_market(
+                payload,
+                _market_response_schema(allowed_evidence_ids, allowed_risk_codes),
+                lambda raw: _validated_market_assessment(
+                    raw, payload, allowed_evidence_ids, risk_evidence,
+                ),
+                lambda: _deterministic_market_assessment(
+                    payload, allowed_evidence_ids, risk_evidence,
+                ),
+            )
+            raw, provider, model, availability, fallback_reason = _completion_details(completion)
+            assessment = _validated_market_assessment(
+                raw, payload, allowed_evidence_ids, risk_evidence,
+            )
+            return MarketAssessmentResponse(
+                **assessment.model_dump(), availability=availability, provider=provider,
+                model=model, unavailable_reason=None, fallback_reason=fallback_reason,
+            ).model_dump()
+        except MarketProviderError as error:
+            return _unavailable_market_assessment(payload, error.reason)
+        except Exception:
+            return _unavailable_market_assessment(payload, "invalid_response")
+
+    def evaluate_service_role(run_id: uuid.UUID) -> dict[str, object]:
+        run_key = str(run_id)
+        with store.connection() as connection:
+            row = _row_or_404(connection, run_key)
+            payload, allowed_evidence_ids, risk_evidence = _service_assessment_input(row)
+        try:
+            completion = complete_service(
+                payload,
+                _service_response_schema(allowed_evidence_ids),
+                lambda raw: _validated_service_assessment(
+                    raw, payload, allowed_evidence_ids, risk_evidence,
+                ),
+                lambda: _deterministic_service_assessment(
+                    payload, allowed_evidence_ids, risk_evidence,
+                ),
+            )
+            raw, provider, model, availability, fallback_reason = _completion_details(completion)
+            assessment = _validated_service_assessment(
+                raw, payload, allowed_evidence_ids, risk_evidence,
+            )
+            return ServiceAssessmentResponse(
+                **assessment.model_dump(), availability=availability, provider=provider,
+                model=model, unavailable_reason=None, fallback_reason=fallback_reason,
+            ).model_dump()
+        except MarketProviderError as error:
+            return _unavailable_service_assessment(payload, error.reason)
+        except Exception:
+            return _unavailable_service_assessment(payload, "invalid_response")
+
     round_handlers: dict[EvaluationRole, Callable[[uuid.UUID], dict[str, object]]] = {
-        "market": assess_market,
-        "service": assess_service,
+        "market": evaluate_market_role,
+        "service": evaluate_service_role,
         "health_capacity": assess_health_capacity,
         "decision": assess_decision,
     }
@@ -4154,9 +5019,14 @@ def create_app(db_path: Path | None = None,
             return {"round": evaluation_round_view(connection, round_row) if round_row else None}
 
     @app.post("/v1/runs/{run_id}/evaluation-round")
-    def post_evaluation_round(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):
+    def post_evaluation_round(run_id: uuid.UUID, request: Request, _body: PlanRequest = PlanRequest()):
         run_key = str(run_id)
-        now = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        routing_limits = live_routing_limits()
+        routing_deadline_at = (
+            now_dt + timedelta(seconds=float(routing_limits["deadline_seconds"]))
+        ).isoformat()
         with store.transaction() as connection:
             run_row = _row_or_404(connection, run_key, for_update=True)
             snapshot_version = int(run_row["snapshot_version"])
@@ -4164,10 +5034,10 @@ def create_app(db_path: Path | None = None,
             round_id = str(uuid.uuid4())
             connection.execute(
                 "INSERT INTO evaluation_rounds "
-                "(round_id, run_id, snapshot_version, input_hash, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 'running', ?, ?) "
+                "(round_id, run_id, snapshot_version, input_hash, status, created_at, updated_at, routing_deadline_at) "
+                "VALUES (?, ?, ?, ?, 'running', ?, ?, ?) "
                 "ON CONFLICT(run_id, snapshot_version, input_hash) DO NOTHING",
-                (round_id, run_key, snapshot_version, digest, now, now),
+                (round_id, run_key, snapshot_version, digest, now, now, routing_deadline_at),
             )
             round_row = connection.execute(
                 "SELECT * FROM evaluation_rounds WHERE run_id = ? AND snapshot_version = ? AND input_hash = ?",
@@ -4184,6 +5054,19 @@ def create_app(db_path: Path | None = None,
                 )
             if round_row["status"] in {"stale", "complete"}:
                 return evaluation_round_view(connection, round_row)
+
+            session_id = str(run_row["session_id"])
+            round_created_at = str(round_row["created_at"])
+            stored_deadline = round_row["routing_deadline_at"]
+            if isinstance(stored_deadline, datetime):
+                round_deadline_at = stored_deadline.astimezone(timezone.utc).isoformat()
+            else:
+                round_deadline_at = str(stored_deadline)
+
+        routing_context = make_routing_context(
+            str(round_row["round_id"]), session_id, snapshot_version, digest,
+            round_created_at, round_deadline_at,
+        )
 
         for role in EVALUATION_ROLES:
             invalid_snapshot = False
@@ -4238,7 +5121,11 @@ def create_app(db_path: Path | None = None,
                 continue
 
             try:
-                result = _evaluate_round_role(role, run_id, round_handlers)
+                token = _ACTIVE_ROUTING_CONTEXT.set(routing_context)
+                try:
+                    result = _evaluate_round_role(role, run_id, round_handlers)
+                finally:
+                    _ACTIVE_ROUTING_CONTEXT.reset(token)
             except Exception:
                 result = {}
 
@@ -4310,6 +5197,7 @@ def create_app(db_path: Path | None = None,
                         role=role,
                         round_input_hash=digest,
                         assessment=assessment,
+                        routing=routing_context.receipt_for(role, role_input_hash),
                     ).model_dump()
                     _save_evaluation_role_claim(
                         connection, str(round_row["round_id"]), role,
@@ -4331,6 +5219,7 @@ def create_app(db_path: Path | None = None,
                         failure_code=failure_code,
                     )
 
+        store.release_live_round(str(round_row["round_id"]))
         with store.transaction() as connection:
             current_run = _row_or_404(connection, run_key, for_update=True)
             current_round = connection.execute(

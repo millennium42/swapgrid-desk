@@ -1,7 +1,7 @@
 """Real PostgreSQL persistence/concurrency checks; run only with an explicit test DSN."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from api import (
     CommandLeaseLost,
     POSTGRES_MIGRATIONS,
+    ProviderRoutingError,
     Store,
     _assert_command_lease,
     _claim_evaluation_role,
@@ -82,7 +83,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         ready = self.client.get("/readyz")
         self.assertEqual(ready.status_code, 200, ready.text)
         self.assertEqual(ready.json()["profile"], "postgres")
-        self.assertEqual(ready.json()["schema_version"], 6)
+        self.assertEqual(ready.json()["schema_version"], 7)
         self.assertTrue(ready.json()["database_version"].startswith("17."))
 
         with self.store.transaction() as connection:
@@ -96,6 +97,82 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
             with self.store.transaction() as connection:
                 connection.execute("DELETE FROM schema_migrations WHERE version = ?", (999,))
         self.assertEqual(self.client.get("/readyz").status_code, 200)
+
+    def test_postgres_live_session_quota_and_concurrency_reservations_are_atomic(self) -> None:
+        session_id = f"routing-quota-{uuid.uuid4()}"
+        budget_ids = [str(uuid.uuid4()) for _ in range(4)]
+        now = datetime(2020, 1, 2, 12, tzinfo=timezone.utc)
+        limits = {
+            "attempts_per_round": 8,
+            "initial_calls_per_round": 4,
+            "attempts_per_day": 120,
+            "groq_attempts_per_day": 120,
+            "cloudflare_attempts_per_day": 120,
+            "gemini_attempts_per_day": 120,
+            "rounds_per_session": 3,
+            "session_window_seconds": 900,
+            "max_concurrent_rounds": 2,
+        }
+        for index, budget_id in enumerate(budget_ids):
+            self.store.ensure_model_routing_budget(
+                budget_id, session_id, 0, f"{index + 1:064x}", now.isoformat(),
+                (now + timedelta(seconds=12)).isoformat(),
+            )
+
+        def reserve(index: int) -> str | object:
+            local = Store(profile="postgres", database_url=self.database_url)
+            try:
+                return local.reserve_model_provider_attempt(
+                    budget_id=budget_ids[index], session_id=session_id, role="market",
+                    task_id=f"pg-quota-{index}", provider="groq", model="openai/gpt-oss-20b",
+                    limits=limits, now=now,
+                )
+            except ProviderRoutingError as error:
+                return error.reason
+
+        try:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                first_wave = list(pool.map(reserve, range(3)))
+            accepted = [index for index, result in enumerate(first_wave) if not isinstance(result, str)]
+            self.assertEqual(len(accepted), 2)
+            self.assertEqual([item for item in first_wave if isinstance(item, str)], ["live_concurrency_limited"])
+            for index in accepted:
+                self.store.release_live_round(budget_ids[index], evaluation_round=False)
+
+            concurrency_rejected = next(
+                index for index, result in enumerate(first_wave) if isinstance(result, str)
+            )
+            unused = next(index for index in range(4) if index not in accepted and index != concurrency_rejected)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                final_wave = list(pool.map(reserve, (concurrency_rejected, unused)))
+            self.assertEqual(sum(not isinstance(item, str) for item in final_wave), 1, final_wave)
+            self.assertEqual([item for item in final_wave if isinstance(item, str)], ["live_quota_exhausted"])
+            accepted_final = next(
+                index for index, result in zip((concurrency_rejected, unused), final_wave)
+                if not isinstance(result, str)
+            )
+            self.store.release_live_round(budget_ids[accepted_final], evaluation_round=False)
+            with self.store.connection() as connection:
+                reservations = connection.execute(
+                    "SELECT COUNT(*) FROM live_round_reservations WHERE session_id = ?", (session_id,),
+                ).fetchone()[0]
+                daily = connection.execute(
+                    "SELECT attempts FROM model_daily_quotas WHERE quota_day = ?", (now.date().isoformat(),),
+                ).fetchone()[0]
+            self.assertEqual((reservations, daily), (3, 3))
+        finally:
+            with self.store.transaction() as connection:
+                connection.execute(
+                    "UPDATE live_round_slots SET budget_id = NULL, expires_at = NULL WHERE budget_id = ANY(?)",
+                    (budget_ids,),
+                )
+                connection.execute("DELETE FROM model_provider_attempts WHERE budget_id = ANY(?)", (budget_ids,))
+                connection.execute("DELETE FROM model_role_continuations WHERE budget_id = ANY(?)", (budget_ids,))
+                connection.execute("DELETE FROM live_round_reservations WHERE budget_id = ANY(?)", (budget_ids,))
+                connection.execute("DELETE FROM model_routing_budgets WHERE budget_id = ANY(?)", (budget_ids,))
+                connection.execute("DELETE FROM model_session_quota_locks WHERE session_id = ?", (session_id,))
+                connection.execute("DELETE FROM model_provider_daily_quotas WHERE quota_day = ?", (now.date().isoformat(),))
+                connection.execute("DELETE FROM model_daily_quotas WHERE quota_day = ?", (now.date().isoformat(),))
 
     def test_schema_four_migration_adds_claim_fields_without_losing_checkpoints(self) -> None:
         schema = f"swapgrid_v4_{uuid.uuid4().hex}"
@@ -151,7 +228,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
             self.assertTrue(migrated.ready())
             ready = migrated.readiness_info()
             self.assertIsNotNone(ready)
-            self.assertEqual(ready["schema_version"], 6)
+            self.assertEqual(ready["schema_version"], 7)
             with migrated.connection() as connection:
                 migrated_round = connection.execute(
                     "SELECT status FROM evaluation_rounds WHERE round_id = ?", (round_id,),
@@ -167,7 +244,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                 }
             self.assertEqual(migrated_round["status"], "retry")
             self.assertEqual(decision_role["status"], "pending")
-            self.assertEqual(migration_versions, {1, 2, 3, 4, 5, 6})
+            self.assertEqual(migration_versions, {1, 2, 3, 4, 5, 6, 7})
             with migrated.connection() as connection:
                 saved = connection.execute(
                     "SELECT status, brief_json, attempt, fencing_token, lease_until, worker_id "
@@ -226,7 +303,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         self.assertEqual(round_row["snapshot_version"], result["snapshot_version"])
         self.assertEqual(round_row["input_hash"], result["input_hash"])
         self.assertEqual(completed, 4)
-        self.assertEqual(migration_versions, {1, 2, 3, 4, 5, 6})
+        self.assertEqual(migration_versions, {1, 2, 3, 4, 5, 6, 7})
         self.assertEqual(candidate_sets, 1)
         self.assertEqual(quotes, 1)
         self.assertEqual(self.client.get(f"/v1/runs/{self.run_id}").json(), before_run)
@@ -308,15 +385,23 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                 "market": "completed", "service": "completed", "health_capacity": "completed",
                 "decision": "pending",
             })
-            self.assertEqual(versions, {1, 2, 3, 4, 5, 6})
+            self.assertEqual(versions, {1, 2, 3, 4, 5, 6, 7})
         finally:
             with psycopg.connect(self.database_url, autocommit=True) as raw:
                 raw.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
     def test_postgres_round_reopen_retries_only_incomplete_roles(self) -> None:
         settings: dict[str, str] = {"GROQ_ADVISOR_ENABLED": "false"}
+        failed_roles: set[str] = set()
+
+        def fail_two_roles_once(role, requested_run_id, handlers):
+            if role in {"market", "service"} and role not in failed_roles:
+                failed_roles.add(role)
+                raise RuntimeError("stubbed role worker interruption")
+            return _evaluate_round_role(role, requested_run_id, handlers)
+
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
-            with patch("api._evaluate_round_role", wraps=_evaluate_round_role) as evaluate_role:
+            with patch("api._evaluate_round_role", side_effect=fail_two_roles_once) as evaluate_role:
                 first = self.client.post(
                     f"/v1/runs/{self.run_id}/evaluation-round", json={},
                 )

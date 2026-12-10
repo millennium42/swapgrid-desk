@@ -221,6 +221,12 @@ export type AssessmentFallbackReason =
   | 'eligibility_unconfirmed'
   | 'provider_unavailable'
   | 'invalid_response'
+  | 'deadline_exceeded'
+  | 'budget_exhausted'
+  | 'live_quota_exhausted'
+  | 'daily_quota_exhausted'
+  | 'provider_daily_quota_exhausted'
+  | 'live_concurrency_limited'
 
 export type MarketAssessmentUnavailableReason = AssessmentFallbackReason | 'snapshot_changed' | 'no_market_data'
 export type ServiceAssessmentUnavailableReason = AssessmentFallbackReason | 'snapshot_changed'
@@ -309,10 +315,32 @@ export type EvaluationRole = 'market' | 'service' | 'health_capacity' | 'decisio
 export type EvaluationRoleStatus = 'pending' | 'running' | 'retry' | 'completed' | 'stale'
 export type EvaluationRoleAssessment = MarketAssessment | ServiceAssessment | HealthCapacityAssessment | EvaluationDecisionAssessment
 
+export interface EvaluationRoutingReceipt {
+  task_id: string
+  input_version: number
+  input_hash: string
+  allowed_tools: string[]
+  provider: 'groq' | 'cloudflare' | 'gemini' | null
+  model: string | null
+  usage: { input_tokens: number | null; output_tokens: number | null; basis: string }
+  latency_ms: number
+  status: string
+  availability: 'LIVE' | 'PROVIDER_FALLBACK' | 'DETERMINISTIC'
+  fallback_reason: string | null
+  budget: {
+    max_http_attempts: number
+    attempts_used: number
+    max_initial_calls: number
+    max_continuations_per_role: number
+    deadline_at: string
+  }
+}
+
 export interface EvaluationBrief {
   role: EvaluationRole
   round_input_hash: string
   assessment: EvaluationRoleAssessment
+  routing: EvaluationRoutingReceipt | null
 }
 
 export interface EvaluationRoleState {

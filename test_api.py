@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
@@ -31,6 +32,7 @@ from api import (
     _preview_mpc_action,
     _state_from_simulation,
     Store,
+    ProviderRoutingError,
     create_app,
 )
 from mpc import MPCPlanSet, PlannedCandidate, PlanningError, plan_mpc_candidate_set
@@ -79,6 +81,263 @@ class ApiContractTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.client.__exit__(None, None, None)
         self.temp_dir.cleanup()
+
+    def test_live_round_slots_and_session_window_quotas_are_atomic(self) -> None:
+        store = Store(self.db_path)
+        now = datetime.now(timezone.utc)
+        now_text = now.isoformat()
+        deadline = (now + timedelta(seconds=12)).isoformat()
+        session_id = "quota-session-fixture"
+        limits = {
+            "attempts_per_round": 8,
+            "initial_calls_per_round": 4,
+            "attempts_per_day": 120,
+            "groq_attempts_per_day": 120,
+            "cloudflare_attempts_per_day": 120,
+            "gemini_attempts_per_day": 120,
+            "rounds_per_session": 3,
+            "session_window_seconds": 900,
+            "max_concurrent_rounds": 2,
+        }
+        budget_ids = [str(uuid.uuid4()) for _ in range(4)]
+        for index, budget_id in enumerate(budget_ids):
+            store.ensure_model_routing_budget(
+                budget_id, session_id, 0, f"{index + 1:064x}", now_text, deadline,
+            )
+
+        def reserve(index: int):
+            local = Store(self.db_path)
+            try:
+                return local.reserve_model_provider_attempt(
+                    budget_id=budget_ids[index], session_id=session_id, role="market",
+                    task_id=f"task-{index}", provider="groq", model="openai/gpt-oss-20b",
+                    limits=limits, now=now,
+                )
+            except ProviderRoutingError as error:
+                return error.reason
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first_wave = list(pool.map(reserve, range(3)))
+        accepted = [index for index, value in enumerate(first_wave) if not isinstance(value, str)]
+        denied = [value for value in first_wave if isinstance(value, str)]
+        self.assertEqual(len(accepted), 2)
+        self.assertEqual(denied, ["live_concurrency_limited"])
+
+        for index in accepted:
+            store.release_live_round(budget_ids[index], evaluation_round=False)
+        third = reserve(first_wave.index("live_concurrency_limited"))
+        self.assertNotIsInstance(third, str)
+        store.release_live_round(budget_ids[first_wave.index("live_concurrency_limited")], evaluation_round=False)
+
+        fourth = reserve(3)
+        self.assertEqual(fourth, "live_quota_exhausted")
+        with store.connection() as connection:
+            counters = connection.execute(
+                "SELECT attempts FROM model_daily_quotas WHERE quota_day = ?",
+                (now.date().isoformat(),),
+            ).fetchone()
+            live_rounds = connection.execute(
+                "SELECT COUNT(*) FROM live_round_reservations WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()[0]
+        self.assertEqual(counters["attempts"], 3)
+        self.assertEqual(live_rounds, 3)
+
+    def test_global_and_provider_daily_attempt_limits_are_persisted(self) -> None:
+        store = Store(self.db_path)
+        now = datetime.now(timezone.utc)
+        deadline = (now + timedelta(seconds=12)).isoformat()
+        limits = {
+            "attempts_per_round": 8,
+            "initial_calls_per_round": 4,
+            "attempts_per_day": 2,
+            "groq_attempts_per_day": 1,
+            "cloudflare_attempts_per_day": 1,
+            "gemini_attempts_per_day": 2,
+            "rounds_per_session": 3,
+            "session_window_seconds": 900,
+            "max_concurrent_rounds": 2,
+        }
+        budget_ids = [str(uuid.uuid4()) for _ in range(4)]
+        for index, budget_id in enumerate(budget_ids):
+            store.ensure_model_routing_budget(
+                budget_id, f"daily-session-{index}", 0, f"{index + 1:064x}",
+                now.isoformat(), deadline,
+            )
+
+        def reserve(index: int, provider: str):
+            try:
+                return store.reserve_model_provider_attempt(
+                    budget_id=budget_ids[index], session_id=f"daily-session-{index}",
+                    role="market", task_id=f"daily-task-{index}", provider=provider,
+                    model={
+                        "groq": "openai/gpt-oss-20b",
+                        "cloudflare": "@cf/openai/gpt-oss-20b",
+                        "gemini": "gemini-3.5-flash-lite",
+                    }[provider],
+                    limits=limits, now=now,
+                )
+            except ProviderRoutingError as error:
+                return error.reason
+
+        groq_attempt = reserve(0, "groq")
+        self.assertNotIsInstance(groq_attempt, str)
+        store.release_live_round(budget_ids[0], evaluation_round=False)
+        self.assertEqual(reserve(1, "groq"), "provider_daily_quota_exhausted")
+        cloudflare_attempt = reserve(2, "cloudflare")
+        self.assertNotIsInstance(cloudflare_attempt, str)
+        store.release_live_round(budget_ids[2], evaluation_round=False)
+        self.assertEqual(reserve(3, "gemini"), "daily_quota_exhausted")
+
+        self.assertTrue(store.reserve_model_continuation(budget_ids[0], "market"))
+        self.assertFalse(store.reserve_model_continuation(budget_ids[0], "market"))
+
+    def test_provider_retry_after_zero_and_long_delay_persist_exact_cooldown(self) -> None:
+        store = Store(self.db_path)
+        limits = {
+            "attempts_per_round": 8,
+            "initial_calls_per_round": 4,
+            "attempts_per_day": 120,
+            "groq_attempts_per_day": 120,
+            "cloudflare_attempts_per_day": 120,
+            "rounds_per_session": 3,
+            "session_window_seconds": 900,
+            "max_concurrent_rounds": 2,
+        }
+        for provider, model, delay in (
+            ("groq", "openai/gpt-oss-20b", 0.0),
+            ("cloudflare", "@cf/openai/gpt-oss-20b", 172_800.0),
+        ):
+            now = datetime.now(timezone.utc)
+            budget_id = str(uuid.uuid4())
+            session_id = f"retry-after-{provider}"
+            store.ensure_model_routing_budget(
+                budget_id, session_id, 0, hashlib.sha256(provider.encode()).hexdigest(),
+                now.isoformat(), (now + timedelta(seconds=12)).isoformat(),
+            )
+            reservation = store.reserve_model_provider_attempt(
+                budget_id=budget_id, session_id=session_id, role="market",
+                task_id=f"retry-after-{provider}", provider=provider, model=model,
+                limits=limits, now=now,
+            )
+            expected = datetime.now(timezone.utc) + timedelta(seconds=delay)
+            store.finish_model_provider_attempt(
+                reservation, provider, "rate_limited", {}, 0, delay,
+            )
+            with store.connection() as connection:
+                state = connection.execute(
+                    "SELECT cooldown_until FROM model_provider_state WHERE provider = ?",
+                    (provider,),
+                ).fetchone()
+            persisted = datetime.fromisoformat(str(state["cooldown_until"]))
+            self.assertAlmostEqual((persisted - expected).total_seconds(), 0.0, delta=2.0)
+            store.release_live_round(budget_id, evaluation_round=False)
+
+    def test_round_initial_live_attempts_cover_each_role_once_with_four_call_cap(self) -> None:
+        store = Store(self.db_path)
+        now = datetime.now(timezone.utc)
+        budget_id = str(uuid.uuid4())
+        session_id = "four-role-initial-session"
+        store.ensure_model_routing_budget(
+            budget_id, session_id, 0, "e" * 64, now.isoformat(),
+            (now + timedelta(seconds=12)).isoformat(),
+        )
+        limits = {
+            "attempts_per_round": 8,
+            "initial_calls_per_round": 4,
+            "attempts_per_day": 120,
+            "groq_attempts_per_day": 120,
+            "rounds_per_session": 3,
+            "session_window_seconds": 900,
+            "max_concurrent_rounds": 2,
+        }
+        for role in ("market", "service", "health_capacity", "decision"):
+            store.reserve_model_provider_attempt(
+                budget_id=budget_id, session_id=session_id, role=role,
+                task_id=f"initial-{role}", provider="groq", model="openai/gpt-oss-20b",
+                limits=limits, now=now,
+            )
+        with store.connection() as connection:
+            attempts = connection.execute(
+                "SELECT role, attempt_kind FROM model_provider_attempts WHERE budget_id = ? "
+                "ORDER BY attempt_index", (budget_id,),
+            ).fetchall()
+        self.assertEqual([(row["role"], row["attempt_kind"]) for row in attempts], [
+            ("market", "initial"), ("service", "initial"),
+            ("health_capacity", "initial"), ("decision", "initial"),
+        ])
+
+    def test_model_unavailable_disables_provider_and_persists_alert(self) -> None:
+        store = Store(self.db_path)
+        now = datetime.now(timezone.utc)
+        budget_id = str(uuid.uuid4())
+        store.ensure_model_routing_budget(
+            budget_id, "model-alert-session", 0, "f" * 64, now.isoformat(),
+            (now + timedelta(seconds=12)).isoformat(),
+        )
+        reservation = store.reserve_model_provider_attempt(
+            budget_id=budget_id, session_id="model-alert-session", role="market",
+            task_id="model-unavailable-test", provider="groq", model="missing-model",
+            limits={
+                "attempts_per_round": 8,
+                "initial_calls_per_round": 4,
+                "attempts_per_day": 120,
+                "groq_attempts_per_day": 120,
+                "rounds_per_session": 3,
+                "session_window_seconds": 900,
+                "max_concurrent_rounds": 2,
+            },
+            now=now,
+        )
+        store.finish_model_provider_attempt(
+            reservation, "groq", "model_unavailable", {"total_tokens": None}, 7, None,
+        )
+        with store.connection() as connection:
+            state = connection.execute(
+                "SELECT disabled, alert_code FROM model_provider_state WHERE provider = 'groq'",
+            ).fetchone()
+            alert = connection.execute(
+                "SELECT provider, code FROM model_route_alerts ORDER BY alert_id DESC LIMIT 1",
+            ).fetchone()
+            attempt = connection.execute(
+                "SELECT status, latency_ms, usage_json FROM model_provider_attempts WHERE attempt_id = ?",
+                (reservation.attempt_id,),
+            ).fetchone()
+        self.assertTrue(state["disabled"])
+        self.assertEqual(state["alert_code"], "provider_model_unavailable")
+        self.assertEqual((alert["provider"], alert["code"]), ("groq", "provider_model_unavailable"))
+        self.assertEqual((attempt["status"], attempt["latency_ms"]), ("model_unavailable", 7))
+        self.assertEqual(json.loads(attempt["usage_json"]), {"total_tokens": None})
+
+    def test_exhausted_global_daily_quota_returns_deterministic_without_transport(self) -> None:
+        run_id = self.create_run()
+        today = datetime.now(timezone.utc).date().isoformat()
+        with Store(self.db_path).transaction() as connection:
+            connection.execute(
+                "INSERT INTO model_daily_quotas(quota_day, attempts) VALUES (?, 120) "
+                "ON CONFLICT(quota_day) DO UPDATE SET attempts = 120",
+                (today,),
+            )
+        calls: list[str] = []
+
+        def transport(request, timeout: float):
+            calls.append(request.full_url)
+            raise AssertionError("an exhausted global quota must fall back before HTTP")
+
+        settings = {
+            "MODEL_ROUTE": "groq,deterministic",
+            "GROQ_ADVISOR_ENABLED": "true",
+            "GROQ_API_KEY": "fake-quota-test-key",
+        }
+        client = self.new_client(create_app(self.db_path, provider_transport=transport))
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with client:
+                response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["availability"], "DETERMINISTIC")
+        self.assertEqual(result["fallback_reason"], "daily_quota_exhausted")
+        self.assertEqual(calls, [])
 
     def test_storage_profile_rejects_missing_or_mixed_database_configuration(self) -> None:
         with self.assertRaises(ValueError):
@@ -1889,8 +2148,101 @@ class ApiContractTest(unittest.TestCase):
         self.assertNotIn("test-secret", response.text)
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+        with Store(self.db_path).connection() as connection:
+            attempts = connection.execute(
+                "SELECT provider, model, attempt_kind, status, latency_ms, usage_json "
+                "FROM model_provider_attempts WHERE role = 'market' ORDER BY attempt_index"
+            ).fetchall()
+            groq_state = connection.execute(
+                "SELECT cooldown_until, disabled FROM model_provider_state WHERE provider = 'groq'"
+            ).fetchone()
+        self.assertEqual([(row["provider"], row["status"]) for row in attempts], [
+            ("groq", "rate_limited"), ("cloudflare", "invalid_response"), ("gemini", "validated"),
+        ])
+        self.assertEqual([row["attempt_kind"] for row in attempts], ["initial", "fallback", "fallback"])
+        self.assertTrue(all(row["model"] and row["latency_ms"] is not None for row in attempts))
+        self.assertTrue(json.loads(attempts[-1]["usage_json"])["basis"].startswith("estimated"))
+        self.assertIsNotNone(groq_state["cooldown_until"])
+        self.assertFalse(groq_state["disabled"])
 
-    def test_market_and_service_deterministic_fallback_requires_explicit_route_tail(self) -> None:
+    def test_market_auth_rejection_disables_provider_persists_alert_and_fails_over(self) -> None:
+        run_id = self.create_run()
+
+        class Response:
+            def __init__(self, body: bytes):
+                self.body = body
+                self.status = 200
+                self.headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, limit: int) -> bytes:
+                return self.body[:limit]
+
+        def transport(request, timeout: float):
+            if request.full_url.startswith("https://api.groq.com/"):
+                raise HTTPError(
+                    request.full_url, 401, "stubbed auth failure", {}, BytesIO(b""),
+                )
+            request_body = json.loads(request.data.decode("utf-8"))
+            provider_input = request_body["messages"][1]["content"].split(
+                "\nAssessment input:\n", 1,
+            )[1]
+            facts = json.loads(provider_input)
+            assessment = json.dumps({
+                "contract_version": "market-assessment.v2",
+                "snapshot_version": facts["snapshot_version"],
+                "input_hash": facts["input_hash"],
+                "status": "DEGRADED",
+                "summary": "Current gross spread is negative; net profitability is unassessed.",
+                "risk_codes": ["GROSS_SPREAD_NEGATIVE", "NO_FUTURE_PRICE_SIGNAL"],
+                "evidence_ids": ["market.current_gross_spread", "market.price_scope"],
+            })
+            return Response(json.dumps({
+                "choices": [{"message": {"content": assessment}}],
+            }).encode("utf-8"))
+
+        settings = {
+            "MODEL_ROUTE": "groq,cloudflare,deterministic",
+            "GROQ_ADVISOR_ENABLED": "true",
+            "GROQ_API_KEY": "groq-test-secret",
+            "CLOUDFLARE_PROJECT_ELIGIBILITY_CONFIRMED": "true",
+            "CLOUDFLARE_ACCOUNT_ID": "a" * 32,
+            "CLOUDFLARE_API_TOKEN": "cloudflare-test-secret",
+        }
+        client = self.new_client(create_app(self.db_path, provider_transport=transport))
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with client:
+                response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual((response.json()["availability"], response.json()["provider"]),
+                         ("PROVIDER_FALLBACK", "cloudflare"))
+        self.assertNotIn("test-secret", response.text)
+        with Store(self.db_path).connection() as connection:
+            state = connection.execute(
+                "SELECT disabled, alert_code FROM model_provider_state WHERE provider = 'groq'"
+            ).fetchone()
+            attempts = connection.execute(
+                "SELECT provider, status FROM model_provider_attempts WHERE role = 'market' "
+                "ORDER BY attempt_index"
+            ).fetchall()
+            alerts = connection.execute(
+                "SELECT provider, code FROM model_route_alerts ORDER BY alert_id"
+            ).fetchall()
+        self.assertTrue(state["disabled"])
+        self.assertEqual(state["alert_code"], "provider_auth_rejected")
+        self.assertEqual([(row["provider"], row["status"]) for row in attempts], [
+            ("groq", "auth_error"), ("cloudflare", "validated"),
+        ])
+        self.assertEqual([(row["provider"], row["code"]) for row in alerts], [
+            ("groq", "provider_auth_rejected"),
+        ])
+
+    def test_market_and_service_deterministic_route_never_issues_http(self) -> None:
         run_id = self.create_run()
         before = self.client.get(f"/v1/runs/{run_id}").json()
         trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
@@ -1923,13 +2275,85 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
 
+    def test_standalone_assessments_reserve_distinct_session_round_budgets(self) -> None:
+        run_id = self.create_run()
+        task_ids: list[str] = []
+
+        class Response:
+            def __init__(self, body: bytes):
+                self.body = body
+                self.status = 200
+                self.headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, limit: int) -> bytes:
+                return self.body[:limit]
+
+        def transport(request, timeout: float):
+            body = json.loads(request.data.decode("utf-8"))
+            content = body["messages"][1]["content"]
+            if "\nAssessment input:\n" in content:
+                content = content.split("\nAssessment input:\n", 1)[1]
+            facts = json.loads(content)
+            task_ids.append(facts["routing_contract"]["task_id"])
+            result = json.dumps({
+                "contract_version": "market-assessment.v2",
+                "snapshot_version": facts["snapshot_version"],
+                "input_hash": facts["input_hash"],
+                "status": "DEGRADED",
+                "summary": "Current gross spread is negative; net profitability is unassessed.",
+                "risk_codes": ["GROSS_SPREAD_NEGATIVE", "NO_FUTURE_PRICE_SIGNAL"],
+                "evidence_ids": ["market.current_gross_spread", "market.price_scope"],
+            })
+            return Response(json.dumps({
+                "choices": [{"message": {"content": result}}],
+            }).encode("utf-8"))
+
+        settings = {
+            "MODEL_ROUTE": "groq",
+            "GROQ_ADVISOR_ENABLED": "true",
+            "GROQ_API_KEY": "synthetic-test-key",
+        }
+        client = self.new_client(create_app(self.db_path, provider_transport=transport))
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with client:
+                responses = [
+                    client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+                    for _ in range(4)
+                ]
+
+        self.assertTrue(all(response.status_code == 200 for response in responses))
+        results = [response.json() for response in responses]
+        self.assertEqual([item["availability"] for item in results], [
+            "LIVE", "LIVE", "LIVE", "DETERMINISTIC",
+        ], results)
+        self.assertEqual(results[-1]["fallback_reason"], "live_quota_exhausted")
+        self.assertEqual(task_ids, list(dict.fromkeys(task_ids)))
+        self.assertEqual(len(task_ids), 3)
+        with Store(self.db_path).connection() as connection:
+            session_id = connection.execute(
+                "SELECT session_id FROM runs WHERE run_id = ?", (run_id,),
+            ).fetchone()["session_id"]
+            reservations = connection.execute(
+                "SELECT COUNT(*) FROM live_round_reservations WHERE session_id = ?", (session_id,),
+            ).fetchone()[0]
+            attempts = connection.execute(
+                "SELECT COUNT(*) FROM model_provider_attempts WHERE role = 'market'",
+            ).fetchone()[0]
+        self.assertEqual((reservations, attempts), (3, 3))
+
     def test_evaluation_round_persists_allowlisted_briefs_and_is_idempotent(self) -> None:
         run_id = self.create_run()
         run_before = self.client.get(f"/v1/runs/{run_id}").json()
         trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
         settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
-            with patch("provider_routing._PROVIDER_OPENER.open") as provider_http:
+            with patch("provider_routing._provider_transport") as provider_http:
                 first = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
                 second = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
                 provider_http.assert_not_called()
@@ -1956,6 +2380,14 @@ class ApiContractTest(unittest.TestCase):
         self.assertNotIn("decision_id", json.dumps(result).lower())
         self.assertNotIn("prompt", json.dumps(result).lower())
         self.assertNotIn("chain_of_thought", json.dumps(result).lower())
+        for item in result["roles"]:
+            routing = item["brief"]["routing"]
+            self.assertEqual(routing["input_hash"], item["brief"]["assessment"]["input_hash"])
+            self.assertEqual(routing["input_version"], result["snapshot_version"])
+            self.assertEqual(routing["allowed_tools"], [])
+            self.assertEqual(routing["availability"], "DETERMINISTIC")
+            self.assertIsNone(routing["provider"])
+            self.assertIsNone(routing["model"])
         with Store(self.db_path).connection() as connection:
             run_row = connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             self.assertEqual(connection.execute(
@@ -2076,7 +2508,7 @@ class ApiContractTest(unittest.TestCase):
                 "market": "completed", "service": "completed", "health_capacity": "completed",
                 "decision": "pending",
             })
-            self.assertEqual(migration_versions, {1, 2, 3, 4, 5, 6})
+            self.assertEqual(migration_versions, {1, 2, 3, 4, 5, 6, 7})
             claim = connection.execute(
                 "SELECT attempt, lease_until, fencing_token, worker_id FROM evaluation_briefs "
                 "WHERE round_id = ? AND role = 'market'",
@@ -2134,8 +2566,16 @@ class ApiContractTest(unittest.TestCase):
     def test_evaluation_round_resumes_after_reopen_and_retries_only_pending_roles(self) -> None:
         run_id = self.create_run()
         settings: dict[str, str] = {"GROQ_ADVISOR_ENABLED": "false"}
+        failed_roles: set[str] = set()
+
+        def fail_two_roles_once(role, requested_run_id, handlers):
+            if role in {"market", "service"} and role not in failed_roles:
+                failed_roles.add(role)
+                raise RuntimeError("stubbed role worker interruption")
+            return _evaluate_round_role(role, requested_run_id, handlers)
+
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
-            with patch("api._evaluate_round_role", wraps=_evaluate_round_role) as evaluate_role:
+            with patch("api._evaluate_round_role", side_effect=fail_two_roles_once) as evaluate_role:
                 first = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
                 self.assertEqual(first.status_code, 200, first.text)
                 first_result = first.json()
@@ -2559,7 +2999,7 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(final_run, after_event["run"])
         self.assertEqual(final_trace, after_event["trace"])
 
-    def test_market_assessment_without_secret_is_unavailable(self) -> None:
+    def test_market_assessment_without_secret_is_deterministic(self) -> None:
         run_id = self.create_run()
         settings = {"GROQ_API_KEY": "", "GROQ_ADVISOR_ENABLED": "true"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
@@ -2568,11 +3008,14 @@ class ApiContractTest(unittest.TestCase):
                 response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
         result = response.json()
         self.assertEqual((response.status_code, result["availability"], result["status"]),
-                         (200, "UNAVAILABLE", "ABSTAIN"))
-        self.assertEqual(result["unavailable_reason"], "secret_missing")
+                         (200, "DETERMINISTIC", "DEGRADED"))
+        self.assertEqual(result["fallback_reason"], "secret_missing")
+        self.assertIsNone(result["unavailable_reason"])
+        self.assertIsNone(result["provider"])
+        self.assertIsNone(result["model"])
         self.assertNotIn("GROQ_API_KEY", response.text)
 
-    def test_market_assessment_requires_explicit_opt_in_before_network(self) -> None:
+    def test_market_assessment_without_opt_in_is_deterministic_without_http(self) -> None:
         run_id = self.create_run()
         settings = {"GROQ_API_KEY": "dummy-test-key"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
@@ -2583,8 +3026,11 @@ class ApiContractTest(unittest.TestCase):
                 provider_client.assert_not_called()
         result = response.json()
         self.assertEqual((response.status_code, result["availability"], result["status"]),
-                         (200, "UNAVAILABLE", "ABSTAIN"))
-        self.assertEqual(result["unavailable_reason"], "provider_disabled")
+                         (200, "DETERMINISTIC", "DEGRADED"))
+        self.assertEqual(result["fallback_reason"], "provider_disabled")
+        self.assertIsNone(result["unavailable_reason"])
+        self.assertIsNone(result["provider"])
+        self.assertIsNone(result["model"])
 
     def test_service_assessment_accepts_only_server_evidence_and_minimal_service_facts(self) -> None:
         run_id = self.create_run()
@@ -2824,7 +3270,7 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(response.json()["status"], "ABSTAIN")
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["snapshot_version"], 1)
 
-    def test_service_assessment_without_secret_is_unavailable_without_http(self) -> None:
+    def test_service_assessment_without_secret_is_deterministic_without_http(self) -> None:
         run_id = self.create_run()
         settings = {"GROQ_API_KEY": "", "GROQ_ADVISOR_ENABLED": "true"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
@@ -2835,11 +3281,11 @@ class ApiContractTest(unittest.TestCase):
                 provider_client.assert_not_called()
         result = response.json()
         self.assertEqual((response.status_code, result["availability"], result["status"]),
-                         (200, "UNAVAILABLE", "ABSTAIN"))
-        self.assertEqual(result["unavailable_reason"], "secret_missing")
+                         (200, "DETERMINISTIC", "OK"))
+        self.assertEqual(result["fallback_reason"], "secret_missing")
         self.assertNotIn("GROQ_API_KEY", response.text)
 
-    def test_service_assessment_requires_opt_in_before_http_or_secret_read(self) -> None:
+    def test_service_assessment_without_opt_in_is_deterministic_without_http_or_secret_read(self) -> None:
         run_id = self.create_run()
 
         def env_get(key: str, default: str | None = None):
@@ -2857,8 +3303,8 @@ class ApiContractTest(unittest.TestCase):
                 provider_client.assert_not_called()
         result = response.json()
         self.assertEqual((response.status_code, result["availability"], result["status"]),
-                         (200, "UNAVAILABLE", "ABSTAIN"))
-        self.assertEqual(result["unavailable_reason"], "provider_disabled")
+                         (200, "DETERMINISTIC", "OK"))
+        self.assertEqual(result["fallback_reason"], "provider_disabled")
 
     def test_health_capacity_assessment_is_versioned_synthetic_allowlisted_and_read_only(self) -> None:
         run_id = self.create_run()
