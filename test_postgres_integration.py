@@ -14,7 +14,16 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import psycopg
 from fastapi.testclient import TestClient
 
-from api import CommandLeaseLost, Store, _assert_command_lease, create_app
+from api import (
+    CommandLeaseLost,
+    POSTGRES_MIGRATIONS,
+    Store,
+    _assert_command_lease,
+    _claim_evaluation_role,
+    _evaluate_round_role,
+    _save_evaluation_role_claim,
+    create_app,
+)
 
 
 TEST_DATABASE_URL = os.environ.get("SWAPGRID_TEST_DATABASE_URL")
@@ -73,7 +82,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         ready = self.client.get("/readyz")
         self.assertEqual(ready.status_code, 200, ready.text)
         self.assertEqual(ready.json()["profile"], "postgres")
-        self.assertEqual(ready.json()["schema_version"], 4)
+        self.assertEqual(ready.json()["schema_version"], 5)
         self.assertTrue(ready.json()["database_version"].startswith("17."))
 
         with self.store.transaction() as connection:
@@ -87,6 +96,76 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
             with self.store.transaction() as connection:
                 connection.execute("DELETE FROM schema_migrations WHERE version = ?", (999,))
         self.assertEqual(self.client.get("/readyz").status_code, 200)
+
+    def test_schema_four_migration_adds_claim_fields_without_losing_checkpoints(self) -> None:
+        schema = f"swapgrid_v4_{uuid.uuid4().hex}"
+        parts = urlsplit(self.database_url)
+        query = [(key, value) for key, value in parse_qsl(parts.query) if key != "options"]
+        query.append(("options", f"-csearch_path={schema}"))
+        legacy_dsn = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+        run_id = str(uuid.uuid4())
+        round_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            with psycopg.connect(self.database_url, autocommit=True) as raw:
+                raw.execute(f'CREATE SCHEMA "{schema}"')
+            legacy = Store(profile="postgres", database_url=legacy_dsn)
+            with legacy.connection() as connection:
+                with connection.raw.transaction():
+                    connection.execute(
+                        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, "
+                        "name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+                    )
+                    for version, name in POSTGRES_MIGRATIONS[:4]:
+                        if version == 1:
+                            Store._postgres_migration_1(connection)
+                        elif version == 2:
+                            legacy._postgres_migration_2(connection)
+                        elif version == 3:
+                            legacy._postgres_migration_3(connection)
+                        elif version == 4:
+                            Store._postgres_migration_4(connection)
+                        connection.execute(
+                            "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                            (version, name, now),
+                        )
+                    connection.execute(
+                        "INSERT INTO runs(run_id, scenario_id, scenario_version, snapshot_version, "
+                        "state_json, created_at, session_id) VALUES (?, 'appendix-a', '2.0', 0, '{}', ?, NULL)",
+                        (run_id, now),
+                    )
+                    connection.execute(
+                        "INSERT INTO evaluation_rounds(round_id, run_id, snapshot_version, input_hash, "
+                        "status, created_at, updated_at) VALUES (?, ?, 0, 'v4-round-hash', 'complete', ?, ?)",
+                        (round_id, run_id, now, now),
+                    )
+                    connection.execute(
+                        "INSERT INTO evaluation_briefs(round_id, role, status, role_input_hash, "
+                        "brief_json, failure_code, updated_at) VALUES (?, 'market', 'completed', "
+                        "'v4-role-hash', '{\"preserved\":true}', NULL, ?)",
+                        (round_id, now),
+                    )
+
+            migrated = Store(profile="postgres", database_url=legacy_dsn)
+            migrated.initialize()
+            self.assertTrue(migrated.ready())
+            ready = migrated.readiness_info()
+            self.assertIsNotNone(ready)
+            self.assertEqual(ready["schema_version"], 5)
+            with migrated.connection() as connection:
+                saved = connection.execute(
+                    "SELECT status, brief_json, attempt, fencing_token, lease_until, worker_id "
+                    "FROM evaluation_briefs WHERE round_id = ? AND role = 'market'",
+                    (round_id,),
+                ).fetchone()
+            self.assertEqual(saved["status"], "completed")
+            self.assertEqual(json.loads(saved["brief_json"]), {"preserved": True})
+            self.assertEqual((saved["attempt"], saved["fencing_token"]), (0, 0))
+            self.assertIsNone(saved["lease_until"])
+            self.assertIsNone(saved["worker_id"])
+        finally:
+            with psycopg.connect(self.database_url, autocommit=True) as raw:
+                raw.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
     def test_persisted_evaluation_round_uses_postgres_checkpoints(self) -> None:
         settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
@@ -115,6 +194,185 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         self.assertEqual(round_row["snapshot_version"], result["snapshot_version"])
         self.assertEqual(round_row["input_hash"], result["input_hash"])
         self.assertEqual(completed, 3)
+
+    def test_postgres_round_reopen_retries_only_incomplete_roles(self) -> None:
+        settings: dict[str, str] = {"GROQ_ADVISOR_ENABLED": "false"}
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with patch("api._evaluate_round_role", wraps=_evaluate_round_role) as evaluate_role:
+                first = self.client.post(
+                    f"/v1/runs/{self.run_id}/evaluation-round", json={},
+                )
+                self.assertEqual(first.status_code, 200, first.text)
+                first_result = first.json()
+                self.assertEqual(first_result["status"], "retry")
+                self.assertEqual(first_result["pending_roles"], ["market", "service"])
+                self.assertEqual(
+                    [call.args[0] for call in evaluate_role.call_args_list],
+                    ["market", "service", "health_capacity"],
+                )
+
+                settings["MODEL_ROUTE"] = "deterministic"
+                reopened = TestClient(
+                    create_app(app_profile="postgres", database_url=self.database_url),
+                    client=("127.0.0.1", 50001),
+                )
+                session_token = self.client.cookies.get("swapgrid_session")
+                self.assertTrue(session_token)
+                reopened.cookies.set("swapgrid_session", session_token)
+                with reopened:
+                    resumed = reopened.post(
+                        f"/v1/runs/{self.run_id}/evaluation-round", json={},
+                    )
+                    self.assertEqual(resumed.status_code, 200, resumed.text)
+
+                resumed_result = resumed.json()
+                self.assertEqual(resumed_result["round_id"], first_result["round_id"])
+                self.assertEqual(resumed_result["status"], "complete")
+                self.assertEqual(resumed_result["pending_roles"], [])
+                self.assertEqual(
+                    [call.args[0] for call in evaluate_role.call_args_list],
+                    ["market", "service", "health_capacity", "market", "service"],
+                )
+                with self.store.connection() as connection:
+                    attempts = connection.execute(
+                        "SELECT role, attempt, fencing_token FROM evaluation_briefs "
+                        "WHERE round_id = ? ORDER BY role",
+                        (first_result["round_id"],),
+                    ).fetchall()
+                self.assertEqual(
+                    [(row["role"], row["attempt"], row["fencing_token"]) for row in attempts],
+                    [("health_capacity", 1, 1), ("market", 2, 2), ("service", 2, 2)],
+                )
+
+    def test_evaluation_role_claims_are_atomic_and_fence_takeover_across_instances(self) -> None:
+        run_before = self.client.get(f"/v1/runs/{self.run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{self.run_id}/trace").json()
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            response = self.client.post(f"/v1/runs/{self.run_id}/evaluation-round", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        round_id = response.json()["round_id"]
+        with self.store.transaction() as connection:
+            brief = connection.execute(
+                "SELECT role_input_hash FROM evaluation_briefs WHERE round_id = ? AND role = 'market'",
+                (round_id,),
+            ).fetchone()
+            self.assertIsNotNone(brief)
+            connection.execute(
+                "UPDATE evaluation_briefs SET status = 'pending', role_input_hash = NULL, "
+                "brief_json = NULL, failure_code = NULL, attempt = 0, fencing_token = 0, "
+                "lease_until = NULL, worker_id = NULL WHERE round_id = ? AND role = 'market'",
+                (round_id,),
+            )
+            connection.execute(
+                "UPDATE evaluation_rounds SET status = 'retry' WHERE round_id = ?", (round_id,),
+            )
+
+        stores = [Store(profile="postgres", database_url=self.database_url) for _ in range(8)]
+        claim_barrier = threading.Barrier(len(stores))
+
+        def claim(store: Store):
+            claim_barrier.wait(timeout=10)
+            with store.transaction() as connection:
+                return _claim_evaluation_role(connection, round_id, "market", "market-role-hash")
+
+        with ThreadPoolExecutor(max_workers=len(stores)) as pool:
+            first_claims = [result for result in pool.map(claim, stores) if result is not None]
+        self.assertEqual(len(first_claims), 1)
+        first_token, first_worker = first_claims[0]
+        self.assertEqual(first_token, 1)
+
+        with self.store.transaction() as connection:
+            connection.execute(
+                "UPDATE evaluation_briefs SET lease_until = ? "
+                "WHERE round_id = ? AND role = 'market'",
+                ("2000-01-01T00:00:00+00:00", round_id),
+            )
+        takeover_barrier = threading.Barrier(len(stores))
+
+        def reclaim(store: Store):
+            takeover_barrier.wait(timeout=10)
+            with store.transaction() as connection:
+                return _claim_evaluation_role(connection, round_id, "market", "market-role-hash")
+
+        with ThreadPoolExecutor(max_workers=len(stores)) as pool:
+            second_claims = [result for result in pool.map(reclaim, stores) if result is not None]
+        self.assertEqual(len(second_claims), 1)
+        second_token, second_worker = second_claims[0]
+        self.assertEqual(second_token, 2)
+        self.assertNotEqual(first_worker, second_worker)
+
+        with self.store.transaction() as connection:
+            old_saved = _save_evaluation_role_claim(
+                connection, round_id, "market", first_token, first_worker,
+                status="completed", brief_json='{"summary":"expired"}', failure_code=None,
+            )
+            new_saved = _save_evaluation_role_claim(
+                connection, round_id, "market", second_token, second_worker,
+                status="completed", brief_json='{"summary":"current"}', failure_code=None,
+            )
+        self.assertFalse(old_saved)
+        self.assertTrue(new_saved)
+        with self.store.connection() as connection:
+            saved = connection.execute(
+                "SELECT status, attempt, fencing_token, brief_json FROM evaluation_briefs "
+                "WHERE round_id = ? AND role = 'market'",
+                (round_id,),
+            ).fetchone()
+        self.assertEqual((saved["status"], saved["attempt"], saved["fencing_token"]),
+                         ("completed", 2, 2))
+        self.assertEqual(json.loads(saved["brief_json"]), {"summary": "current"})
+        self.assertEqual(self.client.get(f"/v1/runs/{self.run_id}").json(), run_before)
+        self.assertEqual(self.client.get(f"/v1/runs/{self.run_id}/trace").json(), trace_before)
+
+    def test_late_postgres_round_result_after_snapshot_change_is_discarded(self) -> None:
+        run_before = self.client.get(f"/v1/runs/{self.run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{self.run_id}/trace").json()
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        state_after_event: dict[str, object] = {}
+
+        def return_late_result(role, requested_run_id, handlers):
+            result = _evaluate_round_role(role, requested_run_id, handlers)
+            if role == "market":
+                changed = self.client.post(f"/v1/runs/{self.run_id}/events", json={
+                    "type": "reservation.created",
+                    "expected_version": 0,
+                    "idempotency_key": f"pg-round-stale-{uuid.uuid4()}",
+                    "reservation_id": "pg-round-stale-swap",
+                    "family": "X",
+                    "due_at": "17:15",
+                    "min_energy_kwh": 4.25,
+                })
+                self.assertEqual(changed.status_code, 202, changed.text)
+                settled = self.client.get(
+                    f"/v1/runs/{self.run_id}/commands/{changed.json()['command_id']}"
+                )
+                self.assertEqual(settled.status_code, 200, settled.text)
+                self.assertEqual(settled.json()["status"], "applied")
+                state_after_event["run"] = self.client.get(f"/v1/runs/{self.run_id}").json()
+                state_after_event["trace"] = self.client.get(f"/v1/runs/{self.run_id}/trace").json()
+            return result
+
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with patch("api._evaluate_round_role", side_effect=return_late_result):
+                response = self.client.post(
+                    f"/v1/runs/{self.run_id}/evaluation-round", json={},
+                )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["status"], "stale")
+        market = next(item for item in result["roles"] if item["role"] == "market")
+        self.assertEqual(market["status"], "stale")
+        self.assertIsNone(market["brief"])
+        self.assertEqual(market["failure_code"], "snapshot_changed")
+        self.assertEqual(self.client.get(f"/v1/runs/{self.run_id}").json(), state_after_event["run"])
+        self.assertEqual(self.client.get(f"/v1/runs/{self.run_id}/trace").json(), state_after_event["trace"])
+        self.assertEqual(state_after_event["run"]["ledger"], run_before["ledger"])
+        self.assertEqual(
+            state_after_event["trace"]["items"][:len(trace_before["items"])],
+            trace_before["items"],
+        )
+        self.assertEqual(self.client.get(f"/v1/runs/{self.run_id}/evaluation-round").json(), {"round": None})
 
     def test_legacy_schema_migration_preserves_run_ledger_and_command_receipt(self) -> None:
         schema = f"swapgrid_legacy_{uuid.uuid4().hex}"

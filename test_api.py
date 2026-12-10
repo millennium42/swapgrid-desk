@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
 import uuid
 from contextlib import closing
@@ -2032,6 +2033,135 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), state_after_event["trace"])
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], state_after_event["ledger"])
         self.assertIsNone(self.client.get(f"/v1/runs/{run_id}/evaluation-round").json()["round"])
+
+    def test_evaluation_round_claims_are_atomic_across_sqlite_app_instances(self) -> None:
+        run_id = self.create_run()
+        run_before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        second_client = self.new_client(create_app(self.db_path))
+        market_entered = threading.Event()
+        release_market = threading.Event()
+        calls: dict[str, int] = {"market": 0, "service": 0, "health_capacity": 0}
+        calls_lock = threading.Lock()
+        original = _evaluate_round_role
+
+        def controlled_role(role, requested_run_id, handlers):
+            with calls_lock:
+                calls[role] += 1
+                role_call = calls[role]
+            if role == "market" and role_call == 1:
+                market_entered.set()
+                if not release_market.wait(timeout=10):
+                    raise TimeoutError("the first market claim was not released")
+            return original(role, requested_run_id, handlers)
+
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        with second_client, patch(
+            "api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default),
+        ), patch("api._evaluate_round_role", side_effect=controlled_role):
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="round-claims") as pool:
+                first_future = pool.submit(
+                    self.client.post, f"/v1/runs/{run_id}/evaluation-round", json={},
+                )
+                try:
+                    self.assertTrue(market_entered.wait(timeout=5), "the first instance did not claim market")
+                    second = second_client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+                    self.assertEqual(second.status_code, 200, second.text)
+                    self.assertEqual(second.json()["status"], "running")
+                finally:
+                    release_market.set()
+                first = first_future.result(timeout=10)
+
+        self.assertEqual(first.status_code, 200, first.text)
+        final_round = self.client.get(f"/v1/runs/{run_id}/evaluation-round").json()["round"]
+        self.assertEqual(final_round["status"], "complete")
+        self.assertEqual(calls, {"market": 1, "service": 1, "health_capacity": 1})
+        with Store(self.db_path).connection() as connection:
+            claims = connection.execute(
+                "SELECT role, status, attempt, fencing_token FROM evaluation_briefs "
+                "WHERE round_id = ? ORDER BY role",
+                (final_round["round_id"],),
+            ).fetchall()
+        self.assertEqual(
+            [(row["status"], row["attempt"], row["fencing_token"]) for row in claims],
+            [("completed", 1, 1)] * 3,
+        )
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), run_before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_evaluation_round_takeover_fences_late_sqlite_worker(self) -> None:
+        run_id = self.create_run()
+        run_before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        second_client = self.new_client(create_app(self.db_path))
+        old_worker_entered = threading.Event()
+        release_old_worker = threading.Event()
+        market_calls = 0
+        calls_lock = threading.Lock()
+        original = _evaluate_round_role
+
+        def controlled_role(role, requested_run_id, handlers):
+            nonlocal market_calls
+            result = original(role, requested_run_id, handlers)
+            if role == "market":
+                with calls_lock:
+                    market_calls += 1
+                    claim_number = market_calls
+                if claim_number == 1:
+                    result["summary"] = "expired worker result"
+                    old_worker_entered.set()
+                    if not release_old_worker.wait(timeout=10):
+                        raise TimeoutError("the expired worker was not released")
+                else:
+                    result["summary"] = "takeover worker result"
+            return result
+
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+        with second_client, patch(
+            "api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default),
+        ), patch("api._evaluate_round_role", side_effect=controlled_role):
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="expired-round") as pool:
+                old_future = pool.submit(
+                    self.client.post, f"/v1/runs/{run_id}/evaluation-round", json={},
+                )
+                try:
+                    self.assertTrue(old_worker_entered.wait(timeout=5), "the first role claim did not start")
+                    with Store(self.db_path).transaction() as connection:
+                        round_row = connection.execute(
+                            "SELECT round_id FROM evaluation_rounds WHERE run_id = ?",
+                            (run_id,),
+                        ).fetchone()
+                        connection.execute(
+                            "UPDATE evaluation_briefs SET lease_until = '2000-01-01T00:00:00+00:00' "
+                            "WHERE round_id = ? AND role = 'market'",
+                            (round_row["round_id"],),
+                        )
+                    takeover = second_client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+                    self.assertEqual(takeover.status_code, 200, takeover.text)
+                    self.assertEqual(takeover.json()["status"], "complete")
+                    market = next(item for item in takeover.json()["roles"] if item["role"] == "market")
+                    self.assertEqual(
+                        market["brief"]["assessment"]["summary"], "takeover worker result",
+                    )
+                finally:
+                    release_old_worker.set()
+                old_response = old_future.result(timeout=10)
+
+        self.assertEqual(old_response.status_code, 200, old_response.text)
+        with Store(self.db_path).connection() as connection:
+            saved = connection.execute(
+                "SELECT status, attempt, fencing_token, brief_json FROM evaluation_briefs "
+                "WHERE round_id = ? AND role = 'market'",
+                (takeover.json()["round_id"],),
+            ).fetchone()
+        self.assertEqual((saved["status"], saved["attempt"], saved["fencing_token"]),
+                         ("completed", 2, 2))
+        self.assertEqual(
+            json.loads(saved["brief_json"])["assessment"]["summary"], "takeover worker result",
+        )
+        self.assertEqual(market_calls, 2)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), run_before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
 
     def test_three_provider_failures_return_identified_deterministic_fallback(self) -> None:
         run_id = self.create_run()

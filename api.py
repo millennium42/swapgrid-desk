@@ -158,13 +158,15 @@ class _PostgresConnection:
         self.raw.close()
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 POSTGRES_MIGRATIONS = (
     (1, "001_core_tables"),
     (2, "002_command_receipts_and_fencing"),
     (3, "003_candidate_sets_and_session_scope"),
     (4, "004_persisted_evaluation_rounds"),
+    (5, "005_durable_evaluation_role_claims"),
 )
+EVALUATION_ROLE_LEASE_SECONDS = 30
 
 
 class StrictRequest(BaseModel):
@@ -1514,6 +1516,76 @@ def _evaluate_round_role(
     return handlers[role](run_id)
 
 
+def _claim_evaluation_role(
+    connection,
+    round_id: str,
+    role: EvaluationRole,
+    role_input_hash: str | None,
+) -> tuple[int, str] | None:
+    """Atomically lease one unfinished role and advance its fencing token."""
+    worker_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    if getattr(connection, "dialect", "sqlite") == "postgres":
+        lease_expression = "clock_timestamp() + (? * INTERVAL '1 second')"
+        expired_expression = "lease_until IS NULL OR lease_until <= clock_timestamp()"
+        parameters = (
+            role_input_hash, EVALUATION_ROLE_LEASE_SECONDS,
+            worker_id, now, round_id, role,
+        )
+    else:
+        lease_expression = "strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', ?)"
+        expired_expression = "lease_until IS NULL OR julianday(lease_until) <= julianday('now')"
+        parameters = (
+            role_input_hash, f"+{EVALUATION_ROLE_LEASE_SECONDS} seconds",
+            worker_id, now, round_id, role,
+        )
+    statement = (
+        "UPDATE evaluation_briefs SET role_input_hash = ?, "
+        f"lease_until = {lease_expression}, "
+        "attempt = attempt + 1, fencing_token = fencing_token + 1, worker_id = ?, "
+        "status = 'running', brief_json = NULL, failure_code = NULL, updated_at = ? "
+        "WHERE round_id = ? AND role = ? AND (status IN ('pending', 'retry') OR "
+        f"(status = 'running' AND ({expired_expression})))"
+    )
+    changed = connection.execute(statement, parameters).rowcount
+    if changed != 1:
+        return None
+    claim = connection.execute(
+        "SELECT fencing_token FROM evaluation_briefs WHERE round_id = ? AND role = ? AND worker_id = ?",
+        (round_id, role, worker_id),
+    ).fetchone()
+    if claim is None:
+        return None
+    return int(claim["fencing_token"]), worker_id
+
+
+def _save_evaluation_role_claim(
+    connection,
+    round_id: str,
+    role: EvaluationRole,
+    fencing_token: int,
+    worker_id: str,
+    *,
+    status: Literal["completed", "retry", "stale"],
+    brief_json: str | None,
+    failure_code: str | None,
+) -> bool:
+    """Persist a role result only while its lease and fencing token are current."""
+    now = datetime.now(timezone.utc).isoformat()
+    if getattr(connection, "dialect", "sqlite") == "postgres":
+        lease_condition = "lease_until > clock_timestamp()"
+    else:
+        lease_condition = "julianday(lease_until) > julianday('now')"
+    changed = connection.execute(
+        "UPDATE evaluation_briefs SET status = ?, brief_json = ?, failure_code = ?, "
+        "lease_until = NULL, worker_id = NULL, updated_at = ? "
+        "WHERE round_id = ? AND role = ? AND status = 'running' AND fencing_token = ? "
+        f"AND worker_id = ? AND {lease_condition}",
+        (status, brief_json, failure_code, now, round_id, role, fencing_token, worker_id),
+    ).rowcount
+    return changed == 1
+
+
 def _build_health_capacity_assessment(payload: dict[str, object]) -> dict[str, object]:
     packs = payload["packs"]
     observations = [
@@ -2529,6 +2601,10 @@ class Store:
                         'provider_disabled', 'secret_missing', 'eligibility_unconfirmed',
                         'provider_unavailable', 'invalid_response', 'invalid_snapshot', 'snapshot_changed'
                     )),
+                    attempt INTEGER NOT NULL DEFAULT 0,
+                    lease_until TEXT,
+                    fencing_token INTEGER NOT NULL DEFAULT 0,
+                    worker_id TEXT,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (round_id, role),
                     CHECK ((status = 'completed' AND brief_json IS NOT NULL) OR
@@ -2558,6 +2634,22 @@ class Store:
             for name, definition in command_additions.items():
                 if name not in command_columns:
                     connection.execute(f"ALTER TABLE commands ADD COLUMN {name} {definition}")
+            brief_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(evaluation_briefs)")
+            }
+            brief_additions = {
+                "attempt": "INTEGER NOT NULL DEFAULT 0",
+                "lease_until": "TEXT",
+                "fencing_token": "INTEGER NOT NULL DEFAULT 0",
+                "worker_id": "TEXT",
+            }
+            for name, definition in brief_additions.items():
+                if name not in brief_columns:
+                    connection.execute(f"ALTER TABLE evaluation_briefs ADD COLUMN {name} {definition}")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS evaluation_briefs_for_lease "
+                "ON evaluation_briefs(round_id, status, lease_until)"
+            )
             command_rows = connection.execute(
                 "SELECT * FROM commands WHERE command_id IS NULL OR created_at IS NULL "
                 "OR updated_at IS NULL OR (status = 'applied' AND receipt_json IS NULL)"
@@ -2697,6 +2789,8 @@ class Store:
                         self._postgres_migration_3(connection)
                     elif version == 4:
                         self._postgres_migration_4(connection)
+                    elif version == 5:
+                        self._postgres_migration_5(connection)
                     connection.execute(
                         "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                         (version, name, datetime.now(timezone.utc).isoformat()),
@@ -2936,6 +3030,27 @@ class Store:
             if statement.strip():
                 connection.execute(statement)
 
+    @staticmethod
+    def _postgres_migration_5(connection) -> None:
+        connection.execute(
+            "ALTER TABLE evaluation_briefs ADD COLUMN IF NOT EXISTS "
+            "attempt INTEGER NOT NULL DEFAULT 0"
+        )
+        connection.execute(
+            "ALTER TABLE evaluation_briefs ADD COLUMN IF NOT EXISTS lease_until TIMESTAMPTZ"
+        )
+        connection.execute(
+            "ALTER TABLE evaluation_briefs ADD COLUMN IF NOT EXISTS "
+            "fencing_token BIGINT NOT NULL DEFAULT 0"
+        )
+        connection.execute(
+            "ALTER TABLE evaluation_briefs ADD COLUMN IF NOT EXISTS worker_id TEXT"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS evaluation_briefs_for_lease "
+            "ON evaluation_briefs(round_id, status, lease_until)"
+        )
+
     def readiness_info(self) -> dict[str, object] | None:
         if self.initialization_error is not None:
             try:
@@ -3001,6 +3116,10 @@ class Store:
                 if not {"round_id", "role", "status", "brief_json"}.issubset(
                     columns("evaluation_briefs")
                 ):
+                    return None
+                if not {
+                    "attempt", "lease_until", "fencing_token", "worker_id",
+                }.issubset(columns("evaluation_briefs")):
                     return None
                 return {
                     "status": "ready",
@@ -3267,28 +3386,6 @@ def create_app(db_path: Path | None = None,
         database_url=configured_database_url,
     )
     provider_router = ProviderRouter(transport=provider_transport)
-    evaluation_lock_guard = threading.Lock()
-    evaluation_locks: dict[str, threading.Lock] = {}
-    evaluation_lock_users: dict[str, int] = {}
-
-    @contextmanager
-    def lock_evaluation_round(round_id: str):
-        with evaluation_lock_guard:
-            lock = evaluation_locks.setdefault(round_id, threading.Lock())
-            evaluation_lock_users[round_id] = evaluation_lock_users.get(round_id, 0) + 1
-        lock.acquire()
-        try:
-            yield
-        finally:
-            lock.release()
-            with evaluation_lock_guard:
-                remaining = evaluation_lock_users[round_id] - 1
-                if remaining:
-                    evaluation_lock_users[round_id] = remaining
-                else:
-                    evaluation_lock_users.pop(round_id, None)
-                    evaluation_locks.pop(round_id, None)
-
     def complete_market(
         payload: dict[str, object],
         schema: dict[str, object],
@@ -3907,18 +4004,18 @@ def create_app(db_path: Path | None = None,
             updated_at=round_row["updated_at"],
         ).model_dump()
 
-    def mark_round_stale(connection, round_id: str, role: EvaluationRole | None = None) -> None:
+    def mark_round_stale(connection, round_id: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
         connection.execute(
             "UPDATE evaluation_rounds SET status = 'stale', updated_at = ? WHERE round_id = ?",
             (now, round_id),
         )
-        if role is not None:
-            connection.execute(
-                "UPDATE evaluation_briefs SET status = 'stale', brief_json = NULL, "
-                "failure_code = 'snapshot_changed', updated_at = ? WHERE round_id = ? AND role = ?",
-                (now, round_id, role),
-            )
+        connection.execute(
+            "UPDATE evaluation_briefs SET status = 'stale', brief_json = NULL, "
+            "failure_code = 'snapshot_changed', lease_until = NULL, worker_id = NULL, "
+            "updated_at = ? WHERE round_id = ? AND status IN ('pending', 'running', 'retry')",
+            (now, round_id),
+        )
 
     @app.get("/v1/runs/{run_id}/evaluation-round")
     def get_evaluation_round(run_id: uuid.UUID):
@@ -3938,7 +4035,7 @@ def create_app(db_path: Path | None = None,
         run_key = str(run_id)
         now = datetime.now(timezone.utc).isoformat()
         with store.transaction() as connection:
-            run_row = _row_or_404(connection, run_key)
+            run_row = _row_or_404(connection, run_key, for_update=True)
             snapshot_version = int(run_row["snapshot_version"])
             digest = _evaluation_round_input_hash(run_key, run_row)
             round_id = str(uuid.uuid4())
@@ -3962,175 +4059,194 @@ def create_app(db_path: Path | None = None,
                     "VALUES (?, ?, 'pending', NULL, NULL, NULL, ?) ON CONFLICT(round_id, role) DO NOTHING",
                     (round_row["round_id"], role, now),
                 )
+            if round_row["status"] in {"stale", "complete"}:
+                return evaluation_round_view(connection, round_row)
 
-        with lock_evaluation_round(str(round_row["round_id"])):
-            with store.connection() as connection:
+        for role in EVALUATION_ROLES:
+            invalid_snapshot = False
+            with store.transaction() as connection:
+                current_run = _row_or_404(connection, run_key, for_update=True)
+                current_round = connection.execute(
+                    "SELECT * FROM evaluation_rounds WHERE round_id = ?",
+                    (round_row["round_id"],),
+                ).fetchone()
+                if current_round is None or current_round["status"] in {"stale", "complete"}:
+                    break
+                if (
+                    int(current_run["snapshot_version"]) != snapshot_version
+                    or _evaluation_round_input_hash(run_key, current_run) != digest
+                ):
+                    mark_round_stale(connection, str(round_row["round_id"]))
+                    break
+                try:
+                    role_input_hash, _ = _evaluation_role_context(current_run, role)
+                except Exception:
+                    role_input_hash = None
+                    invalid_snapshot = True
+                claim = _claim_evaluation_role(
+                    connection, str(round_row["round_id"]), role, role_input_hash,
+                )
+                if claim is None:
+                    continue
+                fencing_token, worker_id = claim
+                connection.execute(
+                    "UPDATE evaluation_rounds SET status = 'running', updated_at = ? "
+                    "WHERE round_id = ? AND status != 'stale'",
+                    (datetime.now(timezone.utc).isoformat(), round_row["round_id"]),
+                )
+
+            if invalid_snapshot:
+                with store.transaction() as connection:
+                    current_run = _row_or_404(connection, run_key, for_update=True)
+                    current_round = connection.execute(
+                        "SELECT status FROM evaluation_rounds WHERE round_id = ?",
+                        (round_row["round_id"],),
+                    ).fetchone()
+                    if (
+                        current_round is not None and current_round["status"] != "stale"
+                        and int(current_run["snapshot_version"]) == snapshot_version
+                        and _evaluation_round_input_hash(run_key, current_run) == digest
+                    ):
+                        _save_evaluation_role_claim(
+                            connection, str(round_row["round_id"]), role,
+                            fencing_token, worker_id, status="retry", brief_json=None,
+                            failure_code="invalid_snapshot",
+                        )
+                continue
+
+            try:
+                result = _evaluate_round_role(role, run_id, round_handlers)
+            except Exception:
+                result = {}
+
+            with store.transaction() as connection:
+                current_run = _row_or_404(connection, run_key, for_update=True)
                 current_round = connection.execute(
                     "SELECT * FROM evaluation_rounds WHERE round_id = ?",
                     (round_row["round_id"],),
                 ).fetchone()
                 if current_round is None or current_round["status"] == "stale":
-                    return evaluation_round_view(connection, current_round) if current_round else {"round": None}
-                if current_round["status"] == "complete":
-                    return evaluation_round_view(connection, current_round)
-                checkpoints = connection.execute(
-                    "SELECT role, status FROM evaluation_briefs WHERE round_id = ? ORDER BY role",
-                    (round_row["round_id"],),
-                ).fetchall()
-                checkpoint_status = {str(item["role"]): item["status"] for item in checkpoints}
-                work_roles = [
-                    role for role in EVALUATION_ROLES
-                    if checkpoint_status.get(role) != "completed"
-                ]
-
-            for role in work_roles:
-                with store.transaction() as connection:
-                    current_run = _row_or_404(connection, run_key)
-                    current_round = connection.execute(
-                        "SELECT * FROM evaluation_rounds WHERE round_id = ?",
-                        (round_row["round_id"],),
-                    ).fetchone()
-                    if current_round is None or current_round["status"] == "stale":
-                        break
-                    if (
-                        int(current_run["snapshot_version"]) != snapshot_version
-                        or _evaluation_round_input_hash(run_key, current_run) != digest
-                    ):
-                        mark_round_stale(connection, str(round_row["round_id"]))
-                        break
-                    checkpoint = connection.execute(
-                        "SELECT status FROM evaluation_briefs WHERE round_id = ? AND role = ?",
-                        (round_row["round_id"], role),
-                    ).fetchone()
-                    if checkpoint is None or checkpoint["status"] == "completed":
-                        continue
-                    try:
-                        role_input_hash, _ = _evaluation_role_context(current_run, role)
-                    except Exception:
-                        connection.execute(
-                            "UPDATE evaluation_briefs SET status = 'retry', role_input_hash = NULL, "
-                            "brief_json = NULL, failure_code = 'invalid_snapshot', updated_at = ? "
-                            "WHERE round_id = ? AND role = ?",
-                            (datetime.now(timezone.utc).isoformat(), round_row["round_id"], role),
-                        )
-                        continue
-                    connection.execute(
-                        "UPDATE evaluation_briefs SET status = 'running', role_input_hash = ?, "
-                        "brief_json = NULL, failure_code = NULL, updated_at = ? "
-                        "WHERE round_id = ? AND role = ?",
-                        (role_input_hash, datetime.now(timezone.utc).isoformat(), round_row["round_id"], role),
-                    )
-
-                try:
-                    result = _evaluate_round_role(role, run_id, round_handlers)
-                except Exception:
-                    result = {}
-
-                with store.transaction() as connection:
-                    current_run = _row_or_404(connection, run_key)
-                    current_round = connection.execute(
-                        "SELECT * FROM evaluation_rounds WHERE round_id = ?",
-                        (round_row["round_id"],),
-                    ).fetchone()
-                    if current_round is None or current_round["status"] == "stale":
-                        break
-                    if (
-                        int(current_run["snapshot_version"]) != snapshot_version
-                        or _evaluation_round_input_hash(run_key, current_run) != digest
-                    ):
-                        mark_round_stale(connection, str(round_row["round_id"]), role)
-                        break
-                    try:
-                        current_role_hash, allowed_evidence = _evaluation_role_context(current_run, role)
-                        assessment = round_models[role].model_validate(result)
-                        evidence_ids = set(assessment.evidence_ids)
-                        if (
-                            current_role_hash != role_input_hash
-                            or assessment.snapshot_version != snapshot_version
-                            or assessment.input_hash != role_input_hash
-                            or not evidence_ids.issubset(allowed_evidence)
-                        ):
-                            raise ValueError("assessment does not match the current round inputs")
-                    except Exception:
-                        failure_code = "invalid_response"
-                        assessment = None
-                    stale_result = (
-                        role == "health_capacity"
-                        and isinstance(result, dict)
-                        and result.get("abstain_reason") == "SNAPSHOT_CHANGED"
-                    ) or (
-                        role in {"market", "service"}
-                        and isinstance(result, dict)
-                        and result.get("unavailable_reason") == "snapshot_changed"
-                    )
-                    if stale_result:
-                        mark_round_stale(connection, str(round_row["round_id"]), role)
-                        break
-
-                    unavailable_reason = (
-                        result.get("unavailable_reason") if isinstance(result, dict) else None
-                    )
-                    abstain_reason = result.get("abstain_reason") if isinstance(result, dict) else None
-                    if assessment is not None and (
-                        unavailable_reason is None or unavailable_reason == "no_market_data"
-                    ) and abstain_reason is None:
-                        brief = EvaluationBrief(
-                            role=role,
-                            round_input_hash=digest,
-                            assessment=assessment,
-                        ).model_dump()
-                        connection.execute(
-                            "UPDATE evaluation_briefs SET status = 'completed', brief_json = ?, "
-                            "failure_code = NULL, updated_at = ? WHERE round_id = ? AND role = ?",
-                            (_json(brief), datetime.now(timezone.utc).isoformat(), round_row["round_id"], role),
-                        )
-                    else:
-                        failure_code = (
-                            unavailable_reason if unavailable_reason in {
-                                "provider_disabled", "secret_missing", "eligibility_unconfirmed",
-                                "provider_unavailable", "invalid_response",
-                            } else "invalid_snapshot" if abstain_reason == "INVALID_SNAPSHOT"
-                            else "invalid_response" if abstain_reason == "INVALID_RESPONSE"
-                            else failure_code if assessment is None else "invalid_response"
-                        )
-                        connection.execute(
-                            "UPDATE evaluation_briefs SET status = 'retry', brief_json = NULL, "
-                            "failure_code = ?, updated_at = ? WHERE round_id = ? AND role = ?",
-                            (failure_code, datetime.now(timezone.utc).isoformat(), round_row["round_id"], role),
-                        )
-
-            with store.transaction() as connection:
-                current_run = _row_or_404(connection, run_key)
-                current_round = connection.execute(
-                    "SELECT * FROM evaluation_rounds WHERE round_id = ?",
-                    (round_row["round_id"],),
-                ).fetchone()
-                if current_round is None:
-                    return {"round": None}
-                if current_round["status"] != "stale" and (
+                    break
+                if (
                     int(current_run["snapshot_version"]) != snapshot_version
                     or _evaluation_round_input_hash(run_key, current_run) != digest
                 ):
                     mark_round_stale(connection, str(round_row["round_id"]))
-                    current_round = connection.execute(
-                        "SELECT * FROM evaluation_rounds WHERE round_id = ?",
-                        (round_row["round_id"],),
-                    ).fetchone()
-                if current_round["status"] != "stale":
-                    pending_count = connection.execute(
-                        "SELECT COUNT(*) FROM evaluation_briefs WHERE round_id = ? AND status != 'completed'",
+                    break
+                try:
+                    current_role_hash, allowed_evidence = _evaluation_role_context(current_run, role)
+                    assessment = round_models[role].model_validate(result)
+                    evidence_ids = set(assessment.evidence_ids)
+                    if (
+                        current_role_hash != role_input_hash
+                        or assessment.snapshot_version != snapshot_version
+                        or assessment.input_hash != role_input_hash
+                        or not evidence_ids.issubset(allowed_evidence)
+                    ):
+                        raise ValueError("assessment does not match the current round inputs")
+                except Exception:
+                    failure_code = "invalid_response"
+                    assessment = None
+                stale_result = (
+                    role == "health_capacity"
+                    and isinstance(result, dict)
+                    and result.get("abstain_reason") == "SNAPSHOT_CHANGED"
+                ) or (
+                    role in {"market", "service"}
+                    and isinstance(result, dict)
+                    and result.get("unavailable_reason") == "snapshot_changed"
+                )
+                if stale_result:
+                    if _save_evaluation_role_claim(
+                        connection, str(round_row["round_id"]), role,
+                        fencing_token, worker_id, status="stale", brief_json=None,
+                        failure_code="snapshot_changed",
+                    ):
+                        mark_round_stale(connection, str(round_row["round_id"]))
+                    break
+
+                unavailable_reason = (
+                    result.get("unavailable_reason") if isinstance(result, dict) else None
+                )
+                abstain_reason = result.get("abstain_reason") if isinstance(result, dict) else None
+                if assessment is not None and (
+                    unavailable_reason is None or unavailable_reason == "no_market_data"
+                ) and abstain_reason is None:
+                    brief = EvaluationBrief(
+                        role=role,
+                        round_input_hash=digest,
+                        assessment=assessment,
+                    ).model_dump()
+                    _save_evaluation_role_claim(
+                        connection, str(round_row["round_id"]), role,
+                        fencing_token, worker_id, status="completed",
+                        brief_json=_json(brief), failure_code=None,
+                    )
+                else:
+                    failure_code = (
+                        unavailable_reason if unavailable_reason in {
+                            "provider_disabled", "secret_missing", "eligibility_unconfirmed",
+                            "provider_unavailable", "invalid_response",
+                        } else "invalid_snapshot" if abstain_reason == "INVALID_SNAPSHOT"
+                        else "invalid_response" if abstain_reason == "INVALID_RESPONSE"
+                        else failure_code if assessment is None else "invalid_response"
+                    )
+                    _save_evaluation_role_claim(
+                        connection, str(round_row["round_id"]), role,
+                        fencing_token, worker_id, status="retry", brief_json=None,
+                        failure_code=failure_code,
+                    )
+
+        with store.transaction() as connection:
+            current_run = _row_or_404(connection, run_key, for_update=True)
+            current_round = connection.execute(
+                "SELECT * FROM evaluation_rounds WHERE round_id = ?",
+                (round_row["round_id"],),
+            ).fetchone()
+            if current_round is None:
+                return {"round": None}
+            if current_round["status"] != "stale" and (
+                int(current_run["snapshot_version"]) != snapshot_version
+                or _evaluation_round_input_hash(run_key, current_run) != digest
+            ):
+                mark_round_stale(connection, str(round_row["round_id"]))
+                current_round = connection.execute(
+                    "SELECT * FROM evaluation_rounds WHERE round_id = ?",
+                    (round_row["round_id"],),
+                ).fetchone()
+            if current_round["status"] != "stale":
+                row_lock = " FOR UPDATE" if getattr(connection, "dialect", "sqlite") == "postgres" else ""
+                checkpoints = connection.execute(
+                    "SELECT status FROM evaluation_briefs WHERE round_id = ? ORDER BY role" + row_lock,
+                    (round_row["round_id"],),
+                ).fetchall()
+                pending_count = sum(item["status"] not in {"completed", "stale"} for item in checkpoints)
+                if getattr(connection, "dialect", "sqlite") == "postgres":
+                    active_count = connection.execute(
+                        "SELECT COUNT(*) FROM evaluation_briefs WHERE round_id = ? "
+                        "AND status = 'running' AND lease_until > clock_timestamp()",
                         (round_row["round_id"],),
                     ).fetchone()[0]
-                    status = "retry" if pending_count else "complete"
-                    connection.execute(
-                        "UPDATE evaluation_rounds SET status = ?, updated_at = ? WHERE round_id = ?",
-                        (status, datetime.now(timezone.utc).isoformat(), round_row["round_id"]),
-                    )
-                    current_round = connection.execute(
-                        "SELECT * FROM evaluation_rounds WHERE round_id = ?",
+                else:
+                    active_count = connection.execute(
+                        "SELECT COUNT(*) FROM evaluation_briefs WHERE round_id = ? "
+                        "AND status = 'running' AND julianday(lease_until) > julianday('now')",
                         (round_row["round_id"],),
-                    ).fetchone()
-                return evaluation_round_view(connection, current_round)
+                    ).fetchone()[0]
+                status = (
+                    "complete" if pending_count == 0
+                    else "running" if active_count > 0
+                    else "retry"
+                )
+                connection.execute(
+                    "UPDATE evaluation_rounds SET status = ?, updated_at = ? WHERE round_id = ?",
+                    (status, datetime.now(timezone.utc).isoformat(), round_row["round_id"]),
+                )
+                current_round = connection.execute(
+                    "SELECT * FROM evaluation_rounds WHERE round_id = ?",
+                    (round_row["round_id"],),
+                ).fetchone()
+            return evaluation_round_view(connection, current_round)
 
     @app.post("/v1/runs/{run_id}/plan", status_code=201)
     def post_plan(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):

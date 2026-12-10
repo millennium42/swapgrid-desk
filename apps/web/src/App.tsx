@@ -681,7 +681,7 @@ function App() {
             ? 'This round is still running in another worker. Refresh its progress before retrying.'
             : result.status === 'stale'
               ? 'The snapshot changed during this round; its result was discarded.'
-              : `The specialist round was saved for snapshot v${result.snapshot_version}.`)
+              : `The evaluation round was saved for snapshot v${result.snapshot_version}.`)
       }
     } catch (error) {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The evaluation round could not be completed.'))
@@ -1042,6 +1042,7 @@ function App() {
 
         {run && <EvaluationRoundPanel
           round={evaluationRound}
+          currentRunId={run.run_id}
           currentVersion={run.snapshot_version}
           onRequest={() => void runEvaluationRound()}
           busy={busy === 'round'}

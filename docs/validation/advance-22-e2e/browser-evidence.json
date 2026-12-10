@@ -1,0 +1,98 @@
+{
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "app_url": "http://127.0.0.1:4173",
+  "storage": {
+    "status": "ready",
+    "profile": "postgres",
+    "database_version": "17.11",
+    "schema_version": 5
+  },
+  "round": {
+    "round_id": "e80c4c7b-c71d-4cbd-b218-869c5e8a2848",
+    "snapshot_version": 0,
+    "input_hash": "b28ff112a5242d96be987c7472944cf93a47ea0220572271ea1a45c331a28fbd",
+    "status": "complete",
+    "roles": [
+      {
+        "role": "market",
+        "contract": "market-assessment.v2",
+        "status": "completed",
+        "source": "DETERMINISTIC",
+        "evidence_count": 3
+      },
+      {
+        "role": "service",
+        "contract": "service-assessment.v2",
+        "status": "completed",
+        "source": "DETERMINISTIC",
+        "evidence_count": 1
+      },
+      {
+        "role": "health_capacity",
+        "contract": "health-capacity-assessment.v1",
+        "status": "completed",
+        "source": "LOCAL_SYNTHETIC_RULES",
+        "evidence_count": 9
+      }
+    ],
+    "restored_after_reload": true,
+    "run_ledger_unchanged": true,
+    "round_trace_entries_added": 0,
+    "round_reuse_trace_unchanged": true,
+    "stale_result_cleared_after_snapshot_change": true,
+    "stale_result_cleared_after_run_change": true,
+    "ledger_unchanged_after_snapshot_change": true
+  },
+  "policy_comparison": {
+    "benchmark_version": "policy-comparison-v1",
+    "episodes": [
+      {
+        "episode_id": "S01",
+        "intervals": 32,
+        "policy_ids": [
+          "A",
+          "B",
+          "C"
+        ]
+      },
+      {
+        "episode_id": "S02",
+        "intervals": 32,
+        "policy_ids": [
+          "A",
+          "B",
+          "C"
+        ]
+      }
+    ],
+    "winner_declared": false
+  },
+  "keyboard": {
+    "start_visible": true,
+    "round_visible": true,
+    "round_focus_restored": true,
+    "activation": "Tab and Enter"
+  },
+  "desktop": {
+    "viewport": {
+      "width": 1280,
+      "height": 720
+    },
+    "documentWidth": 1280,
+    "bodyWidth": 1280,
+    "horizontalOverflow": false
+  },
+  "mobile": {
+    "viewport": {
+      "width": 360,
+      "height": 800
+    },
+    "documentWidth": 360,
+    "bodyWidth": 360,
+    "horizontalOverflow": false,
+    "capture_target": "persisted evaluation round and all specialist briefs",
+    "scroll_y": 2674
+  },
+  "uncaught_page_errors": []
+}

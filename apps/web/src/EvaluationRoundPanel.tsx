@@ -23,18 +23,20 @@ function assessmentSource(assessment: EvaluationRoleAssessment) {
 
 export function EvaluationRoundPanel({
   round,
+  currentRunId,
   currentVersion,
   onRequest,
   busy,
   disabled,
 }: {
   round: EvaluationRound | null
+  currentRunId: string
   currentVersion: number
   onRequest: () => void
   busy: boolean
   disabled: boolean
 }) {
-  const currentRound = round?.snapshot_version === currentVersion ? round : null
+  const currentRound = round?.run_id === currentRunId && round.snapshot_version === currentVersion ? round : null
   return <section
     className="panel evaluation-round-panel"
     aria-labelledby="evaluation-round-title"
