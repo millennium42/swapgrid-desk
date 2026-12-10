@@ -1,0 +1,64 @@
+{
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "replay_url": "http://127.0.0.1:4288/",
+  "playback": "recorded static synthetic simulation; no backend or provider requests",
+  "artifact": {
+    "label": "RECORDED REPLAY",
+    "snapshots": 97,
+    "intervals": 96,
+    "trace_events": 97,
+    "fixture_page": "separately labeled illustrative fixture",
+    "tampered_hash_rejected": true,
+    "empty_data_rejected": true,
+    "missing_artifact_rejected": true
+  },
+  "keyboard": {
+    "skip_link_focus_visible": true,
+    "next_button_focus_visible": true,
+    "tab_enter_step": true,
+    "range_seek": true,
+    "play_pause": true,
+    "reset": true
+  },
+  "viewport_results": [
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentWidth": 1280,
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    }
+  ],
+  "requests": [
+    "/",
+    "/replay.js",
+    "/recorded.v1.json",
+    "/fixture.html",
+    "/fixture.v1.json"
+  ],
+  "backend_requests": [],
+  "request_failures": [],
+  "expected_error_response": [
+    {
+      "url": "http://127.0.0.1:4288/recorded.v1.json",
+      "status": 404
+    }
+  ],
+  "expected_missing_artifact_console_message": [
+    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ],
+  "browser_page_errors": [],
+  "browser_console_errors": []
+}

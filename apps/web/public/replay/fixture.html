@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="description" content="A separate illustrative SwapGrid Desk fixture; it is not a recorded run." />
+    <title>SwapGrid Desk — Illustrative fixture</title>
+    <style>
+      :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #17211d; background: #f2f5f3; }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-width: 0; }
+      a { color: #075d48; }
+      a:focus-visible { outline: 3px solid #d98a00; outline-offset: 3px; }
+      .skip { position: absolute; left: -10000px; top: 0; padding: .75rem; background: white; }
+      .skip:focus { left: .75rem; z-index: 2; }
+      main { width: min(800px, 100% - 2rem); margin: 0 auto; padding: 2.5rem 0 4rem; }
+      h1 { margin: 0; font-size: clamp(2rem, 8vw, 3.2rem); line-height: 1.04; }
+      .eyebrow { color: #075d48; font-size: .78rem; font-weight: 800; letter-spacing: .12em; }
+      .notice { margin: 1.5rem 0; padding: 1rem 1.15rem; border: 1px solid #dbb85d; border-radius: .8rem; background: #fff9e8; line-height: 1.55; }
+      .card { margin-top: 1rem; padding: 1.2rem; border: 1px solid #d9e1dc; border-radius: 1rem; background: #fff; }
+      #fixture-status { min-height: 1.5rem; color: #58665e; }
+      .meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem 1.25rem; }
+      .meta dt { color: #58665e; font-size: .78rem; font-weight: 700; text-transform: uppercase; }
+      .meta dd { margin: .2rem 0 0; overflow-wrap: anywhere; }
+      .table-wrap { overflow-x: auto; }
+      table { width: 100%; border-collapse: collapse; text-align: left; }
+      th, td { padding: .8rem .55rem; border-bottom: 1px solid #e1e7e3; vertical-align: top; }
+      th { color: #58665e; font-size: .78rem; text-transform: uppercase; }
+      @media (max-width: 560px) { main { width: min(100% - 1.25rem, 800px); padding-top: 1.5rem; } .meta { grid-template-columns: minmax(0, 1fr); } .card { padding: .9rem; } th, td { padding: .7rem .4rem; } }
+      .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+    </style>
+  </head>
+  <body>
+    <a class="skip" href="#fixture-content">Skip to fixture</a>
+    <main id="fixture-content" tabindex="-1">
+      <p class="eyebrow">ILLUSTRATIVE FIXTURE · NOT A RECORDED RUN</p>
+      <h1>SwapGrid Desk fixture</h1>
+      <p>This four-row fixture is a handcrafted illustration for checking static release paths. It contains no output from an API simulation run.</p>
+      <p class="notice"><strong>Illustrative fixture — not a recorded simulation.</strong> Its markers are explanatory examples. No API, backend, model, provider or device is contacted by this page.</p>
+      <p id="fixture-status" role="status" aria-live="polite">Loading the illustrative fixture…</p>
+      <section class="card" aria-labelledby="fixture-title">
+        <h2 id="fixture-title">Fixture details</h2>
+        <dl class="meta">
+          <div><dt>Fixture ID</dt><dd id="fixture-id">—</dd></div>
+          <div><dt>Version</dt><dd id="fixture-version">—</dd></div>
+          <div><dt>Scenario</dt><dd id="scenario-version">—</dd></div>
+          <div><dt>Input classification</dt><dd id="profile-state">—</dd></div>
+        </dl>
+        <div class="table-wrap">
+          <table>
+            <caption class="sr-only">Illustrative synthetic interval markers</caption>
+            <thead><tr><th scope="col">Interval</th><th scope="col">Synthetic event</th><th scope="col">Illustrative note</th></tr></thead>
+            <tbody id="fixture-rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <footer><p id="fixture-notice"></p><p><a href="./">Return to recorded replay</a> · <a href="./fixture.v1.json" download>Download fixture JSON</a></p></footer>
+    </main>
+    <script type="module">
+      const status = document.querySelector('#fixture-status')
+      const text = (id, value) => { document.querySelector(`#${id}`).textContent = value }
+      fetch('./fixture.v1.json', { headers: { Accept: 'application/json' } })
+        .then((response) => {
+          if (!response.ok) throw new Error('Fixture request failed')
+          return response.json()
+        })
+        .then((fixture) => {
+          if (fixture.fixture_kind !== 'synthetic_static_replay' || fixture.synthetic !== true || fixture.live_execution !== false || fixture.provider_calls !== false) {
+            throw new Error('Fixture metadata did not pass the static fixture checks')
+          }
+          text('fixture-id', fixture.fixture_id)
+          text('fixture-version', fixture.fixture_version)
+          text('scenario-version', `${fixture.scenario_id} · v${fixture.scenario_version}`)
+          text('profile-state', 'Synthetic illustration · not a recorded run')
+          text('fixture-notice', fixture.notice)
+          const body = document.querySelector('#fixture-rows')
+          for (const row of fixture.rows) {
+            const tr = document.createElement('tr')
+            for (const value of [`${row.cursor} · ${row.scenario_time}`, row.event, row.decision]) {
+              const td = document.createElement('td')
+              td.textContent = value
+              tr.append(td)
+            }
+            body.append(tr)
+          }
+          status.textContent = `${fixture.rows.length} illustrative fixture markers loaded. This is not a recorded API run.`
+        })
+        .catch(() => { status.textContent = 'Illustrative fixture could not be loaded or validated.' })
+    </script>
+  </body>
+</html>

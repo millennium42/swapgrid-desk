@@ -7,7 +7,7 @@
     "dev": "vite --host 127.0.0.1 --port 5173 --strictPort",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "test": "node --test src/MarketAssessmentPanel.test.mjs src/ServiceAssessmentPanel.test.mjs src/HealthCapacityAssessmentPanel.test.mjs src/DecisionAgentPanel.test.mjs src/CandidateComparisonPanel.test.mjs",
+    "test": "node --test src/MarketAssessmentPanel.test.mjs src/ServiceAssessmentPanel.test.mjs src/HealthCapacityAssessmentPanel.test.mjs src/DecisionAgentPanel.test.mjs src/CandidateComparisonPanel.test.mjs src/recordedReplay.test.mjs",
     "test:e2e:advance18": "node e2e/advance18-command-recovery.mjs",
     "test:e2e:advance19": "node e2e/advance19-postgres.mjs",
     "test:e2e:advance20": "node e2e/advance20-provider-routing.mjs",
@@ -16,6 +16,7 @@
     "test:e2e:advance23": "node e2e/advance23-decision-rounds.mjs",
     "test:e2e:advance24": "node e2e/advance24-routing-budgets.mjs",
     "test:e2e:advance25": "node e2e/advance25-release-prep.mjs",
+    "test:e2e:advance26": "node e2e/advance26-recorded-replay.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

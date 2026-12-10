@@ -58,12 +58,25 @@ assert.equal(apiMiss.status, 404)
 assert.match(apiMiss.headers.get('content-type') ?? '', /json/)
 const replayHtml = await fetch(`${origin}/replay/`)
 assert.equal(replayHtml.status, 200)
-assert.match(await replayHtml.text(), /Synthetic fixture — not a live run/)
-const replayData = await getJson(`${origin}/replay/fixture.v1.json`)
-assert.equal(replayData.fixture_kind, 'synthetic_static_replay')
-assert.equal(replayData.live_execution, false)
-assert.equal(replayData.provider_calls, false)
-assert.ok(replayData.rows.length > 0)
+assert.match(await replayHtml.text(), /RECORDED REPLAY/)
+const replayData = await getJson(`${origin}/replay/recorded.v1.json`)
+const replayPayload = JSON.parse(replayData.payload_json)
+assert.equal(replayPayload.kind, 'recorded_simulation')
+assert.equal(replayPayload.label, 'RECORDED REPLAY')
+assert.equal(replayPayload.labels.provider_calls, false)
+assert.equal(replayPayload.labels.model_calls, false)
+assert.equal(replayPayload.snapshots.length, 97)
+assert.equal(replayPayload.ledger.length, 96)
+const sourceCapture = await getJson(`${origin}/replay/recorded-source.v1.json`)
+assert.equal(sourceCapture.capture_id, 'swapgrid.recorded-simulation-capture.v1')
+const fixtureHtml = await fetch(`${origin}/replay/fixture.html`)
+assert.equal(fixtureHtml.status, 200)
+assert.match(await fixtureHtml.text(), /ILLUSTRATIVE FIXTURE/)
+const fixtureData = await getJson(`${origin}/replay/fixture.v1.json`)
+assert.equal(fixtureData.fixture_kind, 'synthetic_static_replay')
+assert.equal(fixtureData.live_execution, false)
+assert.equal(fixtureData.provider_calls, false)
+assert.ok(fixtureData.rows.length > 0)
 
 mkdirSync(evidenceDir, { recursive: true })
 const browser = await chromium.launch({ headless: true, executablePath: browserPath })
@@ -193,7 +206,7 @@ try {
   await enforceLoopbackNetwork(replayPage)
   await replayPage.setViewportSize({ width: 360, height: 800 })
   await replayPage.goto(`${origin}/replay/`, { waitUntil: 'networkidle' })
-  await replayPage.getByText(/4 fixture intervals loaded/).waitFor({ state: 'visible' })
+  await replayPage.getByText(/96 intervals from a persisted deterministic simulation/).waitFor({ state: 'visible' })
   await replayPage.screenshot({ path: path.join(evidenceDir, 'replay-360x800.png'), fullPage: false })
   await replayPage.keyboard.press('Tab')
   const skipFocus = await replayPage.evaluate(() => ({
@@ -244,12 +257,14 @@ try {
     })),
     viewport_results: [desktopOverflow, mobileOverflow, replayOverflow],
     replay_fixture: {
-      fixture_id: replayData.fixture_id,
-      version: replayData.fixture_version,
-      synthetic: replayData.synthetic,
-      live_execution: replayData.live_execution,
-      provider_calls: replayData.provider_calls,
-      rows: replayData.rows.length,
+      artifact_id: replayPayload.artifact_id,
+      version: replayPayload.artifact_version,
+      kind: replayPayload.kind,
+      synthetic_inputs: replayPayload.provenance.synthetic_inputs,
+      provider_calls: replayPayload.labels.provider_calls,
+      model_calls: replayPayload.labels.model_calls,
+      snapshots: replayPayload.snapshots.length,
+      ledger_rows: replayPayload.ledger.length,
       page_requests: requestUrls.filter((url) => new URL(url).pathname.startsWith('/replay/')).map((url) => new URL(url).pathname),
     },
   }

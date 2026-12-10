@@ -17,6 +17,10 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "apps" / "web"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.recorded_replay import artifact_payload, capture_from_source
 
 
 def run(command: list[str], *, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
@@ -85,7 +89,7 @@ def task_test() -> None:
 def task_replay(port: int) -> None:
     replay_root = WEB / "public" / "replay"
     if not (replay_root / "index.html").is_file():
-        raise SystemExit("The checked-in static replay page is missing.")
+        raise SystemExit("The checked-in static recorded replay page is missing.")
 
     class ReplayHandler(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -93,7 +97,7 @@ def task_replay(port: int) -> None:
 
     server = ThreadingHTTPServer(("127.0.0.1", port), ReplayHandler)
     try:
-        print(f"Static replay: http://127.0.0.1:{port}/", flush=True)
+        print(f"Static recorded replay: http://127.0.0.1:{port}/", flush=True)
         print("Backend/model calls: none. Press Ctrl+C to stop this server.", flush=True)
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
@@ -125,21 +129,34 @@ def task_smoke(base_url: str) -> None:
     root_status, root_body, root_type = get_local(f"{base_url}/")
     route_status, route_body, route_type = get_local(f"{base_url}/release-preview/check")
     replay_status, replay_body, replay_type = get_local(f"{base_url}/replay/")
-    fixture_status, fixture_body, fixture_type = get_local(f"{base_url}/replay/fixture.v1.json")
+    artifact_status, artifact_body, artifact_type = get_local(f"{base_url}/replay/recorded.v1.json")
+    source_status, source_body, source_type = get_local(f"{base_url}/replay/recorded-source.v1.json")
+    fixture_page_status, fixture_page_body, fixture_page_type = get_local(f"{base_url}/replay/fixture.html")
+    fixture_data_status, fixture_data_body, fixture_data_type = get_local(f"{base_url}/replay/fixture.v1.json")
     try:
         health = json.loads(health_body)
         readiness = json.loads(readiness_body)
-        fixture = json.loads(fixture_body)
+        artifact = json.loads(artifact_body)
+        source = json.loads(source_body)
+        fixture = json.loads(fixture_data_body)
     except json.JSONDecodeError as error:
         raise SystemExit(f"A local smoke endpoint returned invalid JSON: {error}") from error
+
+    try:
+        capture = capture_from_source(source)
+        artifact_payload(artifact, capture)
+        replay_artifact_valid = True
+    except (ValueError, TypeError):
+        replay_artifact_valid = False
 
     checks = {
         "healthz": health_status == 200 and health == {"status": "ok"},
         "readyz": readiness_status == 200 and isinstance(readiness.get("schema_version"), int),
         "SPA root": root_status == 200 and "text/html" in root_type,
         "SPA fallback": route_status == 200 and root_body == route_body and "text/html" in route_type,
-        "static replay": replay_status == 200 and "Synthetic fixture" in replay_body.decode("utf-8"),
-        "versioned fixture": fixture_status == 200 and fixture.get("fixture_kind") == "synthetic_static_replay" and "json" in fixture_type,
+        "static recorded replay": replay_status == 200 and "RECORDED REPLAY" in replay_body.decode("utf-8") and "recorded.v1.json" in replay_body.decode("utf-8"),
+        "versioned recorded artifact and source hashes": artifact_status == 200 and source_status == 200 and replay_artifact_valid and "json" in artifact_type and "json" in source_type,
+        "separate illustrative fixture": fixture_page_status == 200 and "ILLUSTRATIVE FIXTURE" in fixture_page_body.decode("utf-8") and "html" in fixture_page_type and fixture_data_status == 200 and fixture.get("fixture_kind") == "synthetic_static_replay" and "json" in fixture_data_type,
     }
     for label, passed in checks.items():
         print(f"{'PASS' if passed else 'FAIL'} {label}")
