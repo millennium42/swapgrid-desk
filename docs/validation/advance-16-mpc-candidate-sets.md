@@ -43,6 +43,8 @@ The first browser attempt used a temporary DB directory that disappeared before 
 
 After the candidate tie-break and disclosure updates, Chrome was inspected again at both viewports. At 1280x720, `innerWidth` was 1280 and both document and body `clientWidth`/`scrollWidth` were 1265. At 360x800, `innerWidth` was 360 and both widths were 345. The difference is the browser's vertical scrollbar; neither viewport had horizontal overflow. The two candidate cards and completed comparison stayed inside the available content width, stacking at the mobile viewport.
 
+The user independently supplied measurements for this same browser flow: document `clientWidth=scrollWidth` was 1265 at 1280x720 and 345 at 360x800. They reported `Tab` from the Rolling MPC option focusing **Advance one step** (`document.activeElement` was that button, `:focus-visible=true`, solid 3 px `rgb(242, 196, 119)` outline), followed by one `Enter` commit from version 0 to 1 and cursor 0 to 1/96. The result was HOLD, 0.00 kWh import/export, and R$0.00 margin; the prior quote became stale and its candidate/evidence details cleared. This is user-reported corroboration, not a new browser action in this audit.
+
 At both viewport sizes, keyboard Tab moved focus to **Advance one step** and Enter invoked exactly one step: snapshot version 0 to 1, cursor 0 to 1/96, one ledger row, `HOLD`, 0.00 kWh imported/exported, and R$0.00 margin. `:focus-visible` was true and the control showed a 3 px solid `rgb(242, 196, 119)` outline. The prior candidate quote became `STALE`. The comparison was then run by keyboard and completed with **No winner is declared**.
 
 | Synthetic scenario | Policy | Import / export (kWh) | Margin | Swaps on time / total | Terminal X / Y (kWh) |
@@ -54,7 +56,7 @@ At both viewport sizes, keyboard Tab moved focus to **Advance one step** and Ent
 | S02 | B | 1.11 / 0.00 | -R$0.45 | 1 / 1 | 5.60 / 4.00 |
 | S02 | C | 1.11 / 0.00 | -R$0.45 | 1 / 1 | 5.60 / 4.00 |
 
-All six runs reported zero violations, zero vetos, and zero fallbacks. The UI disclosed that values were synthetic, declared no winner, and warned that differing terminal stock is not equivalent. This comparison is local synthetic evidence only.
+The user reported that the existing **Run policy comparison** completed with **No winner is declared**, and that all six rows had zero violations, vetoes, and fallbacks with no internal overflow in the comparison panels at either viewport. The UI disclosed that values were synthetic, declared no winner, and warned that differing terminal stock is not equivalent. This comparison is local synthetic evidence only; it does not establish physical validation, statistical performance, profitability, or a C-versus-D benchmark result.
 
 ## Security, accessibility, and limits
 
