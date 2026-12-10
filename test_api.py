@@ -29,6 +29,7 @@ from api import (
     _evaluation_role_context,
     _evaluate_round_role,
     _health_capacity_assessment_input,
+    HEALTH_CAPACITY_SPECIALIST_VERSION,
     _preview_mpc_action,
     _state_from_simulation,
     Store,
@@ -69,6 +70,89 @@ class ReceiptTestClient(TestClient):
                     request=response.request,
                 )
         return response
+
+
+class StubProviderResponse:
+    def __init__(self, body: bytes) -> None:
+        self.status = 200
+        self.headers = {"content-type": "application/json"}
+        self._body = BytesIO(body)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._body.close()
+
+    def read(self, limit: int) -> bytes:
+        return self._body.read(limit)
+
+
+def health_specialist_provider_stub(mode: str = "valid"):
+    calls: list[dict[str, object]] = []
+
+    def transport(request, *, timeout: float):
+        body = json.loads(request.data.decode("utf-8"))
+        user_content = str(body["messages"][1]["content"])
+        payload_text = user_content.rsplit("Assessment input:\n", 1)[-1]
+        payload = json.loads(payload_text)
+        role = payload["routing_contract"]["role"]
+        calls.append({
+            "role": role,
+            "snapshot_version": payload["snapshot_version"],
+            "input_hash": payload["input_hash"],
+            "timeout": timeout,
+        })
+        if role == "market":
+            result = {
+                "contract_version": "market-assessment.v2",
+                "snapshot_version": payload["snapshot_version"],
+                "input_hash": payload["input_hash"],
+                "status": "ABSTAIN",
+                "summary": "Assessment deferred.",
+                "risk_codes": [],
+                "evidence_ids": [],
+            }
+        elif role == "service":
+            result = {
+                "contract_version": "service-assessment.v2",
+                "snapshot_version": payload["snapshot_version"],
+                "input_hash": payload["input_hash"],
+                "status": "ABSTAIN",
+                "risk_codes": [],
+                "evidence_ids": [],
+            }
+        elif role == "health_capacity":
+            if mode == "timeout":
+                raise TimeoutError("local test timeout")
+            if mode == "rate_limited":
+                raise HTTPError(request.full_url, 429, "local test rate limit", {}, BytesIO(b""))
+            result = {
+                "contract_version": HEALTH_CAPACITY_SPECIALIST_VERSION,
+                "snapshot_version": payload["snapshot_version"],
+                "input_hash": payload["input_hash"],
+                "status": "DEGRADED" if payload["allowed_risk_codes"] else "OK",
+                "risk_codes": payload["allowed_risk_codes"],
+                "evidence_ids": payload["allowed_evidence_ids"],
+            }
+            if mode == "abstain":
+                result.update(status="ABSTAIN", risk_codes=[], evidence_ids=[])
+            if mode == "wrong_hash":
+                result["input_hash"] = "0" * 64
+            elif mode == "wrong_version":
+                result["contract_version"] = "health-capacity-specialist.v2"
+            elif mode == "unknown_evidence":
+                result["evidence_ids"] = ["health.pack.not-allowed.state"]
+        else:
+            raise AssertionError(f"unexpected provider role: {role}")
+
+        response_body = json.dumps({
+            "choices": [{"message": {"content": json.dumps(result, separators=(",", ":"))}}],
+            "usage": {"prompt_tokens": 17, "completion_tokens": 9},
+        }, separators=(",", ":")).encode("utf-8")
+        return StubProviderResponse(response_body)
+
+    return calls, transport
 
 
 class ApiContractTest(unittest.TestCase):
@@ -2504,6 +2588,140 @@ class ApiContractTest(unittest.TestCase):
         trace_after = self.client.get(f"/v1/runs/{run_id}/trace").json()
         new_events = [item for item in trace_after["items"] if item["seq"] > len(trace_before["items"])]
         self.assertEqual([item["type"] for item in new_events], ["plan.set_created"])
+
+    def test_health_capacity_specialist_requires_opt_in_and_stays_read_only(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        calls, transport = health_specialist_provider_stub()
+        client = self.new_client(create_app(self.db_path, provider_transport=transport))
+        settings = {
+            "MODEL_ROUTE": "groq",
+            "GROQ_API_KEY": "local-test-placeholder",
+        }
+        with client:
+            with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+                response = client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+            after = client.get(f"/v1/runs/{run_id}").json()
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        health = next(item["brief"]["assessment"] for item in result["roles"] if item["role"] == "health_capacity")
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(health["contract_version"], HEALTH_CAPACITY_SPECIALIST_VERSION)
+        self.assertEqual(health["availability"], "DETERMINISTIC")
+        self.assertEqual(health["fallback_reason"], "provider_disabled")
+        self.assertIsNone(health["provider"])
+        self.assertEqual(calls, [])
+        self.assertEqual(after, before)
+
+    def test_health_capacity_specialist_uses_stubbed_provider_without_mutating_run(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        calls, transport = health_specialist_provider_stub()
+        client = self.new_client(create_app(self.db_path, provider_transport=transport))
+        settings = {
+            "MODEL_ROUTE": "groq",
+            "GROQ_ADVISOR_ENABLED": "true",
+            "GROQ_API_KEY": "local-test-placeholder",
+            "LIVE_ROUNDS_PER_SESSION": "6",
+        }
+        with client:
+            with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+                response = client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+            after = client.get(f"/v1/runs/{run_id}").json()
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        roles = {item["role"]: item for item in result["roles"]}
+        health = roles["health_capacity"]["brief"]["assessment"]
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(health["contract_version"], HEALTH_CAPACITY_SPECIALIST_VERSION)
+        self.assertEqual(health["availability"], "LIVE")
+        self.assertEqual(health["provider"], "groq")
+        self.assertEqual(health["model"], "openai/gpt-oss-20b")
+        self.assertIsNone(health["fallback_reason"])
+        with Store(self.db_path).connection() as connection:
+            run_row = connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            expected_hash, allowed_evidence = _evaluation_role_context(run_row, "health_capacity")
+        self.assertEqual(health["snapshot_version"], before["snapshot_version"])
+        self.assertEqual(health["input_hash"], expected_hash)
+        self.assertTrue(set(health["evidence_ids"]).issubset(allowed_evidence))
+        health_calls = [call for call in calls if call["role"] == "health_capacity"]
+        self.assertEqual(len(health_calls), 1)
+        self.assertEqual(health_calls[0]["snapshot_version"], before["snapshot_version"])
+        self.assertEqual(health_calls[0]["input_hash"], expected_hash)
+        self.assertEqual(roles["market"]["brief"]["assessment"]["availability"], "LIVE")
+        self.assertEqual(roles["service"]["brief"]["assessment"]["availability"], "LIVE")
+        self.assertEqual(after, before)
+
+    def test_health_capacity_specialist_accepts_allowlisted_abstention(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        calls, transport = health_specialist_provider_stub("abstain")
+        client = self.new_client(create_app(self.db_path, provider_transport=transport))
+        settings = {
+            "MODEL_ROUTE": "groq",
+            "GROQ_ADVISOR_ENABLED": "true",
+            "GROQ_API_KEY": "local-test-placeholder",
+            "LIVE_ROUNDS_PER_SESSION": "6",
+        }
+        with client:
+            with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+                response = client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+            after = client.get(f"/v1/runs/{run_id}").json()
+
+        self.assertEqual(response.status_code, 200, response.text)
+        health = next(item["brief"]["assessment"] for item in response.json()["roles"] if item["role"] == "health_capacity")
+        self.assertEqual(health["status"], "ABSTAIN")
+        self.assertEqual(health["risk_codes"], [])
+        self.assertEqual(health["evidence_ids"], [])
+        self.assertEqual(health["availability"], "LIVE")
+        self.assertEqual(health["provider"], "groq")
+        self.assertEqual(len([call for call in calls if call["role"] == "health_capacity"]), 1)
+        self.assertEqual(after, before)
+
+    def test_health_capacity_specialist_failures_hash_and_unknown_evidence_fall_back_read_only(self) -> None:
+        for mode, expected_reason in (
+            ("timeout", "provider_unavailable"),
+            ("rate_limited", "provider_unavailable"),
+            ("wrong_hash", "invalid_response"),
+            ("wrong_version", "invalid_response"),
+            ("unknown_evidence", "invalid_response"),
+        ):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as case_dir:
+                    case_db_path = Path(case_dir) / "runs.sqlite3"
+                    calls, transport = health_specialist_provider_stub(mode)
+                    client = ReceiptTestClient(
+                        create_app(case_db_path, provider_transport=transport),
+                        client=("127.0.0.1", 50001),
+                    )
+                    settings = {
+                        "MODEL_ROUTE": "groq",
+                        "GROQ_ADVISOR_ENABLED": "true",
+                        "GROQ_API_KEY": "local-test-placeholder",
+                    }
+                    with client:
+                        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+                            created = client.post(
+                                "/v1/runs", json={"scenario_id": "appendix-a", "version": "2.0"},
+                            )
+                            self.assertEqual(created.status_code, 201, created.text)
+                            run_id = created.json()["run_id"]
+                            before = client.get(f"/v1/runs/{run_id}").json()
+                            response = client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+                        after = client.get(f"/v1/runs/{run_id}").json()
+
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    health = next(item["brief"]["assessment"] for item in result["roles"] if item["role"] == "health_capacity")
+                    self.assertEqual(result["status"], "complete")
+                    self.assertEqual(health["availability"], "DETERMINISTIC")
+                    self.assertEqual(health["fallback_reason"], expected_reason, repr(calls))
+                    self.assertIsNone(health["provider"])
+                    self.assertEqual(health["contract_version"], HEALTH_CAPACITY_SPECIALIST_VERSION)
+                    self.assertEqual(len([call for call in calls if call["role"] == "health_capacity"]), 1)
+                    self.assertEqual(after, before)
 
     def test_sqlite_v5_rounds_migrate_completed_round_to_decision_retry(self) -> None:
         run_id = self.create_run()

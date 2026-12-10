@@ -379,6 +379,7 @@ HealthCapacityRiskCode = Literal[
     "NO_EXPORT_HEADROOM",
 ]
 HEALTH_CAPACITY_ASSESSMENT_VERSION = "health-capacity-assessment.v1"
+HEALTH_CAPACITY_SPECIALIST_VERSION = "health-capacity-specialist.v1"
 HEALTH_CAPACITY_RISK_CODES = [
     "PACK_UNAVAILABLE",
     "PACK_QUARANTINED",
@@ -643,6 +644,68 @@ class HealthCapacityAssessmentResponse(StrictRequest):
         return self
 
 
+HealthCapacitySpecialistFallbackReason = Literal[
+    "provider_disabled", "secret_missing", "eligibility_unconfirmed", "provider_unavailable",
+    "invalid_response", "deadline_exceeded", "budget_exhausted", "live_quota_exhausted",
+    "daily_quota_exhausted", "provider_daily_quota_exhausted", "live_concurrency_limited",
+]
+
+
+class HealthCapacitySpecialistResult(StrictRequest):
+    """The only fields a provider may return for the health specialist."""
+
+    contract_version: Literal["health-capacity-specialist.v1"]
+    snapshot_version: ExpectedVersion
+    input_hash: Sha256Digest
+    status: Literal["OK", "DEGRADED", "ABSTAIN"]
+    risk_codes: list[HealthCapacityRiskCode] = Field(max_length=3)
+    evidence_ids: list[Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]] = Field(max_length=384)
+
+    @model_validator(mode="after")
+    def validate_specialist_result(self):
+        if len(set(self.risk_codes)) != len(self.risk_codes):
+            raise ValueError("health specialist risk codes must be unique")
+        if len(set(self.evidence_ids)) != len(self.evidence_ids):
+            raise ValueError("health specialist evidence IDs must be unique")
+        if self.status == "ABSTAIN":
+            if self.risk_codes or self.evidence_ids:
+                raise ValueError("health specialist abstentions cannot assert risks or evidence")
+        elif self.status == "OK":
+            if self.risk_codes or not self.evidence_ids:
+                raise ValueError("OK health assessments require evidence and cannot include risks")
+        elif not self.risk_codes or not self.evidence_ids:
+            raise ValueError("degraded health assessments require risks and evidence")
+        return self
+
+
+class HealthCapacitySpecialistAssessmentResponse(HealthCapacitySpecialistResult):
+    availability: Literal["LIVE", "PROVIDER_FALLBACK", "DETERMINISTIC"]
+    provider: Literal["groq", "cloudflare", "gemini"] | None
+    model: Literal[
+        "openai/gpt-oss-20b", "@cf/openai/gpt-oss-20b", "gemini-3.5-flash-lite",
+    ] | None
+    fallback_reason: HealthCapacitySpecialistFallbackReason | None = None
+
+    @model_validator(mode="after")
+    def validate_availability(self):
+        if self.availability in {"LIVE", "PROVIDER_FALLBACK"}:
+            if (
+                self.provider is None
+                or self.model is None
+                or PROVIDER_MODELS.get(self.provider) != self.model
+                or self.fallback_reason is not None
+            ):
+                raise ValueError("provider assessments require a matching provider and model")
+        elif (
+            self.status == "ABSTAIN"
+            or self.provider is not None
+            or self.model is not None
+            or self.fallback_reason is None
+        ):
+            raise ValueError("deterministic health assessments require local evidence and a fallback reason")
+        return self
+
+
 EvaluationRole = Literal["market", "service", "health_capacity", "decision"]
 EVALUATION_DECISION_VERSION = "evaluation-decision.v1"
 
@@ -721,6 +784,7 @@ EvaluationRoleAssessment = Annotated[
         MarketAssessmentResponse,
         ServiceAssessmentResponse,
         HealthCapacityAssessmentResponse,
+        HealthCapacitySpecialistAssessmentResponse,
         EvaluationDecisionAssessment,
     ],
     Field(discriminator="contract_version"),
@@ -738,9 +802,15 @@ class EvaluationBrief(StrictRequest):
         expected_contract = {
             "market": MARKET_ASSESSMENT_VERSION,
             "service": SERVICE_ASSESSMENT_VERSION,
-            "health_capacity": HEALTH_CAPACITY_ASSESSMENT_VERSION,
             "decision": EVALUATION_DECISION_VERSION,
-        }[self.role]
+        }.get(self.role)
+        if self.role == "health_capacity":
+            if self.assessment.contract_version not in {
+                HEALTH_CAPACITY_ASSESSMENT_VERSION,
+                HEALTH_CAPACITY_SPECIALIST_VERSION,
+            }:
+                raise ValueError("evaluation brief role does not match its assessment contract")
+            return self
         if self.assessment.contract_version != expected_contract:
             raise ValueError("evaluation brief role does not match its assessment contract")
         return self
@@ -1081,6 +1151,43 @@ def _validated_service_assessment(
     return assessment
 
 
+def _validated_health_capacity_specialist(
+    raw: str,
+    payload: dict[str, object],
+    allowed_evidence_ids: list[str],
+    risk_evidence: dict[str, set[str]],
+) -> HealthCapacitySpecialistResult:
+    assessment = HealthCapacitySpecialistResult.model_validate_json(raw)
+    expected_risk_codes = set(payload["allowed_risk_codes"])
+    if (
+        assessment.contract_version != HEALTH_CAPACITY_SPECIALIST_VERSION
+        or assessment.snapshot_version != payload["snapshot_version"]
+        or assessment.input_hash != payload["input_hash"]
+        or not set(assessment.evidence_ids).issubset(allowed_evidence_ids)
+        or (
+            assessment.status != "ABSTAIN"
+            and set(assessment.risk_codes) != expected_risk_codes
+        )
+        or any(
+            not set(assessment.evidence_ids).intersection(risk_evidence[code])
+            for code in assessment.risk_codes
+        )
+    ):
+        raise ValueError("health specialist result does not match its input snapshot")
+    return assessment
+
+
+def _health_capacity_specialist_response_schema(
+    allowed_evidence_ids: list[str],
+    allowed_risk_codes: list[str],
+) -> dict[str, object]:
+    schema = HealthCapacitySpecialistResult.model_json_schema()
+    properties = schema["properties"]
+    properties["risk_codes"]["items"]["enum"] = allowed_risk_codes
+    properties["evidence_ids"]["items"]["enum"] = allowed_evidence_ids
+    return schema
+
+
 def _completion_details(
     value: str | ProviderCompletion | DeterministicAssessmentCompletion,
 ) -> tuple[
@@ -1110,6 +1217,11 @@ def _routed_completion(
     context = _ACTIVE_ROUTING_CONTEXT.get()
     try:
         if context is None:
+            raise ProviderRoutingError("provider_disabled")
+        if (
+            role == "health_capacity"
+            and os.environ.get("GROQ_ADVISOR_ENABLED", "").strip().lower() != "true"
+        ):
             raise ProviderRoutingError("provider_disabled")
         input_version = payload.get("snapshot_version")
         input_hash = payload.get("input_hash")
@@ -1162,6 +1274,14 @@ SERVICE_SYSTEM_PROMPT = (
     "allowed_evidence_ids. Do not produce free text, recommendations, operational instructions, customer "
     "or reservation identifiers, or prices. You cannot change or cancel orders, reserve packs, accept delays, "
     "choose kW, dispatch, or commit anything. If evidence is insufficient, abstain."
+)
+HEALTH_CAPACITY_SPECIALIST_SYSTEM_PROMPT = (
+    "You are a read-only health and capacity specialist for a synthetic battery-swap simulation. "
+    "Use only the server-calculated synthetic facts, snapshot version/hash, and supplied risk/evidence allowlists. "
+    "Return only the requested versioned JSON. Select only risks and evidence IDs from the supplied allowlists. "
+    "Do not create identifiers, adjust limits, release quarantine, diagnose batteries or equipment, alter the ledger, "
+    "dispatch packs, invoke tools, or request/trigger the Decisor. If evidence is insufficient, return ABSTAIN "
+    "with empty risk_codes and evidence_ids. Do not provide chain of thought."
 )
 
 
@@ -1919,6 +2039,18 @@ def _build_health_capacity_assessment(payload: dict[str, object]) -> dict[str, o
         "source": "LOCAL_SYNTHETIC_RULES",
         "abstain_reason": None,
     }
+
+
+def _build_health_capacity_specialist_fallback(payload: dict[str, object]) -> str:
+    local = _build_health_capacity_assessment(payload)
+    return _json({
+        "contract_version": HEALTH_CAPACITY_SPECIALIST_VERSION,
+        "snapshot_version": payload["snapshot_version"],
+        "input_hash": payload["input_hash"],
+        "status": local["status"],
+        "risk_codes": local["risk_codes"],
+        "evidence_ids": local["evidence_ids"],
+    })
 
 
 def _abstain_health_capacity_assessment(
@@ -5020,16 +5152,50 @@ def create_app(db_path: Path | None = None,
         except Exception:
             return _unavailable_service_assessment(payload, "invalid_response")
 
+    def evaluate_health_capacity_role(run_id: uuid.UUID) -> dict[str, object]:
+        run_key = str(run_id)
+        with store.connection() as connection:
+            row = _row_or_404(connection, run_key)
+            payload, allowed_evidence_ids, risk_evidence = _health_capacity_assessment_input(row)
+        if payload["input_hash"] != _health_capacity_input_hash(payload):
+            raise ValueError("health specialist input hash is invalid")
+
+        validate_response = lambda raw: _validated_health_capacity_specialist(
+            raw, payload, allowed_evidence_ids, risk_evidence,
+        )
+        completion = _routed_completion(
+            provider_router,
+            "health_capacity",
+            payload,
+            _health_capacity_specialist_response_schema(
+                allowed_evidence_ids, list(payload["allowed_risk_codes"]),
+            ),
+            HEALTH_CAPACITY_SPECIALIST_SYSTEM_PROMPT,
+            validate_response,
+            lambda: _build_health_capacity_specialist_fallback(payload),
+        )
+        raw, provider, model, availability, fallback_reason = _completion_details(completion)
+        assessment = _validated_health_capacity_specialist(
+            raw, payload, allowed_evidence_ids, risk_evidence,
+        )
+        return HealthCapacitySpecialistAssessmentResponse(
+            **assessment.model_dump(),
+            availability=availability,
+            provider=provider,
+            model=model,
+            fallback_reason=fallback_reason,
+        ).model_dump()
+
     round_handlers: dict[EvaluationRole, Callable[[uuid.UUID], dict[str, object]]] = {
         "market": evaluate_market_role,
         "service": evaluate_service_role,
-        "health_capacity": assess_health_capacity,
+        "health_capacity": evaluate_health_capacity_role,
         "decision": assess_decision,
     }
     round_models = {
         "market": MarketAssessmentResponse,
         "service": ServiceAssessmentResponse,
-        "health_capacity": HealthCapacityAssessmentResponse,
+        "health_capacity": HealthCapacitySpecialistAssessmentResponse,
         "decision": EvaluationDecisionAssessment,
     }
 

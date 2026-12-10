@@ -1,0 +1,144 @@
+{
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "api_origin": "http://127.0.0.1:4191",
+  "readiness_profile": "sqlite",
+  "provider_transport": "in-process local fake; no provider network requests",
+  "cases": {
+    "R01": {
+      "market_and_service_completed_on_groq": true,
+      "pending_health_capacity_attempt": "groq 429",
+      "fallback_provider": "cloudflare",
+      "input_hash_preserved": true,
+      "only_pending_role_retried": true,
+      "snapshot_version": 0,
+      "specialist_labels": [
+        "LIVE",
+        "PROVIDER FALLBACK",
+        "DETERMINISTIC"
+      ],
+      "evaluation_round_read_only": true
+    },
+    "R02": {
+      "late_response_after_timeout": true,
+      "accepted_by_api": false,
+      "fallback_provider": "cloudflare",
+      "saved_decision_unchanged": true,
+      "run_and_trace_unchanged": true
+    },
+    "R03": {
+      "same_session_quota_result": "live_quota_exhausted",
+      "provider_outcomes": {
+        "groq": "service timeout earlier; not retried after its circuit opened",
+        "cloudflare": "http_503",
+        "gemini": "http_503"
+      },
+      "fallback": "DETERMINISTIC",
+      "reason": "provider_unavailable",
+      "snapshot_and_trace_unchanged": true,
+      "replay_navigated_and_played": true
+    }
+  },
+  "one_step_commit": {
+    "post_requests": 1,
+    "cursor": 1,
+    "snapshot_version": 1,
+    "new_trace_events": 1,
+    "new_trace_event_types": [
+      "step.committed"
+    ]
+  },
+  "keyboard": {
+    "start_visible": true,
+    "evaluation_round_visible": true,
+    "service_timeout_visible": true,
+    "quota_fallback_visible": true,
+    "deterministic_fallback_visible": true,
+    "new_session_visible": true,
+    "step_visible": true,
+    "mobile_evaluation_round_focus": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px"
+    },
+    "mobile_focus_screenshot": "mobile-keyboard-focus-360x800.png",
+    "replay_skip_link_visible": true,
+    "replay_next_visible": true,
+    "activation": "Tab and Enter"
+  },
+  "viewports": [
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentWidth": 1280,
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "horizontalOverflow": false,
+      "capture_target": "Health and capacity provider fallback result",
+      "scroll_y": 3076
+    },
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentWidth": 1280,
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    },
+    {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    }
+  ],
+  "browser_requests": [
+    "/",
+    "/assets/index-Dgfc7yDh.js",
+    "/assets/index-BjIL0MiY.css",
+    "/v1/scenarios",
+    "/favicon.svg",
+    "/v1/runs",
+    "/v1/runs/9f7e8998-1bdf-46d4-87b9-be7920a79515",
+    "/v1/runs/9f7e8998-1bdf-46d4-87b9-be7920a79515/trace",
+    "/v1/runs/9f7e8998-1bdf-46d4-87b9-be7920a79515/evaluation-round",
+    "/v1/runs/9f7e8998-1bdf-46d4-87b9-be7920a79515/service-assessment",
+    "/v1/runs/9f7e8998-1bdf-46d4-87b9-be7920a79515/market-assessment",
+    "/v1/runs/9f7e8998-1bdf-46d4-87b9-be7920a79515/step",
+    "/v1/runs/9f7e8998-1bdf-46d4-87b9-be7920a79515/commands/35645071-8bcd-47ee-8d91-16cfa0980f4e",
+    "/v1/runs/da12f8fb-a50f-4c9e-891c-d31f08f00282",
+    "/v1/runs/da12f8fb-a50f-4c9e-891c-d31f08f00282/trace",
+    "/v1/runs/da12f8fb-a50f-4c9e-891c-d31f08f00282/evaluation-round",
+    "/v1/runs/da12f8fb-a50f-4c9e-891c-d31f08f00282/market-assessment",
+    "/replay/",
+    "/replay/replay.js",
+    "/replay/recorded.v1.json"
+  ],
+  "browser_external_requests": [],
+  "page_errors": [],
+  "console_errors": [],
+  "response_failures": []
+}

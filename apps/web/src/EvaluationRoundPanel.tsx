@@ -17,14 +17,25 @@ function assessmentDescription(assessment: EvaluationRoleAssessment) {
       ? `Preview only: ${assessment.recommended_action} from ${assessment.candidate_count} validated planner candidates.`
       : `Safely abstained: ${assessment.reason_codes.join(' · ')}.`
   }
+  if (assessment.contract_version === 'health-capacity-specialist.v1') {
+    return assessment.risk_codes.length
+      ? assessment.risk_codes.join(' · ')
+      : 'No modeled capacity risks identified.'
+  }
   return assessment.risk_codes.length
     ? assessment.risk_codes.join(' · ')
     : `${assessment.observations.length} pack observations; no capacity risks identified.`
 }
 
 function assessmentSource(assessment: EvaluationRoleAssessment) {
-  if ('availability' in assessment) return assessment.availability
-  return assessment.source
+  if (
+    assessment.contract_version === 'market-assessment.v2'
+    || assessment.contract_version === 'service-assessment.v2'
+    || assessment.contract_version === 'health-capacity-specialist.v1'
+  ) {
+    return assessment.availability === 'PROVIDER_FALLBACK' ? 'PROVIDER FALLBACK' : assessment.availability
+  }
+  return 'DETERMINISTIC'
 }
 
 export function EvaluationRoundPanel({
@@ -95,6 +106,10 @@ export function EvaluationRoundPanel({
             {' · '}{role.brief.routing.usage.input_tokens ?? '—'} / {role.brief.routing.usage.output_tokens ?? '—'} tokens ({role.brief.routing.usage.basis})
             {' · '}{role.brief.routing.budget.attempts_used}/{role.brief.routing.budget.max_http_attempts} attempts
           </small>}
+          {role.brief.assessment.contract_version === 'health-capacity-specialist.v1'
+            && role.brief.assessment.availability === 'DETERMINISTIC'
+            && role.brief.assessment.fallback_reason
+            && <small className="evaluation-routing-receipt">Deterministic fallback · {role.brief.assessment.fallback_reason}</small>}
           <small>{role.brief.assessment.evidence_ids.length} allowlisted evidence references</small>
         </> : role.failure_code
           ? <p className="evaluation-role-failure">Will retry this role · {role.failure_code}</p>

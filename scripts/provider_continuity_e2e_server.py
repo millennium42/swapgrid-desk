@@ -21,7 +21,7 @@ WEB_DIST = ROOT / "apps" / "web" / "dist"
 PORT = int(os.environ.get("SWAPGRID_E2E_API_PORT", "4191"))
 PROVIDER_LOG = Path(os.environ.get(
     "SWAPGRID_E2E_PROVIDER_LOG",
-    ROOT / "docs" / "validation" / "advance-27-e2e" / "provider-calls.jsonl",
+    ROOT / "docs" / "validation" / "advance-28-e2e" / "provider-calls.jsonl",
 ))
 
 
@@ -54,8 +54,8 @@ class ContinuityProviderStub:
     schedule = (
         ("groq", "market", "success"),
         ("groq", "service", "success"),
-        ("groq", "market", "rate_limited"),
-        ("cloudflare", "market", "success"),
+        ("groq", "health_capacity", "rate_limited"),
+        ("cloudflare", "health_capacity", "success"),
         ("groq", "service", "late_timeout"),
         ("cloudflare", "service", "success"),
         ("cloudflare", "market", "unavailable"),
@@ -114,6 +114,16 @@ class ContinuityProviderStub:
                 "status": "ABSTAIN",
                 "risk_codes": [],
                 "evidence_ids": [],
+            }
+        elif role == "health_capacity":
+            risks = payload["allowed_risk_codes"]
+            result = {
+                "contract_version": "health-capacity-specialist.v1",
+                "snapshot_version": payload["snapshot_version"],
+                "input_hash": payload["input_hash"],
+                "status": "DEGRADED" if risks else "OK",
+                "risk_codes": risks,
+                "evidence_ids": payload["allowed_evidence_ids"],
             }
         else:
             raise AssertionError("Unexpected provider-backed role.")
@@ -199,6 +209,7 @@ def main() -> None:
         "GEMINI_API_KEY": "local-e2e-placeholder",
         "LIVE_HTTP_TIMEOUT_SECONDS": "0.2",
         "LIVE_ATTEMPTS_PER_DAY": "9",
+        "LIVE_ROUNDS_PER_SESSION": "2",
     })
 
     import sys
@@ -208,7 +219,7 @@ def main() -> None:
     from api import create_app
 
     stub = ContinuityProviderStub(PROVIDER_LOG)
-    with tempfile.TemporaryDirectory(prefix="swapgrid-advance27-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="swapgrid-advance28-") as temporary:
         app = create_app(
             db_path=Path(temporary) / "runs.sqlite3",
             app_profile="sqlite",
@@ -217,7 +228,7 @@ def main() -> None:
             provider_transport=stub,
         )
         print(
-            "Advance 27 E2E API: http://127.0.0.1:"
+            "Advance 28 E2E API: http://127.0.0.1:"
             + str(PORT)
             + " (loopback, in-process provider stub, no external calls)",
             flush=True,

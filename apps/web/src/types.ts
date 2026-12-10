@@ -294,6 +294,19 @@ export interface HealthCapacityAssessment {
   abstain_reason: 'INVALID_SNAPSHOT' | 'INVALID_RESPONSE' | 'SNAPSHOT_CHANGED' | null
 }
 
+export interface HealthCapacitySpecialistAssessment {
+  contract_version: 'health-capacity-specialist.v1'
+  snapshot_version: number
+  input_hash: string
+  status: 'OK' | 'DEGRADED' | 'ABSTAIN'
+  risk_codes: HealthCapacityAssessment['risk_codes']
+  evidence_ids: string[]
+  availability: 'LIVE' | 'PROVIDER_FALLBACK' | 'DETERMINISTIC'
+  provider: 'groq' | 'cloudflare' | 'gemini' | null
+  model: 'openai/gpt-oss-20b' | '@cf/openai/gpt-oss-20b' | 'gemini-3.5-flash-lite' | null
+  fallback_reason: AssessmentFallbackReason | null
+}
+
 export interface EvaluationDecisionAssessment {
   contract_version: 'evaluation-decision.v1'
   source: 'LOCAL_DETERMINISTIC_POLICY'
@@ -313,7 +326,7 @@ export interface EvaluationDecisionAssessment {
 
 export type EvaluationRole = 'market' | 'service' | 'health_capacity' | 'decision'
 export type EvaluationRoleStatus = 'pending' | 'running' | 'retry' | 'completed' | 'stale'
-export type EvaluationRoleAssessment = MarketAssessment | ServiceAssessment | HealthCapacityAssessment | EvaluationDecisionAssessment
+export type EvaluationRoleAssessment = MarketAssessment | ServiceAssessment | HealthCapacityAssessment | HealthCapacitySpecialistAssessment | EvaluationDecisionAssessment
 
 export interface EvaluationRoutingReceipt {
   task_id: string

@@ -99,7 +99,8 @@ export function HealthCapacityAssessmentPanel({ assessment, assessmentRunId, cur
       h('p', { className: 'health-capacity-copy' }, 'Read-only review of synthetic pack availability, modeled energy limits, and ledger throughput.'),
       h('p', { className: 'health-capacity-copy' }, 'Pack-level export headroom is a physical upper bound before service matching; it is not a dispatch plan.'),
       h('p', { className: 'health-capacity-copy' }, 'No sensor telemetry is modeled. The throughput proxy is not SoH, remaining life, or a real diagnosis.'),
-      h('p', { className: 'health-capacity-copy' }, 'Local deterministic rules only. This specialist cannot change limits, release quarantine, diagnose equipment, or command packs.'),
+      h('p', { className: 'health-capacity-copy' }, 'This panel uses local deterministic rules. Provider review in the coordinated round is separately opt-in and off by default.'),
+      h('p', { className: 'health-capacity-copy' }, 'Both are read-only: no limit changes, quarantine release, real diagnosis, or pack commands.'),
     ),
     h('button', {
       className: 'button button-secondary',

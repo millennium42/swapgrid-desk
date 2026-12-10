@@ -7,7 +7,7 @@ import { chromium } from 'playwright-core'
 const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoDir = path.resolve(webDir, '..', '..')
 const evidenceDir = path.resolve(
-  process.env.SWAPGRID_E2E_EVIDENCE_DIR ?? path.join(repoDir, 'docs', 'validation', 'advance-27-e2e'),
+  process.env.SWAPGRID_E2E_EVIDENCE_DIR ?? path.join(repoDir, 'docs', 'validation', 'advance-28-e2e'),
 )
 const appUrl = process.env.SWAPGRID_E2E_APP_URL ?? 'http://127.0.0.1:4191/'
 const app = new URL(appUrl)
@@ -139,13 +139,33 @@ try {
   const round = await roundResponse.json()
   assert.equal(round.status, 'complete')
   assert.deepEqual(round.pending_roles, [])
+  await page.getByRole('button', { name: 'Reuse saved round' }).waitFor({ state: 'visible' })
   const roundRoles = Object.fromEntries(round.roles.map((item) => [item.role, item]))
   assert.equal(roundRoles.market.brief.assessment.availability, 'LIVE')
   assert.equal(roundRoles.market.brief.assessment.provider, 'groq')
   assert.equal(roundRoles.service.brief.assessment.availability, 'LIVE')
   assert.equal(roundRoles.service.brief.assessment.provider, 'groq')
-  assert.equal(roundRoles.health_capacity.brief.assessment.source, 'LOCAL_SYNTHETIC_RULES')
+  assert.equal(roundRoles.health_capacity.brief.assessment.contract_version, 'health-capacity-specialist.v1')
+  assert.equal(roundRoles.health_capacity.brief.assessment.availability, 'PROVIDER_FALLBACK')
+  assert.equal(roundRoles.health_capacity.brief.assessment.provider, 'cloudflare')
+  assert.equal(roundRoles.health_capacity.brief.assessment.model, '@cf/openai/gpt-oss-20b')
   assert.equal(roundRoles.decision.brief.assessment.source, 'LOCAL_DETERMINISTIC_POLICY')
+  assert.match(
+    await page.locator('.evaluation-role-card').filter({ hasText: 'Market' }).innerText(),
+    /LIVE/,
+  )
+  assert.match(
+    await page.locator('.evaluation-role-card').filter({ hasText: 'Swap service' }).innerText(),
+    /LIVE/,
+  )
+  assert.match(
+    await page.locator('.evaluation-role-card').filter({ hasText: 'Health and capacity' }).innerText(),
+    /PROVIDER FALLBACK/,
+  )
+  assert.match(
+    await page.locator('.evaluation-role-card').filter({ hasText: 'Decisor' }).innerText(),
+    /DETERMINISTIC/,
+  )
 
   const savedRound = await page.evaluate(async (id) => {
     const response = await fetch('/v1/runs/' + encodeURIComponent(id) + '/evaluation-round', {
@@ -165,20 +185,10 @@ try {
   assert.equal(roundState.run.snapshot_version, before.run.snapshot_version)
   assert.deepEqual(roundState.run.ledger, before.run.ledger)
 
-  const marketRequest = page.getByRole('button', { name: 'Request market assessment' })
-  const r01 = await postByKeyboard(page, marketRequest, '/v1/runs/' + runId + '/market-assessment')
-  assert.equal(r01.body.availability, 'PROVIDER_FALLBACK')
-  assert.equal(r01.body.provider, 'cloudflare')
+  const r01 = { body: roundRoles.health_capacity.brief.assessment }
   assert.equal(r01.body.snapshot_version, before.run.snapshot_version)
-  assert.match(await page.locator('.market-assessment-result').innerText(), /PROVIDER[ _]FALLBACK/)
-  const r01Round = await page.evaluate(async (id) => {
-    const response = await fetch('/v1/runs/' + encodeURIComponent(id) + '/evaluation-round', {
-      credentials: 'include',
-    })
-    return (await response.json()).round
-  }, runId)
-  assert.deepEqual(r01Round, round, 'The completed Service brief and round decision must remain saved.')
 
+  const marketRequest = page.getByRole('button', { name: 'Request market assessment' })
   const serviceRequest = page.getByRole('button', { name: 'Request service assessment' })
   const r02 = await postByKeyboard(page, serviceRequest, '/v1/runs/' + runId + '/service-assessment')
   assert.equal(r02.body.availability, 'PROVIDER_FALLBACK')
@@ -202,10 +212,17 @@ try {
 
   await page.setViewportSize({ width: 360, height: 800 })
   await page.locator('.evaluation-round-panel').scrollIntoViewIfNeeded()
+  const mobileRoundFocus = await focusWithKeyboard(
+    page,
+    page.getByRole('button', { name: 'Reuse saved round' }),
+  )
+  assert.equal(mobileRoundFocus.visible, true)
+  await page.screenshot({ path: path.join(evidenceDir, 'mobile-keyboard-focus-360x800.png'), fullPage: false })
+  await page.locator('.evaluation-role-card').filter({ hasText: 'Health and capacity' }).scrollIntoViewIfNeeded()
   const mobile = await measureOverflow(page)
   assert.deepEqual(mobile.viewport, { width: 360, height: 800 })
   assert.equal(mobile.horizontalOverflow, false)
-  mobile.capture_target = 'Groq checkpoints and provider fallback results'
+  mobile.capture_target = 'Health and capacity provider fallback result'
   mobile.scroll_y = await page.evaluate(() => window.scrollY)
   await page.screenshot({ path: path.join(evidenceDir, 'mobile-360x800.png'), fullPage: false })
   await page.setViewportSize({ width: 1280, height: 720 })
@@ -250,6 +267,8 @@ try {
   }, runId)
   assert.equal(committed.run.cursor, 1)
   assert.equal(committed.run.snapshot_version, before.run.snapshot_version + 1)
+  const newTraceEvents = committed.trace.items.filter((item) => item.seq > roundState.trace.items.length)
+  assert.equal(newTraceEvents.length, 1, 'The continuity flow must have one final simulation commit event.')
   assert.equal(
     requestUrls.filter((url) => url.endsWith('/v1/runs/' + runId + '/step')).length,
     1,
@@ -332,15 +351,19 @@ try {
   assert.deepEqual(calls.map((event) => [event.provider, event.role, event.status]), [
     ['groq', 'market', 'validated_response'],
     ['groq', 'service', 'validated_response'],
-    ['groq', 'market', 'http_429'],
-    ['cloudflare', 'market', 'validated_response'],
+    ['groq', 'health_capacity', 'http_429'],
+    ['cloudflare', 'health_capacity', 'validated_response'],
     ['groq', 'service', 'timeout'],
     ['cloudflare', 'service', 'validated_response'],
     ['cloudflare', 'market', 'http_503'],
     ['gemini', 'market', 'http_503'],
   ])
+  assert.ok(calls.slice(0, 4).every((event) => event.snapshot_version === before.run.snapshot_version))
   assert.equal(calls[2].snapshot_version, calls[3].snapshot_version)
   assert.equal(calls[2].input_hash, calls[3].input_hash)
+  assert.equal(calls[2].role, 'health_capacity')
+  assert.equal(calls[3].role, 'health_capacity')
+  assert.equal(calls[2].input_hash, r01.body.input_hash)
   assert.ok(calls[4].timeout_seconds <= 0.2)
   const lateResponse = providerEvents.find((event) => event.phase === 'after_timeout')
   assert.equal(lateResponse.accepted_by_api, false)
@@ -361,12 +384,14 @@ try {
     provider_transport: 'in-process local fake; no provider network requests',
     cases: {
       R01: {
-        market_and_service_initial_provider: 'groq',
-        failing_market_attempt: 'groq 429',
+        market_and_service_completed_on_groq: true,
+        pending_health_capacity_attempt: 'groq 429',
         fallback_provider: r01.body.provider,
         input_hash_preserved: calls[2].input_hash === calls[3].input_hash,
+        only_pending_role_retried: calls[2].role === calls[3].role && calls[2].role === 'health_capacity',
         snapshot_version: r01.body.snapshot_version,
-        saved_round_unchanged: true,
+        specialist_labels: ['LIVE', 'PROVIDER FALLBACK', 'DETERMINISTIC'],
+        evaluation_round_read_only: true,
       },
       R02: {
         late_response_after_timeout: true,
@@ -378,7 +403,7 @@ try {
       R03: {
         same_session_quota_result: r03Quota.body.fallback_reason,
         provider_outcomes: {
-          groq: 'previous 429; not called again while unavailable',
+          groq: 'service timeout earlier; not retried after its circuit opened',
           cloudflare: 'http_503',
           gemini: 'http_503',
         },
@@ -392,17 +417,19 @@ try {
       post_requests: requestUrls.filter((url) => url.endsWith('/v1/runs/' + runId + '/step')).length,
       cursor: committed.run.cursor,
       snapshot_version: committed.run.snapshot_version,
-      new_trace_events: committed.trace.items.length - roundState.trace.items.length,
+      new_trace_events: newTraceEvents.length,
+      new_trace_event_types: newTraceEvents.map((item) => item.type),
     },
     keyboard: {
       start_visible: startFocus.visible,
       evaluation_round_visible: roundFocus.visible,
-      market_fallback_visible: r01.focus.visible,
       service_timeout_visible: r02.focus.visible,
       quota_fallback_visible: r03Quota.focus.visible,
       deterministic_fallback_visible: r03.focus.visible,
       new_session_visible: fallbackStartFocus.visible,
       step_visible: stepFocus.visible,
+      mobile_evaluation_round_focus: mobileRoundFocus,
+      mobile_focus_screenshot: 'mobile-keyboard-focus-360x800.png',
       replay_skip_link_visible: skipFocus.visible,
       replay_next_visible: replayNextFocus.visible,
       activation: 'Tab and Enter',

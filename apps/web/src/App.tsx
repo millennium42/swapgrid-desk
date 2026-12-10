@@ -667,6 +667,7 @@ function App() {
     const monitor = monitorRound()
     try {
       const result = await requestEvaluationRound(requestedRunId)
+      monitoring = false
       const [latest, tracePage] = await Promise.all([
         getRun(requestedRunId), getTrace(requestedRunId),
       ])

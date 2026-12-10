@@ -1,0 +1,9 @@
+{"input_hash":"465dadcc6269b34acb869c5c7839fda4d3b2839e4556d507e95d702ac908c02d","provider":"groq","role":"market","sequence":1,"snapshot_version":0,"status":"validated_response","timeout_seconds":0.2}
+{"input_hash":"7c4af4f727ccf0ca67f64a511afc0274b7f1a770998cfb69ed6431a2684e1d0d","provider":"groq","role":"service","sequence":2,"snapshot_version":0,"status":"validated_response","timeout_seconds":0.2}
+{"input_hash":"1c5465a0f416fdaa82f635529416f80a80a840c4849f090755fa7faef04a8e52","provider":"groq","role":"health_capacity","sequence":3,"snapshot_version":0,"status":"http_429","timeout_seconds":0.2}
+{"input_hash":"1c5465a0f416fdaa82f635529416f80a80a840c4849f090755fa7faef04a8e52","provider":"cloudflare","role":"health_capacity","sequence":4,"snapshot_version":0,"status":"validated_response","timeout_seconds":0.2}
+{"input_hash":"7c4af4f727ccf0ca67f64a511afc0274b7f1a770998cfb69ed6431a2684e1d0d","provider":"groq","role":"service","sequence":5,"snapshot_version":0,"status":"timeout","timeout_seconds":0.2}
+{"input_hash":"7c4af4f727ccf0ca67f64a511afc0274b7f1a770998cfb69ed6431a2684e1d0d","provider":"cloudflare","role":"service","sequence":6,"snapshot_version":0,"status":"validated_response","timeout_seconds":0.2}
+{"accepted_by_api":false,"input_hash":"7c4af4f727ccf0ca67f64a511afc0274b7f1a770998cfb69ed6431a2684e1d0d","late_seconds":0.3,"phase":"after_timeout","provider":"groq","response_sha256":"e66b70483f89b4cbb9cd7af7f34977c9bbd5dae8243b6b4f694256cd3e79bac6","role":"service","sequence":5,"snapshot_version":0,"status":"late_response_ready","timeout_seconds":0.2}
+{"input_hash":"465dadcc6269b34acb869c5c7839fda4d3b2839e4556d507e95d702ac908c02d","provider":"cloudflare","role":"market","sequence":7,"snapshot_version":0,"status":"http_503","timeout_seconds":0.2}
+{"input_hash":"465dadcc6269b34acb869c5c7839fda4d3b2839e4556d507e95d702ac908c02d","provider":"gemini","role":"market","sequence":8,"snapshot_version":0,"status":"http_503","timeout_seconds":0.2}
