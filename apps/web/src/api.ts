@@ -4,17 +4,44 @@ const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').r
 
 type ErrorBody = { code?: string; message?: string; retryable?: boolean; correlation_id?: string }
 
+export type CommandState = {
+  command_id: string
+  run_id: string
+  operation: 'step' | 'event'
+  idempotency_key: string
+  request_hash: string
+  expected_version: number
+  status: 'pending' | 'running' | 'retry' | 'applied' | 'rejected'
+  attempt: number
+  lease_until: string | null
+  fencing_token: number
+  receipt_status_code: number | null
+  receipt: Record<string, unknown> | null
+  last_error: ErrorBody | null
+  created_at: string
+  updated_at: string
+}
+
+export type CommandRequest = {
+  runId: string
+  endpoint: 'step' | 'events'
+  idempotencyKey: string
+  body: Record<string, unknown>
+}
+
 export class ApiFailure extends Error {
   readonly status: number
   readonly code: string
   readonly correlation_id?: string
+  readonly retryable: boolean
 
-  constructor(status: number, code: string, message: string, correlation_id?: string) {
+  constructor(status: number, code: string, message: string, correlation_id?: string, retryable = false) {
     super(message)
     this.name = 'ApiFailure'
     this.status = status
     this.code = code
     this.correlation_id = correlation_id
+    this.retryable = retryable
   }
 }
 
@@ -38,7 +65,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (!response.ok) {
     const error = body && typeof body === 'object' ? body as ErrorBody : {}
-    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id)
+    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id, error.retryable)
   }
   return body as T
 }
@@ -62,7 +89,7 @@ async function requestText(path: string, accept: string, expectedMediaType: stri
     } catch {
       // Keep the standard request-failure message when the API has no JSON error body.
     }
-    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id)
+    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id, error.retryable)
   }
 
   const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
@@ -74,6 +101,24 @@ async function requestText(path: string, accept: string, expectedMediaType: stri
 
 function key() {
   return `web-${crypto.randomUUID()}`
+}
+
+export function createIdempotencyKey() {
+  return key()
+}
+
+export function submitRunCommand(command: CommandRequest) {
+  return request<CommandState>(`/v1/runs/${encodeURIComponent(command.runId)}/${command.endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(command.body),
+  })
+}
+
+export function getRunCommand(runId: string, commandId: string) {
+  return request<CommandState>(
+    `/v1/runs/${encodeURIComponent(runId)}/commands/${encodeURIComponent(commandId)}`,
+  )
 }
 
 export function getScenarios() {
@@ -120,50 +165,38 @@ export function getTrace(runId: string) {
   return request<{ items: TraceEvent[]; next_after: number }>(`/v1/runs/${encodeURIComponent(runId)}/trace`)
 }
 
-export function addExampleReservation(runId: string, expectedVersion: number) {
-  return request(`/v1/runs/${encodeURIComponent(runId)}/events`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+export function addExampleReservation(runId: string, expectedVersion: number, idempotencyKey = key()): CommandRequest {
+  return { runId, endpoint: 'events', idempotencyKey, body: {
       type: 'reservation.created',
       expected_version: expectedVersion,
-      idempotency_key: key(),
+      idempotency_key: idempotencyKey,
       reservation_id: 'swap-b',
       family: 'X',
       due_at: '17:15',
       min_energy_kwh: 4.25,
-    }),
-  })
+    } }
 }
 
-export function setPackAvailability(runId: string, expectedVersion: number, available: boolean) {
-  return request(`/v1/runs/${encodeURIComponent(runId)}/events`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+export function setPackAvailability(runId: string, expectedVersion: number, available: boolean, idempotencyKey = key()): CommandRequest {
+  return { runId, endpoint: 'events', idempotencyKey, body: {
       type: 'pack.availability_changed',
       expected_version: expectedVersion,
-      idempotency_key: key(),
+      idempotency_key: idempotencyKey,
       pack_id: 'C',
       available,
-    }),
-  })
+    } }
 }
 
-export function completeExampleSwap(runId: string, expectedVersion: number, reservationId: string, deliveredPackId: string) {
-  return request(`/v1/runs/${encodeURIComponent(runId)}/events`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+export function completeExampleSwap(runId: string, expectedVersion: number, reservationId: string, deliveredPackId: string, idempotencyKey = key()): CommandRequest {
+  return { runId, endpoint: 'events', idempotencyKey, body: {
       type: 'swap.fulfilled',
       expected_version: expectedVersion,
-      idempotency_key: key(),
+      idempotency_key: idempotencyKey,
       reservation_id: reservationId,
       delivered_pack_id: deliveredPackId,
       returned_pack_id: `return-${reservationId}`,
       returned_energy_kwh: 1.5,
-    }),
-  })
+    } }
 }
 
 export function planMpc(runId: string) {
@@ -191,17 +224,13 @@ export function requestDecision(runId: string, snapshotVersion: number, candidat
   })
 }
 
-export function advanceStep(runId: string, expectedVersion: number, candidateId?: string, decisionId?: string) {
-  return request(`/v1/runs/${encodeURIComponent(runId)}/step`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+export function advanceStep(runId: string, expectedVersion: number, candidateId?: string, decisionId?: string, idempotencyKey = key()): CommandRequest {
+  return { runId, endpoint: 'step', idempotencyKey, body: {
       expected_version: expectedVersion,
-      idempotency_key: key(),
+      idempotency_key: idempotencyKey,
       ...(candidateId ? { candidate_id: candidateId } : {}),
       ...(decisionId ? { decision_id: decisionId } : {}),
-    }),
-  })
+    } }
 }
 
 export function getReport(runId: string) {

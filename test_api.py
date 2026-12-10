@@ -6,14 +6,18 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import uuid
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 from api import (
+    CommandLeaseLost,
+    _assert_command_lease,
     _decision_candidate_set_hash,
     _select_decision_candidate,
     _benchmark_action,
@@ -28,11 +32,43 @@ from mpc import MPCPlanSet, PlannedCandidate, PlanningError, plan_mpc_candidate_
 from simulation import Pack, Simulation
 
 
+class ReceiptTestClient(TestClient):
+    """Expose the completed receipt to legacy domain tests; contract tests use post_raw."""
+
+    def post_raw(self, url: str, *args, **kwargs):
+        return super().post(url, *args, **kwargs)
+
+    def post(self, url: str, *args, **kwargs):
+        response = super().post(url, *args, **kwargs)
+        if not (url.endswith("/step") or url.endswith("/events")):
+            return response
+        try:
+            accepted = response.json()
+        except ValueError:
+            return response
+        command_id = accepted.get("command_id") if isinstance(accepted, dict) else None
+        run_id = accepted.get("run_id") if isinstance(accepted, dict) else None
+        if not command_id or not run_id:
+            return response
+        for _ in range(3):
+            state_response = super().get(f"/v1/runs/{run_id}/commands/{command_id}")
+            if state_response.status_code != 200:
+                return state_response
+            state = state_response.json()
+            if state["status"] in {"applied", "rejected"}:
+                return httpx.Response(
+                    status_code=state["receipt_status_code"],
+                    json=state["receipt"],
+                    request=response.request,
+                )
+        return response
+
+
 class ApiContractTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "runs.sqlite3"
-        self.client = TestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
+        self.client = ReceiptTestClient(create_app(self.db_path), client=("127.0.0.1", 50000))
         self.client.__enter__()
 
     def tearDown(self) -> None:
@@ -47,7 +83,7 @@ class ApiContractTest(unittest.TestCase):
         return response.json()["run_id"]
 
     def new_client(self, app):
-        client = TestClient(app, client=("127.0.0.1", 50000))
+        client = ReceiptTestClient(app, client=("127.0.0.1", 50000))
         session_token = self.client.cookies.get("swapgrid_session")
         if session_token:
             client.cookies.set("swapgrid_session", session_token)
@@ -454,6 +490,7 @@ class ApiContractTest(unittest.TestCase):
         run_id = "11111111-1111-4111-8111-111111111111"
         candidate_id = "22222222-2222-4222-8222-222222222222"
         candidate_json = '{"contract_version":"mpc-candidate.v1"}'
+        legacy_receipt = '{"snapshot_version":1,"cursor":1}'
         with closing(sqlite3.connect(legacy_path)) as connection:
             connection.executescript("""
                 CREATE TABLE runs (
@@ -482,6 +519,10 @@ class ApiContractTest(unittest.TestCase):
                 "INSERT INTO runs VALUES (?, 'appendix-a', '2.0', 0, '{}', 'now')", (run_id,),
             )
             connection.execute(
+                "INSERT INTO commands VALUES (?, 'legacy-step', 'step', ?, 200, ?)",
+                (run_id, "b" * 64, legacy_receipt),
+            )
+            connection.execute(
                 "INSERT INTO candidates VALUES (?, ?, 0, ?, 'profile-v1', ?, 'valid', 'now')",
                 (candidate_id, run_id, "a" * 64, candidate_json),
             )
@@ -497,12 +538,22 @@ class ApiContractTest(unittest.TestCase):
                 "SELECT candidate_ids_json, candidate_set_hash, status FROM candidate_sets WHERE candidate_set_id = ?",
                 (row[0],),
             ).fetchone()
+            command = connection.execute(
+                "SELECT command_id, expected_version, status, attempt, receipt_json, request_json "
+                "FROM commands WHERE run_id = ? AND idempotency_key = 'legacy-step'",
+                (run_id,),
+            ).fetchone()
         self.assertEqual(row[1], "valid")
         self.assertEqual(json.loads(candidate_set[0]), [candidate_id])
         self.assertEqual(candidate_set[1], _decision_candidate_set_hash(
             row[0], 0, "a" * 64, [candidate_id], {candidate_id: hashlib.sha256(candidate_json.encode()).hexdigest()},
         ))
         self.assertEqual(candidate_set[2], "valid")
+        self.assertEqual(command[0], str(uuid.uuid5(
+            uuid.NAMESPACE_URL, f"swapgrid-command:{run_id}:step:legacy-step",
+        )))
+        self.assertEqual(command[1:4], (0, "applied", 1))
+        self.assertEqual(command[4:], (legacy_receipt, "{}"))
 
     def test_health_scenario_and_run_contract(self) -> None:
         self.assertEqual(self.client.get("/healthz").json(), {"status": "ok"})
@@ -699,6 +750,192 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(second_key.status_code, 200, second_key.text)
         self.assertEqual(second_key.json()["cursor"], 2)
         self.assertEqual(len(self.client.get(f"/v1/runs/{run_id}").json()["ledger"]), 2)
+
+    def test_command_post_returns_persisted_identity_and_get_protects_receipt_by_session(self) -> None:
+        run_id = self.create_run()
+        request = {"expected_version": 0, "idempotency_key": "command-contract-step"}
+        accepted = self.client.post_raw(f"/v1/runs/{run_id}/step", json=request)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        accepted_command = accepted.json()
+        command_id = accepted_command["command_id"]
+        self.assertEqual(accepted_command["status"], "pending")
+        self.assertEqual(accepted_command["expected_version"], 0)
+        self.assertRegex(accepted_command["request_hash"], r"^[0-9a-f]{64}$")
+
+        command_url = f"/v1/runs/{run_id}/commands/{command_id}"
+        saved = self.client.get(command_url).json()
+        self.assertEqual(saved["status"], "applied")
+        self.assertEqual(saved["attempt"], 1)
+        self.assertEqual(saved["fencing_token"], 1)
+        self.assertEqual(saved["receipt"]["cursor"], 1)
+
+        repeated = self.client.post_raw(f"/v1/runs/{run_id}/step", json=request)
+        self.assertEqual(repeated.status_code, 200, repeated.text)
+        self.assertEqual(repeated.json()["command_id"], command_id)
+        self.assertEqual(repeated.json()["receipt"], saved["receipt"])
+        conflict = self.client.post_raw(f"/v1/runs/{run_id}/step", json={
+            **request, "expected_version": 1,
+        })
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()["code"], "idempotency_conflict")
+
+        with ReceiptTestClient(create_app(self.db_path), client=("127.0.0.1", 51000)) as another_session:
+            self.assertEqual(another_session.get(command_url).status_code, 404)
+
+    def test_r04_interrupted_running_command_recovers_after_app_restart(self) -> None:
+        run_id = self.create_run()
+        request = {"expected_version": 0, "idempotency_key": "r04-before-commit"}
+        self.client.app.state.command_worker = lambda _command_id: None
+        accepted = self.client.post_raw(f"/v1/runs/{run_id}/step", json=request)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        command_id = accepted.json()["command_id"]
+        interrupted_claim = self.client.app.state.command_store.claim_command(command_id)
+        self.assertIsNotNone(interrupted_claim)
+        self.assertEqual(interrupted_claim["status"], "running")
+        self.assertEqual(interrupted_claim["attempt"], 1)
+
+        self.client.__exit__(None, None, None)
+        self.client = self.new_client(create_app(self.db_path))
+        self.client.__enter__()
+        command_url = f"/v1/runs/{run_id}/commands/{command_id}"
+        self.assertEqual(self.client.get(command_url).json()["status"], "retry")
+        recovered = self.client.get(command_url).json()
+        self.assertEqual(recovered["status"], "applied")
+        self.assertEqual(recovered["attempt"], 2)
+        self.assertEqual(recovered["fencing_token"], 2)
+        snapshot = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(snapshot["cursor"], 1)
+        self.assertEqual(len(snapshot["ledger"]), 1)
+        trace = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        self.assertEqual(sum(item["type"] == "step.committed" for item in trace), 1)
+
+    def test_r05_commit_without_receipt_delivery_recovers_same_receipt_after_restart(self) -> None:
+        run_id = self.create_run()
+        request = {"expected_version": 0, "idempotency_key": "r05-after-commit"}
+        worker = self.client.app.state.command_worker
+        self.client.app.state.command_worker = lambda _command_id: None
+        accepted = self.client.post_raw(f"/v1/runs/{run_id}/step", json=request)
+        command_id = accepted.json()["command_id"]
+        self.client.app.state.command_worker = worker
+        worker(command_id)  # Persist the ledger and receipt, then discard the delivery result.
+
+        self.client.__exit__(None, None, None)
+        self.client = self.new_client(create_app(self.db_path))
+        self.client.__enter__()
+        retried = self.client.post_raw(f"/v1/runs/{run_id}/step", json=request)
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(retried.json()["status"], "applied")
+        self.assertEqual(retried.json()["command_id"], command_id)
+        receipt = retried.json()["receipt"]
+        self.assertEqual(receipt["cursor"], 1)
+        snapshot = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(snapshot["cursor"], 1)
+        self.assertEqual(len(snapshot["ledger"]), 1)
+        self.assertEqual(snapshot["ledger"][0]["margin_brl"], receipt["ledger_entry"]["margin_brl"])
+
+    def test_expired_fence_and_obsolete_snapshot_cannot_apply_command(self) -> None:
+        run_id = self.create_run()
+        worker = self.client.app.state.command_worker
+        self.client.app.state.command_worker = lambda _command_id: None
+        stale = self.client.post_raw(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0, "idempotency_key": "stale-fenced-step",
+        })
+        command_id = stale.json()["command_id"]
+        first_claim = self.client.app.state.command_store.claim_command(command_id)
+        self.assertIsNotNone(first_claim)
+        old_token = first_claim["fencing_token"]
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.execute(
+                "UPDATE commands SET lease_until = '2000-01-01T00:00:00+00:00' WHERE command_id = ?",
+                (command_id,),
+            )
+            connection.commit()
+        second_claim = self.client.app.state.command_store.claim_command(command_id)
+        self.assertIsNotNone(second_claim)
+        self.assertGreater(second_claim["fencing_token"], old_token)
+        with self.client.app.state.command_store.connection() as connection:
+            with self.assertRaises(CommandLeaseLost):
+                _assert_command_lease(connection, command_id, old_token)
+
+        current = self.client.post_raw(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0, "idempotency_key": "current-step-wins",
+        })
+        self.assertEqual(current.status_code, 202, current.text)
+        self.client.app.state.command_worker = worker
+        worker(current.json()["command_id"])
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.execute(
+                "UPDATE commands SET status = 'retry', lease_until = NULL, worker_id = NULL "
+                "WHERE command_id = ?", (command_id,),
+            )
+            connection.commit()
+        worker(command_id)
+        rejected = self.client.get(f"/v1/runs/{run_id}/commands/{command_id}").json()
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(rejected["receipt"]["code"], "version_conflict")
+        snapshot = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(snapshot["cursor"], 1)
+        self.assertEqual(len(snapshot["ledger"]), 1)
+
+    def test_r06_duplicate_clicks_and_separate_sessions_do_not_share_command_keys(self) -> None:
+        run_id = self.create_run()
+        request = {"expected_version": 0, "idempotency_key": "r06-same-key"}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(
+                lambda _: self.client.post_raw(f"/v1/runs/{run_id}/step", json=request), range(2)
+            ))
+        ids = {response.json()["command_id"] for response in responses}
+        self.assertEqual(len(ids), 1)
+        first_command_id = ids.pop()
+        first_state = self.client.get(f"/v1/runs/{run_id}/commands/{first_command_id}").json()
+        self.assertEqual(first_state["status"], "applied")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["cursor"], 1)
+
+        with ReceiptTestClient(create_app(self.db_path), client=("127.0.0.1", 51000)) as another_session:
+            created = another_session.post(
+                "/v1/runs", json={"scenario_id": "appendix-a", "version": "2.0"},
+            )
+            self.assertEqual(created.status_code, 201, created.text)
+            other_run_id = created.json()["run_id"]
+            other = another_session.post_raw(f"/v1/runs/{other_run_id}/step", json=request)
+            self.assertEqual(other.status_code, 202, other.text)
+            other_command_id = other.json()["command_id"]
+            self.assertNotEqual(other_command_id, first_command_id)
+            other_state = another_session.get(
+                f"/v1/runs/{other_run_id}/commands/{other_command_id}"
+            ).json()
+            self.assertEqual(other_state["status"], "applied")
+            self.assertEqual(another_session.get(f"/v1/runs/{other_run_id}").json()["cursor"], 1)
+            self.assertEqual(
+                another_session.get(f"/v1/runs/{run_id}/commands/{first_command_id}").status_code,
+                404,
+            )
+
+    def test_validated_hold_is_applied_once_and_not_treated_as_recovery_failure(self) -> None:
+        run_id = self.create_run()
+        for version, pack_id in enumerate(("A", "B", "C")):
+            event = self.client.post(f"/v1/runs/{run_id}/events", json={
+                "type": "pack.availability_changed",
+                "expected_version": version,
+                "idempotency_key": f"hold-unavailable-{pack_id}",
+                "pack_id": pack_id,
+                "available": False,
+            })
+            self.assertEqual(event.status_code, 200, event.text)
+        accepted = self.client.post_raw(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 3, "idempotency_key": "validated-hold-step",
+        })
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        command = self.client.get(
+            f"/v1/runs/{run_id}/commands/{accepted.json()['command_id']}"
+        ).json()
+        self.assertEqual(command["status"], "applied")
+        self.assertEqual(command["attempt"], 1)
+        receipt = command["receipt"]
+        self.assertEqual(receipt["ledger_entry"]["mode"].lower(), "hold")
+        self.assertEqual(receipt["ledger_entry"]["import_kwh"], 0.0)
+        self.assertEqual(receipt["ledger_entry"]["export_kwh"], 0.0)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["cursor"], 1)
 
     def test_replay_ends_after_96_steps_and_ledger_hash_repeats(self) -> None:
         hashes = []

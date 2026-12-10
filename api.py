@@ -21,7 +21,7 @@ from typing import Annotated, Callable, Literal, Union
 from urllib.request import Request as UrlRequest, urlopen
 import uuid
 
-from fastapi import FastAPI, Query, Request
+from fastapi import BackgroundTasks, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -75,6 +75,7 @@ BENCHMARK_SELL_THRESHOLD = 0.60
 REPORT_CSV_VERSION = "swapgrid-report.csv.v1"
 SESSION_COOKIE_NAME = "swapgrid_session"
 SESSION_TTL_SECONDS = 86_400
+COMMAND_LEASE_SECONDS = 60
 BENCHMARK_FAMILY_STOCK_FLOORS_KWH = {"X": 4.25, "Y": 2.50}
 LOCAL_WEB_ORIGINS = [
     "http://127.0.0.1:5173",
@@ -90,6 +91,10 @@ class ApiError(Exception):
         self.code = code
         self.message = message
         self.retryable = retryable
+
+
+class CommandLeaseLost(Exception):
+    pass
 
 
 class StrictRequest(BaseModel):
@@ -1871,6 +1876,7 @@ class Store:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.RLock()
+        self.instance_id = str(uuid.uuid4())
 
     @contextmanager
     def connection(self):
@@ -1950,6 +1956,18 @@ class Store:
                     request_hash TEXT NOT NULL,
                     status_code INTEGER NOT NULL,
                     response_json TEXT NOT NULL,
+                    command_id TEXT,
+                    expected_version INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'applied',
+                    attempt INTEGER NOT NULL DEFAULT 0,
+                    lease_until TEXT,
+                    fencing_token INTEGER NOT NULL DEFAULT 0,
+                    worker_id TEXT,
+                    request_json TEXT NOT NULL DEFAULT '{}',
+                    receipt_json TEXT,
+                    last_error_json TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
                     PRIMARY KEY (run_id, idempotency_key)
                 );
                 CREATE TABLE IF NOT EXISTS trace (
@@ -2004,6 +2022,65 @@ class Store:
                 CREATE INDEX IF NOT EXISTS decision_quotes_for_run
                     ON decision_quotes(run_id, snapshot_version, cursor, status);
                 """
+            )
+            command_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(commands)")
+            }
+            command_additions = {
+                "command_id": "TEXT",
+                "expected_version": "INTEGER NOT NULL DEFAULT 0",
+                "status": "TEXT NOT NULL DEFAULT 'applied'",
+                "attempt": "INTEGER NOT NULL DEFAULT 0",
+                "lease_until": "TEXT",
+                "fencing_token": "INTEGER NOT NULL DEFAULT 0",
+                "worker_id": "TEXT",
+                "request_json": "TEXT NOT NULL DEFAULT '{}'",
+                "receipt_json": "TEXT",
+                "last_error_json": "TEXT",
+                "created_at": "TEXT",
+                "updated_at": "TEXT",
+            }
+            for name, definition in command_additions.items():
+                if name not in command_columns:
+                    connection.execute(f"ALTER TABLE commands ADD COLUMN {name} {definition}")
+            command_rows = connection.execute(
+                "SELECT * FROM commands WHERE command_id IS NULL OR created_at IS NULL "
+                "OR updated_at IS NULL OR (status = 'applied' AND receipt_json IS NULL)"
+            ).fetchall()
+            migration_time = datetime.now(timezone.utc).isoformat()
+            for command in command_rows:
+                command_id = command["command_id"] or str(uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"swapgrid-command:{command['run_id']}:{command['operation']}:{command['idempotency_key']}",
+                ))
+                response = json.loads(command["response_json"])
+                response_version = response.get("snapshot_version") if isinstance(response, dict) else None
+                expected_version = command["expected_version"]
+                if expected_version == 0 and isinstance(response_version, int) and response_version > 0:
+                    expected_version = response_version - 1
+                receipt_json = command["receipt_json"]
+                if receipt_json is None and command["status"] == "applied":
+                    receipt_json = command["response_json"]
+                created_at = command["created_at"] or migration_time
+                updated_at = command["updated_at"] or created_at
+                connection.execute(
+                    "UPDATE commands SET command_id = ?, expected_version = ?, request_json = ?, "
+                    "receipt_json = ?, created_at = ?, updated_at = ?, attempt = CASE WHEN attempt = 0 "
+                    "AND status = 'applied' THEN 1 ELSE attempt END WHERE run_id = ? AND idempotency_key = ?",
+                    (command_id, expected_version, command["request_json"] or "{}", receipt_json,
+                     created_at, updated_at, command["run_id"], command["idempotency_key"]),
+                )
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS commands_by_id ON commands(command_id)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS commands_for_run_status ON commands(run_id, status, updated_at)"
+            )
+            # Local SQLite runs have one API worker. A new process owns recovery of its prior leases.
+            connection.execute(
+                "UPDATE commands SET status = 'retry', lease_until = NULL, worker_id = NULL, updated_at = ? "
+                "WHERE status = 'running' AND (worker_id IS NULL OR worker_id != ?)",
+                (migration_time, self.instance_id),
             )
             run_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(runs)")
@@ -2075,12 +2152,130 @@ class Store:
                 "decision_quotes", "session_credentials",
             ):
                 connection.execute(f"SELECT 1 FROM {table} LIMIT 0")
+            command_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(commands)")
+            }
+            if not {
+                "command_id", "expected_version", "status", "attempt", "lease_until",
+                "fencing_token", "request_json", "receipt_json", "created_at", "updated_at",
+            }.issubset(command_columns):
+                return False
             run_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(runs)")
             }
             if "session_id" not in run_columns:
                 return False
             return True
+
+    def enqueue_command(self, run_id: str, operation: str, idempotency_key: str,
+                        expected_version: int, request_data: dict[str, object]) -> tuple[sqlite3.Row, bool]:
+        request_json = _json(request_data)
+        request_hash = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
+        now = datetime.now(timezone.utc).isoformat()
+        with self.transaction() as connection:
+            _row_or_404(connection, run_id)
+            existing = connection.execute(
+                "SELECT * FROM commands WHERE run_id = ? AND idempotency_key = ?",
+                (run_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                if existing["operation"] != operation or existing["request_hash"] != request_hash:
+                    raise ApiError(
+                        409, "idempotency_conflict",
+                        "Idempotency key was already used for a different request.",
+                    )
+                return existing, False
+            command_id = str(uuid.uuid4())
+            accepted = {"command_id": command_id, "run_id": run_id, "status": "pending"}
+            connection.execute(
+                "INSERT INTO commands (run_id, idempotency_key, operation, request_hash, status_code, "
+                "response_json, command_id, expected_version, status, attempt, lease_until, fencing_token, "
+                "worker_id, request_json, receipt_json, last_error_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 202, ?, ?, ?, 'pending', 0, NULL, 0, NULL, ?, NULL, NULL, ?, ?)",
+                (run_id, idempotency_key, operation, request_hash, _json(accepted), command_id,
+                 expected_version, request_json, now, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM commands WHERE command_id = ?", (command_id,)
+            ).fetchone()
+            assert row is not None
+            return row, True
+
+    def command_for_run(self, run_id: str, command_id: str) -> sqlite3.Row | None:
+        with self.connection() as connection:
+            _row_or_404(connection, run_id)
+            return connection.execute(
+                "SELECT * FROM commands WHERE run_id = ? AND command_id = ?",
+                (run_id, command_id),
+            ).fetchone()
+
+    def claim_command(self, command_id: str) -> sqlite3.Row | None:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM commands WHERE command_id = ?", (command_id,)
+            ).fetchone()
+            if row is None or row["status"] in {"applied", "rejected"}:
+                return None
+            if row["status"] == "running" and row["lease_until"] and row["lease_until"] > now:
+                return None
+            attempt = int(row["attempt"]) + 1
+            fencing_token = int(row["fencing_token"]) + 1
+            lease_until = (now_dt + timedelta(seconds=COMMAND_LEASE_SECONDS)).isoformat()
+            connection.execute(
+                "UPDATE commands SET status = 'running', attempt = ?, fencing_token = ?, "
+                "lease_until = ?, worker_id = ?, last_error_json = NULL, updated_at = ? "
+                "WHERE command_id = ?",
+                (attempt, fencing_token, lease_until, self.instance_id, now, command_id),
+            )
+            return connection.execute(
+                "SELECT * FROM commands WHERE command_id = ?", (command_id,)
+            ).fetchone()
+
+    def mark_command_rejected(self, command_id: str, fencing_token: int,
+                              error: ApiError) -> bool:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT run_id FROM commands WHERE command_id = ? AND status = 'running' "
+                "AND fencing_token = ? AND lease_until > ?",
+                (command_id, fencing_token, now),
+            ).fetchone()
+            if row is None:
+                return False
+            receipt = {
+                "code": error.code,
+                "message": error.message,
+                "retryable": False,
+                "correlation_id": command_id,
+            }
+            encoded = _json(receipt)
+            connection.execute(
+                "UPDATE commands SET status = 'rejected', status_code = ?, response_json = ?, "
+                "receipt_json = ?, lease_until = NULL, worker_id = NULL, last_error_json = NULL, updated_at = ? "
+                "WHERE command_id = ? AND fencing_token = ? AND status = 'running' AND lease_until > ?",
+                (error.status, encoded, encoded, now, command_id, fencing_token, now),
+            )
+            return True
+
+    def mark_command_retry(self, command_id: str, fencing_token: int,
+                           message: str = "Command processing was interrupted; retry is safe.") -> bool:
+        now = datetime.now(timezone.utc).isoformat()
+        receipt = {
+            "code": "command_interrupted",
+            "message": message,
+            "retryable": True,
+            "correlation_id": command_id,
+        }
+        with self.transaction() as connection:
+            changed = connection.execute(
+                "UPDATE commands SET status = 'retry', status_code = 503, response_json = ?, "
+                "receipt_json = NULL, last_error_json = ?, lease_until = NULL, worker_id = NULL, updated_at = ? "
+                "WHERE command_id = ? AND fencing_token = ? AND status = 'running'",
+                (_json(receipt), _json(receipt), now, command_id, fencing_token),
+            ).rowcount
+            return changed == 1
 
 
 def _trace(connection: sqlite3.Connection, run_id: str, kind: str,
@@ -2112,14 +2307,17 @@ def _row_or_404(connection: sqlite3.Connection, run_id: str) -> sqlite3.Row:
 def _cached_command(connection: sqlite3.Connection, run_id: str, operation: str,
                     key: str, request_hash: str) -> tuple[int, dict[str, object]] | None:
     row = connection.execute(
-        "SELECT operation, request_hash, status_code, response_json FROM commands "
+        "SELECT operation, request_hash, status_code, response_json, receipt_json, status FROM commands "
         "WHERE run_id = ? AND idempotency_key = ?", (run_id, key)
     ).fetchone()
     if row is None:
         return None
     if row["operation"] != operation or row["request_hash"] != request_hash:
         raise ApiError(409, "idempotency_conflict", "Idempotency key was already used for a different request.")
-    return row["status_code"], json.loads(row["response_json"])
+    if row["status"] not in {"applied", "rejected"}:
+        return None
+    receipt = row["receipt_json"] or row["response_json"]
+    return row["status_code"], json.loads(receipt)
 
 
 def _save_command(connection: sqlite3.Connection, run_id: str, operation: str,
@@ -2130,6 +2328,61 @@ def _save_command(connection: sqlite3.Connection, run_id: str, operation: str,
         "VALUES (?, ?, ?, ?, ?, ?)",
         (run_id, key, operation, request_hash, status, _json(response)),
     )
+
+
+def _command_public(row: sqlite3.Row) -> dict[str, object]:
+    return {
+        "command_id": row["command_id"],
+        "run_id": row["run_id"],
+        "operation": row["operation"],
+        "idempotency_key": row["idempotency_key"],
+        "request_hash": row["request_hash"],
+        "expected_version": row["expected_version"],
+        "status": row["status"],
+        "attempt": row["attempt"],
+        "lease_until": row["lease_until"],
+        "fencing_token": row["fencing_token"],
+        "receipt_status_code": row["status_code"] if row["status"] in {"applied", "rejected"} else None,
+        "receipt": json.loads(row["receipt_json"]) if row["receipt_json"] else None,
+        "last_error": json.loads(row["last_error_json"]) if row["last_error_json"] else None,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _command_needs_worker(row: sqlite3.Row) -> bool:
+    if row["status"] in {"pending", "retry"}:
+        return True
+    if row["status"] != "running" or not row["lease_until"]:
+        return False
+    return row["lease_until"] <= datetime.now(timezone.utc).isoformat()
+
+
+def _assert_command_lease(connection: sqlite3.Connection, command_id: str,
+                           fencing_token: int) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    row = connection.execute(
+        "SELECT 1 FROM commands WHERE command_id = ? AND status = 'running' "
+        "AND fencing_token = ? AND lease_until > ?",
+        (command_id, fencing_token, now),
+    ).fetchone()
+    if row is None:
+        raise CommandLeaseLost()
+
+
+def _complete_command(connection: sqlite3.Connection, command_id: str,
+                      fencing_token: int, status_code: int,
+                      receipt: dict[str, object]) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    encoded = _json(receipt)
+    changed = connection.execute(
+        "UPDATE commands SET status = 'applied', status_code = ?, response_json = ?, "
+        "receipt_json = ?, last_error_json = NULL, lease_until = NULL, worker_id = NULL, updated_at = ? "
+        "WHERE command_id = ? AND status = 'running' AND fencing_token = ? AND lease_until > ?",
+        (status_code, encoded, encoded, now, command_id, fencing_token, now),
+    ).rowcount
+    if changed != 1:
+        raise CommandLeaseLost()
 
 
 def _error_response(request: Request, status: int, code: str, message: str,
@@ -3085,14 +3338,80 @@ def create_app(db_path: Path | None = None,
                         )
         return response.model_dump()
 
+    def process_command(command_id: str) -> None:
+        claim = store.claim_command(command_id)
+        if claim is None:
+            return
+        token = int(claim["fencing_token"])
+        try:
+            request_data = json.loads(claim["request_json"])
+            if claim["operation"] == "step":
+                body = StepRequest.model_validate(request_data)
+                apply_step_command(
+                    uuid.UUID(claim["run_id"]), body, command_id, token,
+                    claim["request_hash"],
+                )
+            elif claim["operation"] == "event":
+                event_types = {
+                    "reservation.created": ReservationEvent,
+                    "pack.availability_changed": PackAvailabilityEvent,
+                    "swap.fulfilled": SwapFulfilledEvent,
+                }
+                event_type = request_data.get("type") if isinstance(request_data, dict) else None
+                event_model = event_types.get(event_type)
+                if event_model is None:
+                    raise ApiError(422, "invalid_request", "The persisted command type is invalid.")
+                body = event_model.model_validate(request_data)
+                apply_event_command(
+                    uuid.UUID(claim["run_id"]), body, command_id, token,
+                    claim["request_hash"],
+                )
+            else:
+                raise ApiError(422, "invalid_request", "The persisted command operation is invalid.")
+        except CommandLeaseLost:
+            return
+        except ApiError as error:
+            if error.retryable:
+                store.mark_command_retry(command_id, token, error.message)
+            else:
+                store.mark_command_rejected(command_id, token, error)
+        except Exception:
+            store.mark_command_retry(command_id, token)
+
+    app.state.command_worker = process_command
+    app.state.command_store = store
+
+    def schedule_command(background_tasks: BackgroundTasks, row: sqlite3.Row) -> None:
+        if _command_needs_worker(row):
+            background_tasks.add_task(app.state.command_worker, row["command_id"])
+
+    @app.get("/v1/runs/{run_id}/commands/{command_id}")
+    def get_command(run_id: uuid.UUID, command_id: uuid.UUID, background_tasks: BackgroundTasks):
+        row = store.command_for_run(str(run_id), str(command_id))
+        if row is None:
+            raise ApiError(404, "command_not_found", "Command not found.")
+        schedule_command(background_tasks, row)
+        return _command_public(row)
+
     @app.post("/v1/runs/{run_id}/events")
-    def post_event(run_id: uuid.UUID, body: EventRequest):
+    def post_event(run_id: uuid.UUID, body: EventRequest, background_tasks: BackgroundTasks):
+        request_data = body.model_dump(mode="json")
+        row, _ = store.enqueue_command(
+            str(run_id), "event", body.idempotency_key, body.expected_version, request_data,
+        )
+        schedule_command(background_tasks, row)
+        status = 200 if row["status"] in {"applied", "rejected"} else 202
+        return JSONResponse(status_code=status, content=_command_public(row))
+
+    def apply_event_command(run_id: uuid.UUID, body: EventRequest,
+                            command_id: str, fencing_token: int,
+                            request_hash: str) -> JSONResponse:
         run_key = str(run_id)
         request_data = body.model_dump(mode="json")
-        request_hash = hashlib.sha256(_json(request_data).encode()).hexdigest()
         response: dict[str, object]
         status: int
         with store.transaction() as connection:
+            _assert_command_lease(connection, command_id, fencing_token)
             cached = _cached_command(connection, run_key, "event", body.idempotency_key, request_hash)
             if cached:
                 status, response = cached
@@ -3192,18 +3511,28 @@ def create_app(db_path: Path | None = None,
                     })
                     trace_details["swap_ledger_entry"] = swap_record
                 _trace(connection, run_key, body.type, version, trace_details)
-                _save_command(connection, run_key, "event", body.idempotency_key,
-                              request_hash, status, response)
+                _complete_command(connection, command_id, fencing_token, status, response)
         return JSONResponse(status_code=status, content=response)
 
     @app.post("/v1/runs/{run_id}/step")
-    def post_step(run_id: uuid.UUID, body: StepRequest):
+    def post_step(run_id: uuid.UUID, body: StepRequest, background_tasks: BackgroundTasks):
+        request_data = body.model_dump(mode="json")
+        row, _ = store.enqueue_command(
+            str(run_id), "step", body.idempotency_key, body.expected_version, request_data,
+        )
+        schedule_command(background_tasks, row)
+        status = 200 if row["status"] in {"applied", "rejected"} else 202
+        return JSONResponse(status_code=status, content=_command_public(row))
+
+    def apply_step_command(run_id: uuid.UUID, body: StepRequest,
+                           command_id: str, fencing_token: int,
+                           request_hash: str) -> JSONResponse:
         run_key = str(run_id)
         request_data = body.model_dump(mode="json")
-        request_hash = hashlib.sha256(_json(request_data).encode()).hexdigest()
         response: dict[str, object]
         status: int
         with store.transaction() as connection:
+            _assert_command_lease(connection, command_id, fencing_token)
             cached = _cached_command(connection, run_key, "step", body.idempotency_key, request_hash)
             if cached:
                 status, response = cached
@@ -3408,8 +3737,6 @@ def create_app(db_path: Path | None = None,
                     "export_kwh": entry.export_kwh,
                     "margin_brl": entry.margin_brl,
                 })
-                _save_command(connection, run_key, "step", body.idempotency_key,
-                              request_hash, status, response)
                 if candidate is not None:
                     connection.execute(
                         "UPDATE candidates SET status = 'consumed' "
@@ -3433,6 +3760,7 @@ def create_app(db_path: Path | None = None,
                     "UPDATE decision_quotes SET status = 'invalidated' "
                     "WHERE run_id = ? AND status = 'issued'", (run_key,)
                 )
+                _complete_command(connection, command_id, fencing_token, status, response)
         return JSONResponse(status_code=status, content=response)
 
     @app.get("/v1/runs/{run_id}/trace")

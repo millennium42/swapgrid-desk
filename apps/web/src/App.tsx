@@ -4,12 +4,14 @@ import {
   advanceStep,
   ApiFailure,
   completeExampleSwap,
+  createIdempotencyKey,
   createRun,
   getReport,
   getReportCsv,
   getRun,
   getPolicyBenchmark,
   getScenarios,
+  getRunCommand,
   getTrace,
   planMpc,
   requestDecision,
@@ -17,6 +19,9 @@ import {
   requestServiceAssessment,
   requestHealthCapacityAssessment,
   setPackAvailability,
+  submitRunCommand,
+  type CommandRequest,
+  type CommandState,
 } from './api'
 import { MarketAssessmentPanel } from './MarketAssessmentPanel.mjs'
 import { ServiceAssessmentPanel } from './ServiceAssessmentPanel.mjs'
@@ -28,6 +33,27 @@ import type { DecisionAgentResponse, HealthCapacityAssessment, MarketAssessment,
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
 const tariff = (value: number) => `R$${value.toFixed(2)}`
+const RUN_STORAGE_KEY = 'swapgrid-run-id'
+const COMMAND_STORAGE_KEY = 'swapgrid-pending-command'
+
+type PendingCommand = CommandRequest & {
+  commandId?: string
+  attempt?: number
+  commandError?: string
+  status: CommandState['status'] | 'recovering'
+}
+
+function readPendingCommandFromSession(): PendingCommand | null {
+  try {
+    const saved = sessionStorage.getItem(COMMAND_STORAGE_KEY)
+    if (!saved) return null
+    const command = JSON.parse(saved) as PendingCommand
+    if (!command.runId || !command.idempotencyKey || !command.body || !['step', 'events'].includes(command.endpoint)) return null
+    return { ...command, status: 'recovering' }
+  } catch {
+    return null
+  }
+}
 
 function formatScenarioTime(date: Date, timeZone: string) {
   return new Intl.DateTimeFormat('en-US', {
@@ -37,6 +63,7 @@ function formatScenarioTime(date: Date, timeZone: string) {
 
 function friendlyError(error: ApiFailure) {
   if (error.code === 'api_unreachable') return 'The local API is not reachable. Start it on 127.0.0.1:8000 and try again.'
+  if (error.code === 'command_pending' || error.code === 'command_interrupted') return 'The command may still be running. Its idempotency key is retained; use Retry or recover to check the same receipt.'
   if (error.code === 'version_conflict') return 'This run changed after the displayed snapshot. The latest state was loaded; review it before continuing.'
   if (error.code === 'stale_candidate') return 'This MPC candidate is stale for the current snapshot. The latest state was loaded; replan before committing.'
   if (error.code === 'already_committed') return 'This replay has reached its final interval. The latest state was loaded.'
@@ -79,7 +106,7 @@ function App() {
   const [scenarios, setScenarios] = useState<Scenario[]>([])
   const [loadingScenarios, setLoadingScenarios] = useState(true)
   const [scenarioError, setScenarioError] = useState<ApiFailure | null>(null)
-  const [runId, setRunId] = useState<string | null>(null)
+  const [runId, setRunId] = useState<string | null>(() => sessionStorage.getItem(RUN_STORAGE_KEY))
   const [run, setRun] = useState<RunSnapshot | null>(null)
   const [mpcCandidate, setMpcCandidate] = useState<MpcCandidateSet | null>(null)
   const [decisionState, setDecisionState] = useState<{ runId: string; result: DecisionAgentResponse } | null>(null)
@@ -88,6 +115,7 @@ function App() {
   const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
+  const [pendingCommand, setPendingCommand] = useState<PendingCommand | null>(readPendingCommandFromSession)
   const [dispatchMode, setDispatchMode] = useState<'baseline' | 'mpc'>('baseline')
   const [playback, setPlayback] = useState<'paused' | 'playing' | 'pausing'>('paused')
   const [lastMpcPlan, setLastMpcPlan] = useState<{ cursor: number; selected: MpcCandidate } | null>(null)
@@ -96,13 +124,15 @@ function App() {
   const [marketAssessment, setMarketAssessment] = useState<MarketAssessment | null>(null)
   const [serviceAssessment, setServiceAssessment] = useState<ServiceAssessment | null>(null)
   const [healthCapacityAssessment, setHealthCapacityAssessment] = useState<{ runId: string; result: HealthCapacityAssessment } | null>(null)
-  const runIdRef = useRef<string | null>(null)
+  const runIdRef = useRef<string | null>(sessionStorage.getItem(RUN_STORAGE_KEY))
   const runRef = useRef<RunSnapshot | null>(null)
   const candidateRef = useRef<MpcCandidateSet | null>(null)
   const decisionRef = useRef<{ runId: string; result: DecisionAgentResponse } | null>(null)
   const dispatchModeRef = useRef<'baseline' | 'mpc'>('baseline')
   const playbackRef = useRef(false)
   const stepInFlightRef = useRef(false)
+  const pendingCommandRef = useRef<PendingCommand | null>(pendingCommand)
+  const recoveryStartedRef = useRef(false)
   const replayLoopRef = useRef(false)
   const playbackDelayRef = useRef<{ id: number; resolve: () => void } | null>(null)
   const focusRestoreRef = useRef<HTMLElement | null>(null)
@@ -114,8 +144,11 @@ function App() {
   }
 
   function restoreKeyboardFocus() {
-    const target = focusRestoreRef.current
+    const remembered = focusRestoreRef.current
     focusRestoreRef.current = null
+    const target = remembered?.isConnected
+      ? remembered
+      : document.querySelector<HTMLElement>('[data-command-focus-target]')
     if (target?.isConnected) window.requestAnimationFrame(() => {
       if (document.activeElement === document.body && !target.matches(':disabled')) target.focus()
     })
@@ -182,6 +215,114 @@ function App() {
     return snapshot
   }
 
+  function keepPendingCommand(command: PendingCommand | null) {
+    pendingCommandRef.current = command
+    setPendingCommand(command)
+    if (command) sessionStorage.setItem(COMMAND_STORAGE_KEY, JSON.stringify(command))
+    else sessionStorage.removeItem(COMMAND_STORAGE_KEY)
+  }
+
+  async function executeDurableCommand(command: CommandRequest): Promise<Record<string, unknown>> {
+    const existing = pendingCommandRef.current
+    const record: PendingCommand = {
+      ...command,
+      ...(existing?.runId === command.runId && existing.idempotencyKey === command.idempotencyKey
+        ? { commandId: existing.commandId } : {}),
+      status: 'pending',
+    }
+    keepPendingCommand(record)
+    let state: CommandState
+    try {
+      state = await submitRunCommand(command)
+      record.commandId = state.command_id
+      record.status = state.status
+      record.attempt = state.attempt
+      record.commandError = state.last_error?.message
+      keepPendingCommand(record)
+      let delay = 250
+      for (let attempt = 0; attempt < 8 && !['applied', 'rejected'].includes(state.status); attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, delay))
+        try {
+          state = await getRunCommand(command.runId, state.command_id)
+        } catch (error) {
+          const transient = error instanceof ApiFailure
+            && (error.retryable || error.status === 0 || error.status >= 500)
+          if (!transient) throw error
+        }
+        record.status = state.status
+        record.attempt = state.attempt
+        record.commandError = state.last_error?.message
+        keepPendingCommand(record)
+        delay = Math.min(delay * 2, 5_000)
+      }
+      if (state.status === 'applied' && state.receipt) {
+        keepPendingCommand(null)
+        return state.receipt
+      }
+      if (state.status === 'rejected') {
+        const receipt = state.receipt ?? {}
+        keepPendingCommand(null)
+        throw new ApiFailure(
+          state.receipt_status_code ?? 409,
+          typeof receipt.code === 'string' ? receipt.code : 'command_rejected',
+          typeof receipt.message === 'string' ? receipt.message : 'The command was rejected.',
+          typeof receipt.correlation_id === 'string' ? receipt.correlation_id : state.command_id,
+        )
+      }
+      record.status = state.status
+      keepPendingCommand(record)
+      throw new ApiFailure(202, 'command_pending', 'The command is still pending. Retry or recover it with the same idempotency key.', state.command_id, true)
+    } catch (error) {
+      const apiError = error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The command state could not be confirmed.')
+      if (['invalid_request', 'idempotency_conflict'].includes(apiError.code)
+          || (apiError.status >= 400 && apiError.status < 500 && !apiError.retryable)) {
+        keepPendingCommand(null)
+      } else {
+        record.status = 'retry'
+        keepPendingCommand(record)
+      }
+      throw apiError
+    }
+  }
+
+  async function retryPendingCommand() {
+    const command = pendingCommandRef.current
+    if (!command || busy !== null || stepInFlightRef.current) return
+    rememberKeyboardFocus()
+    setBusy(command.endpoint === 'step' ? 'step' : command.body.type === 'swap.fulfilled' ? 'swap' : command.body.type === 'pack.availability_changed' ? 'availability' : 'reservation')
+    setFailure(null)
+    setNotice('')
+    try {
+      await executeDurableCommand(command)
+      keepCandidate(null)
+      await syncRun(command.runId)
+      setNotice('The saved command receipt was recovered; the run clock advanced only once.')
+    } catch (error) {
+      setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The command could not be recovered.'))
+    } finally {
+      setBusy(null)
+      restoreKeyboardFocus()
+    }
+  }
+
+  useEffect(() => {
+    if (recoveryStartedRef.current) return
+    recoveryStartedRef.current = true
+    const savedRunId = sessionStorage.getItem(RUN_STORAGE_KEY)
+    if (savedRunId) {
+      runIdRef.current = savedRunId
+      void Promise.resolve().then(() => syncRun(savedRunId)).catch((error) => {
+        setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The saved run could not be restored.'))
+      })
+    }
+    const pending = pendingCommandRef.current
+    if (pending) {
+      void Promise.resolve().then(() => executeDurableCommand(pending)).then(() => syncRun(pending.runId)).catch((error) => {
+        setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The saved command could not be recovered.'))
+      })
+    }
+  }, [])
+
   async function quoteCandidate(runId: string, snapshotVersion: number, candidate?: MpcCandidateSet) {
     const result = await requestDecision(runId, snapshotVersion, candidate)
     if (runIdRef.current === runId) {
@@ -193,7 +334,7 @@ function App() {
 
   async function startRun() {
     const scenario = scenarios[0]
-    if (!scenario || stepInFlightRef.current) return
+    if (!scenario || stepInFlightRef.current || pendingCommandRef.current) return
     rememberKeyboardFocus()
     playbackRef.current = false
     if (playbackDelayRef.current) {
@@ -216,6 +357,7 @@ function App() {
       const created = await createRun(scenario)
       runIdRef.current = created.run_id
       setRunId(created.run_id)
+      sessionStorage.setItem(RUN_STORAGE_KEY, created.run_id)
       await syncRun(created.run_id)
       setNotice('Run created and stored by the local API.')
     } catch (error) {
@@ -226,15 +368,15 @@ function App() {
     }
   }
 
-  async function runCommand(kind: 'reservation' | 'availability' | 'swap' | 'step', action: () => Promise<unknown>, success: string) {
+  async function runCommand(kind: 'reservation' | 'availability' | 'swap' | 'step', action: (idempotencyKey: string) => CommandRequest, success: string) {
     const currentRun = runRef.current
-    if (!currentRun || stepInFlightRef.current || playbackRef.current) return
+    if (!currentRun || stepInFlightRef.current || playbackRef.current || pendingCommandRef.current) return
     rememberKeyboardFocus()
     setBusy(kind)
     setFailure(null)
     setNotice('')
     try {
-      await action()
+      await executeDurableCommand(action(createIdempotencyKey()))
       keepCandidate(null)
       const latest = await syncRun(currentRun.run_id)
       if (kind === 'swap' && !latest.reservations.some((reservation) => canCompleteSwap(reservation, latest.packs, profile, latest.cursor ?? latest.ledger.length))) {
@@ -469,7 +611,7 @@ function App() {
 
   async function commitOneStep(automatic: boolean): Promise<boolean> {
     const id = runIdRef.current
-    if (!id || stepInFlightRef.current) return false
+    if (!id || stepInFlightRef.current || pendingCommandRef.current) return false
     stepInFlightRef.current = true
     setFailure(null)
     setNotice('')
@@ -534,7 +676,9 @@ function App() {
       }
 
       setBusy('step')
-      await advanceStep(id, snapshot.snapshot_version, selectedCandidateId, selectedDecisionId)
+      await executeDurableCommand(advanceStep(
+        id, snapshot.snapshot_version, selectedCandidateId, selectedDecisionId, createIdempotencyKey(),
+      ))
       if (candidate && selectedCandidateId) {
         const selected = candidate.candidates.find((item) => item.candidate_id === selectedCandidateId)
         if (selected) setLastMpcPlan({ cursor: candidate.cursor, selected })
@@ -575,7 +719,7 @@ function App() {
 
   function playReplay() {
     const snapshot = runRef.current
-    if (!snapshot || (snapshot.cursor ?? snapshot.ledger.length) >= snapshot.replay_intervals) return
+    if (!snapshot || pendingCommandRef.current || (snapshot.cursor ?? snapshot.ledger.length) >= snapshot.replay_intervals) return
     playbackRef.current = true
     setPlayback('playing')
     if (replayLoopRef.current) return
@@ -656,7 +800,7 @@ function App() {
             <p className="intro-copy">Run a 24-hour synthetic dispatch, inspect each 15-minute decision, and compare baseline with rolling MPC.</p>
           </div>
           <div className="intro-actions">
-            {scenarios.length > 0 && <button className="button button-primary" type="button" onClick={() => void startRun()} disabled={busy !== null || loadingScenarios || playback !== 'paused'}>
+            {scenarios.length > 0 && <button className="button button-primary" type="button" onClick={() => void startRun()} disabled={busy !== null || pendingCommand !== null || loadingScenarios || playback !== 'paused'}>
               <span className="button-symbol" aria-hidden="true">{run ? '↻' : '▶'}</span>
               {busy === 'start' ? 'Starting run…' : run ? 'Reset · start a new run' : 'Run the grid squeeze'}
             </button>}
@@ -688,6 +832,16 @@ function App() {
           {failure.code === 'stale_candidate' && run && !runComplete ?
             <button className="button button-secondary" type="button" onClick={() => void planRun()} disabled={busy !== null}>{busy === 'plan' ? 'Planning…' : 'Replan MPC'}</button> :
             runId && <button className="button button-quiet" type="button" onClick={() => void refreshRun()} disabled={busy !== null}>Refresh state</button>}
+        </section>}
+
+        {pendingCommand && <section className="notice notice-conflict" role="status" aria-live="polite">
+          <div>
+            <strong>{pendingCommand.status === 'running' ? 'Command is running' : pendingCommand.status === 'applied' ? 'Command applied' : pendingCommand.status === 'recovering' ? 'Recovering saved command' : 'Command is awaiting recovery'}</strong>
+            <p>The same idempotency key is retained. Status: {pendingCommand.status}; attempt {pendingCommand.attempt ?? 0}.{pendingCommand.commandError ? ` ${pendingCommand.commandError}` : ''}</p>
+          </div>
+          <button className="button button-secondary" type="button" onClick={() => void retryPendingCommand()} disabled={busy !== null}>
+            {busy ? 'Checking command…' : 'Retry or recover'}
+          </button>
         </section>}
 
         {notice && <p className="success-message" role="status">{notice}</p>}
@@ -726,10 +880,10 @@ function App() {
               </label>
             </fieldset>
             <div className="replay-actions">
-              <button className="button button-secondary" type="button" onClick={stepOnce} disabled={busy !== null || playback !== 'paused' || runComplete}>
+              <button className="button button-secondary" type="button" data-command-focus-target onClick={stepOnce} disabled={busy !== null || pendingCommand !== null || playback !== 'paused' || runComplete}>
                 {busy === 'plan' ? 'Planning…' : busy === 'step' ? 'Committing…' : 'Advance one step'}
               </button>
-              <button className="button button-primary" type="button" onClick={togglePlayback} disabled={!run || runComplete || (playback === 'paused' && busy !== null)} aria-label={playback === 'playing' ? 'Pause replay' : playback === 'pausing' ? 'Resume replay' : cursor === 0 ? 'Start replay' : 'Resume replay'}>
+              <button className="button button-primary" type="button" onClick={togglePlayback} disabled={!run || runComplete || pendingCommand !== null || (playback === 'paused' && busy !== null)} aria-label={playback === 'playing' ? 'Pause replay' : playback === 'pausing' ? 'Resume replay' : cursor === 0 ? 'Start replay' : 'Resume replay'}>
                 {playback === 'playing' ? 'Pause replay' : playback === 'pausing' ? 'Resume replay' : cursor === 0 ? 'Start replay' : 'Resume replay'}
               </button>
               {dispatchMode === 'mpc' && <button className="button button-quiet" type="button" onClick={() => void planRun()} disabled={busy !== null || playback !== 'paused' || runComplete}>
@@ -880,21 +1034,21 @@ function App() {
                 <div className="action-block">
                   <div className="action-icon reservation-icon" aria-hidden="true">+</div>
                   <div className="action-copy"><h3>Add the example reservation</h3><p>Family X · due 17:15 · 4.25 kWh minimum · ID swap-b</p></div>
-                  <button className="button button-secondary" type="button" onClick={() => void runCommand('reservation', () => addExampleReservation(run.run_id, run.snapshot_version), 'Example X reservation added.')} disabled={runComplete || exampleReservationAdded || busy !== null}>
+                  <button className="button button-secondary" type="button" onClick={() => void runCommand('reservation', (idempotencyKey) => addExampleReservation(run.run_id, run.snapshot_version, idempotencyKey), 'Example X reservation added.')} disabled={runComplete || exampleReservationAdded || busy !== null || pendingCommand !== null}>
                     {busy === 'reservation' ? 'Adding…' : exampleReservationAdded ? 'Reservation added' : 'Add reservation'}
                   </button>
                 </div>
                 <div className="action-block">
                   <div className="action-icon reservation-icon" aria-hidden="true">↔</div>
                   <div className="action-copy"><h3>Complete a synthetic swap</h3><p>{swappableReservation && swappablePack ? `${swappableReservation.id} · Pack ${swappablePack.id} leaves stock; a distinct return enters quarantine with 1.50 kWh.` : 'No assigned compatible pack is ready before its reservation deadline.'}</p></div>
-                  <button className="button button-secondary" type="button" onClick={() => { if (swappableReservation && swappablePack) void runCommand('swap', () => completeExampleSwap(run.run_id, run.snapshot_version, swappableReservation.id, swappablePack.id), `Swap ${swappableReservation.id} completed; the returned pack is quarantined for inspection.`) }} disabled={runComplete || !swappableReservation || !swappablePack || busy !== null}>
+                  <button className="button button-secondary" type="button" onClick={() => { if (swappableReservation && swappablePack) void runCommand('swap', (idempotencyKey) => completeExampleSwap(run.run_id, run.snapshot_version, swappableReservation.id, swappablePack.id, idempotencyKey), `Swap ${swappableReservation.id} completed; the returned pack is quarantined for inspection.`) }} disabled={runComplete || !swappableReservation || !swappablePack || busy !== null || pendingCommand !== null}>
                     {busy === 'swap' ? 'Completing…' : 'Complete synthetic swap'}
                   </button>
                 </div>
                 <div className="action-block">
                   <div className={`action-icon ${unavailableC ? 'unavailable-icon' : 'availability-icon'}`} aria-hidden="true">C</div>
                   <div className="action-copy"><h3>Pack C availability</h3><p>{unavailableC ? 'Unavailable · export from C is blocked.' : 'Available · eligible for dispatch if constraints allow.'}</p></div>
-                  <button className={`button ${unavailableC ? 'button-secondary' : 'button-warning'}`} type="button" onClick={() => void runCommand('availability', () => setPackAvailability(run.run_id, run.snapshot_version, unavailableC), unavailableC ? 'Pack C marked available.' : 'Pack C marked unavailable.')} disabled={runComplete || busy !== null}>
+                  <button className={`button ${unavailableC ? 'button-secondary' : 'button-warning'}`} type="button" onClick={() => void runCommand('availability', (idempotencyKey) => setPackAvailability(run.run_id, run.snapshot_version, unavailableC, idempotencyKey), unavailableC ? 'Pack C marked available.' : 'Pack C marked unavailable.')} disabled={runComplete || busy !== null || pendingCommand !== null}>
                     {busy === 'availability' ? 'Updating…' : unavailableC ? 'Mark available' : 'Mark unavailable'}
                   </button>
                 </div>

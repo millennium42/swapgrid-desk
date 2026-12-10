@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "test": "node --test src/MarketAssessmentPanel.test.mjs src/ServiceAssessmentPanel.test.mjs src/HealthCapacityAssessmentPanel.test.mjs src/DecisionAgentPanel.test.mjs src/CandidateComparisonPanel.test.mjs",
+    "test:e2e:advance18": "node e2e/advance18-command-recovery.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {
@@ -20,6 +21,7 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
     "oxlint": "^1.94.0",
+    "playwright-core": "^1.65.2",
     "typescript": "~7.0.2",
     "vite": "^8.4.0"
   }
