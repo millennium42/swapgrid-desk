@@ -149,9 +149,19 @@ function App() {
     const target = remembered?.isConnected
       ? remembered
       : document.querySelector<HTMLElement>('[data-command-focus-target]')
-    if (target?.isConnected) window.requestAnimationFrame(() => {
-      if (document.activeElement === document.body && !target.matches(':disabled')) target.focus()
-    })
+    if (!target?.isConnected) return
+    const restore = (frame: number) => {
+      if (!target.isConnected) return
+      const active = document.activeElement
+      const focusWasLost = active === document.body || active === target
+      if (!focusWasLost) return
+      if (target.matches(':disabled')) {
+        if (frame < 6) window.requestAnimationFrame(() => restore(frame + 1))
+        return
+      }
+      target.focus({ preventScroll: true })
+    }
+    window.requestAnimationFrame(() => restore(0))
   }
 
   function keepCandidate(candidate: MpcCandidateSet | null) {
@@ -546,6 +556,7 @@ function App() {
         provider: null,
         model: null,
         unavailable_reason: 'snapshot_changed',
+        fallback_reason: null,
       })
     } catch (error) {
       setFailure(error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'The market assessment could not be completed.'))

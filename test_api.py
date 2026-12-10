@@ -8,8 +8,10 @@ import tempfile
 import unittest
 import uuid
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 import httpx
@@ -137,7 +139,7 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(emitted["details"]["candidate_set_id"], candidate["candidate_set_id"])
         self.assertEqual(emitted["details"]["candidate_ids"], candidate["candidate_ids"])
 
-        with patch("api.urlopen") as external_client:
+        with patch("provider_routing.ProviderRouter.complete") as external_client:
             response = self.post_decision(run_id, candidate)
             repeated = self.post_decision(run_id, candidate)
             external_client.assert_not_called()
@@ -1758,13 +1760,13 @@ class ApiContractTest(unittest.TestCase):
         def completion(payload: dict[str, object], schema: dict[str, object]) -> str:
             calls.append((payload, schema))
             return json.dumps({
-                "contract_version": "market-assessment.v1",
+                "contract_version": "market-assessment.v2",
                 "snapshot_version": payload["snapshot_version"],
                 "input_hash": payload["input_hash"],
-                "status": "OK",
-                "summary": "Current gross spread is positive; net profitability is unassessed.",
-                "risk_codes": ["GROSS_SPREAD_POSITIVE"],
-                "evidence_ids": ["market.current_gross_spread"],
+                "status": "DEGRADED",
+                "summary": "Current gross spread is negative; net profitability is unassessed.",
+                "risk_codes": ["GROSS_SPREAD_NEGATIVE", "NO_FUTURE_PRICE_SIGNAL"],
+                "evidence_ids": ["market.current_gross_spread", "market.price_scope"],
             })
 
         run_id = self.create_run()
@@ -1773,32 +1775,222 @@ class ApiContractTest(unittest.TestCase):
             response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
         self.assertEqual(response.status_code, 200, response.text)
         result = response.json()
-        self.assertEqual((result["availability"], result["status"]), ("LIVE", "OK"))
+        self.assertEqual((result["availability"], result["status"]), ("LIVE", "DEGRADED"), result)
         self.assertEqual(result["provider"], "groq")
         self.assertEqual(result["model"], "openai/gpt-oss-20b")
         self.assertEqual(result["snapshot_version"], 0)
-        self.assertIn(result["evidence_ids"][0], calls[0][0]["allowed_evidence_ids"])
+        self.assertTrue(set(result["evidence_ids"]).issubset(calls[0][0]["allowed_evidence_ids"]))
+        self.assertIn("market.price_scope", calls[0][0]["allowed_evidence_ids"])
         self.assertEqual(
             calls[0][1]["properties"]["evidence_ids"]["items"]["enum"],
             calls[0][0]["allowed_evidence_ids"],
+        )
+        self.assertEqual(
+            calls[0][1]["properties"]["risk_codes"]["items"]["enum"],
+            ["GROSS_SPREAD_NEGATIVE", "NO_FUTURE_PRICE_SIGNAL"],
         )
         self.assertFalse(calls[0][1]["additionalProperties"])
         self.assertNotIn("packs", calls[0][0])
         self.assertNotIn("run_id", calls[0][0])
 
-    def test_market_assessment_rejects_invalid_schema_evidence_version_and_hash(self) -> None:
+    def test_market_router_falls_through_429_and_invalid_evidence_without_mutating_run(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        provider_payloads: list[str] = []
+
+        class Response:
+            def __init__(self, body: bytes):
+                self.body = body
+                self.status = 200
+                self.headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, limit: int) -> bytes:
+                return self.body[:limit]
+
+        def transport(request, timeout: float):
+            self.assertLessEqual(timeout, 3.5)
+            if request.full_url.startswith("https://api.groq.com/"):
+                raise HTTPError(
+                    request.full_url, 429, "stubbed quota", {"Retry-After": "90"}, BytesIO(b""),
+                )
+            request_body = json.loads(request.data.decode("utf-8"))
+            if "messages" in request_body:
+                provider_payload = request_body["messages"][1]["content"].split(
+                    "\nAssessment input:\n", 1,
+                )[1]
+                provider = "cloudflare"
+            else:
+                provider_payload = request_body["input"]
+                provider = "gemini"
+            provider_payloads.append(provider_payload)
+            facts = json.loads(provider_payload)
+            evidence_ids = (
+                ["not.in.snapshot"] if provider == "cloudflare"
+                else ["market.current_gross_spread", "market.price_scope"]
+            )
+            result = json.dumps({
+                "contract_version": "market-assessment.v2",
+                "snapshot_version": facts["snapshot_version"],
+                "input_hash": facts["input_hash"],
+                "status": "DEGRADED",
+                "summary": "Current gross spread is negative; net profitability is unassessed.",
+                "risk_codes": ["GROSS_SPREAD_NEGATIVE", "NO_FUTURE_PRICE_SIGNAL"],
+                "evidence_ids": evidence_ids,
+            })
+            if provider == "cloudflare":
+                response_body = {"choices": [{"message": {"content": result}}]}
+            else:
+                response_body = {
+                    "id": "test-interaction-03",
+                    "model": "gemini-3.5-flash-lite",
+                    "object": "interaction",
+                    "status": "completed",
+                    "steps": [{
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": result}],
+                    }],
+                }
+            return Response(json.dumps(response_body).encode("utf-8"))
+
+        settings = {
+            "MODEL_ROUTE": "groq,cloudflare,gemini",
+            "GROQ_ADVISOR_ENABLED": "true",
+            "GROQ_API_KEY": "groq-test-secret",
+            "CLOUDFLARE_PROJECT_ELIGIBILITY_CONFIRMED": "true",
+            "CLOUDFLARE_ACCOUNT_ID": "a" * 32,
+            "CLOUDFLARE_API_TOKEN": "cloudflare-test-secret",
+            "GEMINI_API_KEY": "gemini-test-secret",
+            "GEMINI_PROJECT_ELIGIBILITY_CONFIRMED": "true",
+        }
+        client = self.new_client(create_app(self.db_path, provider_transport=transport))
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with client:
+                response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(
+            (result["availability"], result["status"]), ("PROVIDER_FALLBACK", "DEGRADED"), result,
+        )
+        self.assertEqual((result["provider"], result["model"]), ("gemini", "gemini-3.5-flash-lite"))
+        self.assertEqual(len(provider_payloads), 2)
+        self.assertEqual(provider_payloads[0], provider_payloads[1])
+        self.assertEqual(json.loads(provider_payloads[0])["snapshot_version"], 0)
+        self.assertNotIn("test-secret", response.text)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_market_and_service_deterministic_fallback_requires_explicit_route_tail(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        calls: list[str] = []
+
+        def transport(request, timeout: float):
+            calls.append(request.full_url)
+            raise AssertionError("deterministic-only route must not issue HTTP")
+
+        settings = {
+            "MODEL_ROUTE": "deterministic",
+            "GROQ_ADVISOR_ENABLED": "false",
+        }
+        client = self.new_client(create_app(self.db_path, provider_transport=transport))
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with client:
+                market = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+                service = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
+
+        self.assertEqual((market.status_code, service.status_code), (200, 200))
+        for response in (market, service):
+            self.assertEqual(response.json()["availability"], "DETERMINISTIC")
+            self.assertEqual(response.json()["fallback_reason"], "provider_disabled")
+            self.assertIsNone(response.json()["unavailable_reason"])
+            self.assertIsNone(response.json()["provider"])
+            self.assertIsNone(response.json()["model"])
+            self.assertNotEqual(response.json()["status"], "ABSTAIN")
+            self.assertTrue(response.json()["evidence_ids"])
+        self.assertEqual(calls, [])
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_three_provider_failures_return_identified_deterministic_fallback(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        calls: list[str] = []
+
+        def transport(request, timeout: float):
+            self.assertLessEqual(timeout, 3.5)
+            calls.append(request.full_url)
+            if request.full_url.startswith("https://api.groq.com/"):
+                raise HTTPError(
+                    request.full_url, 429, "stubbed quota", {"Retry-After": "90"}, BytesIO(b""),
+                )
+            raise HTTPError(request.full_url, 503, "stubbed outage", {}, BytesIO(b""))
+
+        settings = {
+            "MODEL_ROUTE": "groq,cloudflare,gemini,deterministic",
+            "GROQ_ADVISOR_ENABLED": "true",
+            "GROQ_API_KEY": "groq-test-secret",
+            "CLOUDFLARE_PROJECT_ELIGIBILITY_CONFIRMED": "true",
+            "CLOUDFLARE_ACCOUNT_ID": "a" * 32,
+            "CLOUDFLARE_API_TOKEN": "cloudflare-test-secret",
+            "GEMINI_API_KEY": "gemini-test-secret",
+            "GEMINI_PROJECT_ELIGIBILITY_CONFIRMED": "true",
+        }
+        client = self.new_client(create_app(self.db_path, provider_transport=transport))
+        with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+            with client:
+                market = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+                service = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
+
+        self.assertEqual(market.status_code, 200, market.text)
+        self.assertEqual(service.status_code, 200, service.text)
+        market_result = market.json()
+        service_result = service.json()
+        self.assertEqual((market_result["availability"], market_result["provider"], market_result["model"]),
+                         ("DETERMINISTIC", None, None))
+        self.assertEqual(market_result["fallback_reason"], "provider_unavailable")
+        self.assertEqual(market_result["status"], "DEGRADED")
+        self.assertEqual(market_result["evidence_ids"], [
+            "market.tariff_profile", "market.price_scope", "market.current_gross_spread",
+        ])
+        self.assertEqual((service_result["availability"], service_result["provider"], service_result["model"]),
+                         ("DETERMINISTIC", None, None))
+        self.assertEqual(service_result["fallback_reason"], "provider_unavailable")
+        self.assertEqual(service_result["status"], "OK")
+        self.assertEqual(service_result["evidence_ids"], ["service.queue.summary"])
+        # The 429 opens Groq's per-router circuit; service must skip it until Retry-After.
+        self.assertEqual(len(calls), 5)
+        self.assertTrue(calls[0].startswith("https://api.groq.com/"))
+        self.assertTrue(calls[1].startswith("https://api.cloudflare.com/"))
+        self.assertIn("generativelanguage.googleapis.com", calls[2])
+        self.assertTrue(calls[3].startswith("https://api.cloudflare.com/"))
+        self.assertIn("generativelanguage.googleapis.com", calls[4])
+        self.assertNotIn("test-secret", market.text + service.text)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
+
+    def test_market_assessment_rejects_invalid_schema_risk_evidence_version_and_hash(self) -> None:
         run_id = self.create_run()
 
         def invalid_completion(kind: str):
             def completion(payload: dict[str, object], _: dict[str, object]) -> str:
                 result = {
-                    "contract_version": "market-assessment.v1",
+                    "contract_version": "market-assessment.v2",
                     "snapshot_version": payload["snapshot_version"],
                     "input_hash": payload["input_hash"],
-                    "status": "OK",
-                    "summary": "Current gross spread is positive; net profitability is unassessed.",
-                    "risk_codes": ["GROSS_SPREAD_POSITIVE"],
-                    "evidence_ids": ["market.current_gross_spread"],
+                    "status": "DEGRADED",
+                    "summary": "Current gross spread is negative; net profitability is unassessed.",
+                    "risk_codes": ["GROSS_SPREAD_NEGATIVE", "NO_FUTURE_PRICE_SIGNAL"],
+                    "evidence_ids": ["market.current_gross_spread", "market.price_scope"],
                 }
                 if kind == "schema":
                     return "{invalid json"
@@ -1808,16 +2000,23 @@ class ApiContractTest(unittest.TestCase):
                     result["summary"] = "The tariff is three per unit."
                 if kind == "evidence":
                     result["evidence_ids"] = ["model.created.id"]
+                if kind == "risk":
+                    result["risk_codes"] = ["GROSS_SPREAD_POSITIVE", "NO_FUTURE_PRICE_SIGNAL"]
+                if kind == "status":
+                    result["status"] = "OK"
                 if kind == "version":
                     result["snapshot_version"] += 1
                 if kind == "contract_version":
-                    result["contract_version"] = "market-assessment.v2"
+                    result["contract_version"] = "market-assessment.v1"
                 if kind == "hash":
                     result["input_hash"] = "0" * 64
                 return json.dumps(result)
             return completion
 
-        for kind in ("schema", "power", "number_word", "evidence", "version", "contract_version", "hash"):
+        for kind in (
+            "schema", "power", "number_word", "evidence", "risk", "status",
+            "version", "contract_version", "hash",
+        ):
             with self.subTest(kind=kind):
                 client = self.new_client(
                     create_app(self.db_path, market_completion=invalid_completion(kind))
@@ -1848,6 +2047,47 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before)
         self.assertEqual(self.client.get(f"/v1/runs/{run_id}/trace").json(), trace_before)
 
+    def test_market_assessment_discards_late_result_after_snapshot_change_without_ledger_effects(self) -> None:
+        run_id = self.create_run()
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        after_event: dict[str, object] = {}
+
+        def delayed_completion(payload: dict[str, object], _: dict[str, object]) -> str:
+            after_event["event_response"] = self.client.post(f"/v1/runs/{run_id}/events", json={
+                "type": "pack.availability_changed",
+                "expected_version": payload["snapshot_version"],
+                "idempotency_key": "late-market-assessment-event",
+                "pack_id": "A",
+                "available": False,
+            })
+            after_event["run"] = self.client.get(f"/v1/runs/{run_id}").json()
+            after_event["trace"] = self.client.get(f"/v1/runs/{run_id}/trace").json()
+            return json.dumps({
+                "contract_version": "market-assessment.v2",
+                "snapshot_version": payload["snapshot_version"],
+                "input_hash": payload["input_hash"],
+                "status": "DEGRADED",
+                "summary": "Current gross spread is negative; net profitability is unassessed.",
+                "risk_codes": ["GROSS_SPREAD_NEGATIVE", "NO_FUTURE_PRICE_SIGNAL"],
+                "evidence_ids": ["market.current_gross_spread", "market.price_scope"],
+            })
+
+        client = self.new_client(create_app(self.db_path, market_completion=delayed_completion))
+        with client:
+            response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(after_event["event_response"].status_code, 200)
+        result = response.json()
+        self.assertEqual(result["availability"], "UNAVAILABLE")
+        self.assertEqual(result["unavailable_reason"], "snapshot_changed")
+        final_run = self.client.get(f"/v1/runs/{run_id}").json()
+        final_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        self.assertEqual(after_event["run"]["snapshot_version"], before["snapshot_version"] + 1)
+        self.assertEqual(after_event["run"]["ledger"], before["ledger"])
+        self.assertEqual(final_run, after_event["run"])
+        self.assertEqual(final_trace, after_event["trace"])
+
     def test_market_assessment_without_secret_is_unavailable(self) -> None:
         run_id = self.create_run()
         settings = {"GROQ_API_KEY": "", "GROQ_ADVISOR_ENABLED": "true"}
@@ -1865,7 +2105,7 @@ class ApiContractTest(unittest.TestCase):
         run_id = self.create_run()
         settings = {"GROQ_API_KEY": "dummy-test-key"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
-            with patch("api.urlopen") as provider_client:
+            with patch("provider_routing._provider_transport") as provider_client:
                 client = self.new_client(create_app(self.db_path))
                 with client:
                     response = client.post(f"/v1/runs/{run_id}/market-assessment", json={})
@@ -1889,7 +2129,7 @@ class ApiContractTest(unittest.TestCase):
         def completion(payload: dict[str, object], schema: dict[str, object]) -> str:
             calls.append((payload, schema))
             return json.dumps({
-                "contract_version": "service-assessment.v1",
+                "contract_version": "service-assessment.v2",
                 "snapshot_version": payload["snapshot_version"],
                 "input_hash": payload["input_hash"],
                 "status": "DEGRADED",
@@ -1945,7 +2185,7 @@ class ApiContractTest(unittest.TestCase):
         def invalid_completion(kind: str):
             def completion(payload: dict[str, object], _: dict[str, object]) -> str:
                 result: dict[str, object] = {
-                    "contract_version": "service-assessment.v1",
+                    "contract_version": "service-assessment.v2",
                     "snapshot_version": payload["snapshot_version"],
                     "input_hash": payload["input_hash"],
                     "status": "DEGRADED",
@@ -1967,7 +2207,7 @@ class ApiContractTest(unittest.TestCase):
                 if kind == "version":
                     result["snapshot_version"] = payload["snapshot_version"] + 1
                 if kind == "contract_version":
-                    result["contract_version"] = "service-assessment.v2"
+                    result["contract_version"] = "service-assessment.v1"
                 if kind == "hash":
                     result["input_hash"] = "0" * 64
                 if kind == "inconsistent_status":
@@ -2018,7 +2258,7 @@ class ApiContractTest(unittest.TestCase):
                     if item.startswith("service.queue.slot_")
                 )
                 return json.dumps({
-                    "contract_version": "service-assessment.v1",
+                    "contract_version": "service-assessment.v2",
                     "snapshot_version": payload["snapshot_version"],
                     "input_hash": payload["input_hash"],
                     "status": "DEGRADED",
@@ -2097,7 +2337,7 @@ class ApiContractTest(unittest.TestCase):
             })
             self.assertEqual(changed.status_code, 200, changed.text)
             return json.dumps({
-                "contract_version": "service-assessment.v1",
+                "contract_version": "service-assessment.v2",
                 "snapshot_version": payload["snapshot_version"],
                 "input_hash": payload["input_hash"],
                 "status": "OK",
@@ -2117,7 +2357,7 @@ class ApiContractTest(unittest.TestCase):
         run_id = self.create_run()
         settings = {"GROQ_API_KEY": "", "GROQ_ADVISOR_ENABLED": "true"}
         with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
-            with patch("api.urlopen") as provider_client:
+            with patch("provider_routing._provider_transport") as provider_client:
                 client = self.new_client(create_app(self.db_path))
                 with client:
                     response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
@@ -2139,7 +2379,7 @@ class ApiContractTest(unittest.TestCase):
             return default
 
         with patch("api.os.environ.get", side_effect=env_get):
-            with patch("api.urlopen") as provider_client:
+            with patch("provider_routing._provider_transport") as provider_client:
                 client = self.new_client(create_app(self.db_path))
                 with client:
                     response = client.post(f"/v1/runs/{run_id}/service-assessment", json={})
@@ -2154,7 +2394,7 @@ class ApiContractTest(unittest.TestCase):
         before = self.client.get(f"/v1/runs/{run_id}").json()
         trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
 
-        with patch("api.urlopen") as provider_client:
+        with patch("provider_routing.ProviderRouter.complete") as provider_client:
             response = self.client.post(
                 f"/v1/runs/{run_id}/health-capacity-assessment", json={},
             )
@@ -2206,7 +2446,7 @@ class ApiContractTest(unittest.TestCase):
         before = self.client.get(f"/v1/runs/{run_id}").json()
         trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
 
-        with patch("api.urlopen") as provider_client:
+        with patch("provider_routing.ProviderRouter.complete") as provider_client:
             response = self.client.post(
                 f"/v1/runs/{run_id}/health-capacity-assessment", json={},
             )
@@ -2240,7 +2480,7 @@ class ApiContractTest(unittest.TestCase):
         before = self.client.get(f"/v1/runs/{run_id}").json()
         trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
 
-        with patch("api.urlopen") as provider_client:
+        with patch("provider_routing.ProviderRouter.complete") as provider_client:
             response = self.client.post(
                 f"/v1/runs/{run_id}/health-capacity-assessment", json={},
             )

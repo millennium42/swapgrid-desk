@@ -215,31 +215,43 @@ export interface RunSnapshot {
   metrics: { import_kwh: number; export_kwh: number; margin_brl: number }
 }
 
+export type AssessmentFallbackReason =
+  | 'provider_disabled'
+  | 'secret_missing'
+  | 'eligibility_unconfirmed'
+  | 'provider_unavailable'
+  | 'invalid_response'
+
+export type MarketAssessmentUnavailableReason = AssessmentFallbackReason | 'snapshot_changed' | 'no_market_data'
+export type ServiceAssessmentUnavailableReason = AssessmentFallbackReason | 'snapshot_changed'
+
 export interface MarketAssessment {
-  contract_version: 'market-assessment.v1'
+  contract_version: 'market-assessment.v2'
   snapshot_version: number
   input_hash: string
   status: 'OK' | 'DEGRADED' | 'ABSTAIN'
   summary: string
   risk_codes: ('GROSS_SPREAD_POSITIVE' | 'GROSS_SPREAD_NEGATIVE' | 'NO_FUTURE_PRICE_SIGNAL' | 'INSUFFICIENT_EVIDENCE')[]
   evidence_ids: string[]
-  availability: 'LIVE' | 'UNAVAILABLE'
-  provider: 'groq' | null
-  model: 'openai/gpt-oss-20b' | null
-  unavailable_reason: string | null
+  availability: 'LIVE' | 'PROVIDER_FALLBACK' | 'DETERMINISTIC' | 'UNAVAILABLE'
+  provider: 'groq' | 'cloudflare' | 'gemini' | null
+  model: 'openai/gpt-oss-20b' | '@cf/openai/gpt-oss-20b' | 'gemini-3.5-flash-lite' | null
+  unavailable_reason: MarketAssessmentUnavailableReason | null
+  fallback_reason: AssessmentFallbackReason | null
 }
 
 export interface ServiceAssessment {
-  contract_version: 'service-assessment.v1'
+  contract_version: 'service-assessment.v2'
   snapshot_version: number
   input_hash: string
   status: 'OK' | 'DEGRADED' | 'ABSTAIN'
   risk_codes: ('DEADLINE_PASSED' | 'DEADLINE_AT_RISK' | 'FAMILY_COMPATIBILITY_GAP' | 'DISPATCHABLE_STOCK_SHORTFALL')[]
   evidence_ids: string[]
-  availability: 'LIVE' | 'UNAVAILABLE'
-  provider: 'groq' | null
-  model: 'openai/gpt-oss-20b' | null
-  unavailable_reason: string | null
+  availability: 'LIVE' | 'PROVIDER_FALLBACK' | 'DETERMINISTIC' | 'UNAVAILABLE'
+  provider: 'groq' | 'cloudflare' | 'gemini' | null
+  model: 'openai/gpt-oss-20b' | '@cf/openai/gpt-oss-20b' | 'gemini-3.5-flash-lite' | null
+  unavailable_reason: ServiceAssessmentUnavailableReason | null
+  fallback_reason: AssessmentFallbackReason | null
 }
 
 export interface HealthCapacityPackObservation {

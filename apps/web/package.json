@@ -10,6 +10,7 @@
     "test": "node --test src/MarketAssessmentPanel.test.mjs src/ServiceAssessmentPanel.test.mjs src/HealthCapacityAssessmentPanel.test.mjs src/DecisionAgentPanel.test.mjs src/CandidateComparisonPanel.test.mjs",
     "test:e2e:advance18": "node e2e/advance18-command-recovery.mjs",
     "test:e2e:advance19": "node e2e/advance19-postgres.mjs",
+    "test:e2e:advance20": "node e2e/advance20-provider-routing.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

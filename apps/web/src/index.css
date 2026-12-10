@@ -466,6 +466,8 @@ h1 { margin-top:11px; font-size:33px; }
 .market-assessment-status strong { color:var(--text); font-size:11px; }
 .market-status-tag { display:inline-flex; min-height:23px; align-items:center; padding:0 8px; border:1px solid; border-radius:999px; font-size:9px; font-weight:700; letter-spacing:.65px; }
 .market-status-live { color:#76e0ce; border-color:rgba(118,224,206,.4); background:rgba(118,224,206,.08); }
+.market-status-provider-fallback { color:#ffd392; border-color:rgba(255,211,146,.4); background:rgba(255,211,146,.08); }
+.market-status-deterministic { color:#a6c8ff; border-color:rgba(166,200,255,.42); background:rgba(166,200,255,.09); }
 .market-status-unavailable { color:#ffd392; border-color:rgba(255,211,146,.4); background:rgba(255,211,146,.08); }
 .market-assessment-result > p { margin:9px 0 0; color:#d3e0e3; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
 .market-assessment-result > small { display:block; margin-top:7px; color:var(--muted); font-size:9px; }
@@ -495,6 +497,8 @@ h1 { margin-top:11px; font-size:33px; }
 .service-assessment-status > div > strong { color:var(--text); font-size:11px; }
 .service-status-tag { width:max-content; max-width:100%; display:inline-flex; min-height:23px; align-items:center; padding:0 8px; border:1px solid; border-radius:999px; font-size:9px; font-weight:700; letter-spacing:.65px; overflow-wrap:anywhere; }
 .service-status-live { color:#76e0ce !important; border-color:rgba(118,224,206,.4); background:rgba(118,224,206,.08); }
+.service-status-provider-fallback { color:#ffd392 !important; border-color:rgba(255,211,146,.4); background:rgba(255,211,146,.08); }
+.service-status-deterministic { color:#a6c8ff !important; border-color:rgba(166,200,255,.42); background:rgba(166,200,255,.09); }
 .service-status-unavailable { color:#ffd392 !important; border-color:rgba(255,211,146,.4); background:rgba(255,211,146,.08); }
 .service-assessment-version { color:var(--muted); overflow-wrap:anywhere; }
 .service-assessment-result > p { margin:9px 0 0; color:#d3e0e3; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, contextmanager, nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import csv
 import hashlib
@@ -18,7 +18,6 @@ from pathlib import Path
 import sqlite3
 import threading
 from typing import Annotated, Callable, Literal, Union
-from urllib.request import Request as UrlRequest, urlopen
 from urllib.parse import urlsplit
 import uuid
 
@@ -50,6 +49,13 @@ from mpc import (
     validate_plan,
 )
 from scenarios import APPENDIX_A_MPC_PROFILE, REPLAY_INTERVALS, KnownTariffProfile, appendix_a
+from provider_routing import (
+    PROVIDER_MODELS,
+    ProviderCompletion,
+    ProviderRouter,
+    ProviderRoutingError,
+    has_deterministic_fallback,
+)
 from simulation import (
     AlreadyCommitted,
     Allocation,
@@ -206,14 +212,14 @@ MarketRiskCode = Literal[
     "NO_FUTURE_PRICE_SIGNAL",
     "INSUFFICIENT_EVIDENCE",
 ]
-MARKET_ASSESSMENT_VERSION = "market-assessment.v1"
+MARKET_ASSESSMENT_VERSION = "market-assessment.v2"
 ServiceRiskCode = Literal[
     "DEADLINE_PASSED",
     "DEADLINE_AT_RISK",
     "FAMILY_COMPATIBILITY_GAP",
     "DISPATCHABLE_STOCK_SHORTFALL",
 ]
-SERVICE_ASSESSMENT_VERSION = "service-assessment.v1"
+SERVICE_ASSESSMENT_VERSION = "service-assessment.v2"
 MARKET_PROVIDER = "groq"
 MARKET_MODEL = "openai/gpt-oss-20b"
 MARKET_RISK_CODES = [
@@ -299,7 +305,7 @@ _MARKET_SUMMARY_FORBIDDEN = re.compile(
 
 
 class MarketAssessment(StrictRequest):
-    contract_version: Literal["market-assessment.v1"]
+    contract_version: Literal["market-assessment.v2"]
     snapshot_version: ExpectedVersion
     input_hash: Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
     status: Literal["OK", "DEGRADED", "ABSTAIN"]
@@ -313,6 +319,12 @@ class MarketAssessment(StrictRequest):
             raise ValueError("risk_codes must be unique")
         if len(set(self.evidence_ids)) != len(self.evidence_ids):
             raise ValueError("evidence_ids must be unique")
+        if self.status == "ABSTAIN" and (self.risk_codes or self.evidence_ids):
+            raise ValueError("abstentions cannot assert risks or evidence")
+        if self.status == "OK" and self.risk_codes:
+            raise ValueError("OK assessments cannot include risks")
+        if self.status == "DEGRADED" and not self.risk_codes:
+            raise ValueError("degraded assessments require risks")
         if self.status != "ABSTAIN" and not self.evidence_ids:
             raise ValueError("non-abstaining assessments require evidence")
         if _MARKET_SUMMARY_FORBIDDEN.search(self.summary):
@@ -321,28 +333,43 @@ class MarketAssessment(StrictRequest):
 
 
 MarketUnavailableReason = Literal[
-    "provider_disabled", "secret_missing", "provider_unavailable", "invalid_response", "snapshot_changed", "no_market_data"
+    "provider_disabled", "secret_missing", "eligibility_unconfirmed", "provider_unavailable",
+    "invalid_response", "snapshot_changed", "no_market_data"
 ]
 
 
 class MarketAssessmentResponse(MarketAssessment):
-    availability: Literal["LIVE", "UNAVAILABLE"]
-    provider: Literal["groq"] | None
-    model: Literal["openai/gpt-oss-20b"] | None
+    availability: Literal["LIVE", "PROVIDER_FALLBACK", "DETERMINISTIC", "UNAVAILABLE"]
+    provider: Literal["groq", "cloudflare", "gemini"] | None
+    model: Literal[
+        "openai/gpt-oss-20b", "@cf/openai/gpt-oss-20b", "gemini-3.5-flash-lite",
+    ] | None
     unavailable_reason: MarketUnavailableReason | None
+    fallback_reason: MarketUnavailableReason | None = None
 
     @model_validator(mode="after")
     def validate_availability(self):
-        if self.availability == "LIVE":
-            if self.provider is None or self.model is None or self.unavailable_reason is not None:
+        if self.availability in {"LIVE", "PROVIDER_FALLBACK"}:
+            if (self.provider is None or self.model is None
+                    or PROVIDER_MODELS.get(self.provider) != self.model
+                    or self.unavailable_reason is not None or self.fallback_reason is not None):
                 raise ValueError("live responses require a validated provider and model")
+        elif self.availability == "DETERMINISTIC":
+            if (self.status == "ABSTAIN" or self.provider is not None or self.model is not None
+                    or self.unavailable_reason is not None or self.fallback_reason not in {
+                        "provider_disabled", "secret_missing", "eligibility_unconfirmed",
+                        "provider_unavailable", "invalid_response",
+                    }):
+                raise ValueError("deterministic responses require local evidence and a fallback reason")
         elif self.status != "ABSTAIN" or self.provider is not None or self.model is not None or not self.unavailable_reason:
             raise ValueError("unavailable responses must abstain without a provider")
+        elif self.fallback_reason is not None:
+            raise ValueError("unavailable responses cannot carry a deterministic fallback reason")
         return self
 
 
 class ServiceAssessment(StrictRequest):
-    contract_version: Literal["service-assessment.v1"]
+    contract_version: Literal["service-assessment.v2"]
     snapshot_version: ExpectedVersion
     input_hash: Annotated[StrictStr, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
     status: Literal["OK", "DEGRADED", "ABSTAIN"]
@@ -367,20 +394,34 @@ class ServiceAssessment(StrictRequest):
 
 
 class ServiceAssessmentResponse(ServiceAssessment):
-    availability: Literal["LIVE", "UNAVAILABLE"]
-    provider: Literal["groq"] | None
-    model: Literal["openai/gpt-oss-20b"] | None
-    unavailable_reason: Literal[
-        "provider_disabled", "secret_missing", "provider_unavailable", "invalid_response", "snapshot_changed"
+    availability: Literal["LIVE", "PROVIDER_FALLBACK", "DETERMINISTIC", "UNAVAILABLE"]
+    provider: Literal["groq", "cloudflare", "gemini"] | None
+    model: Literal[
+        "openai/gpt-oss-20b", "@cf/openai/gpt-oss-20b", "gemini-3.5-flash-lite",
     ] | None
+    unavailable_reason: Literal[
+        "provider_disabled", "secret_missing", "eligibility_unconfirmed", "provider_unavailable",
+        "invalid_response", "snapshot_changed"
+    ] | None
+    fallback_reason: Literal[
+        "provider_disabled", "secret_missing", "eligibility_unconfirmed", "provider_unavailable", "invalid_response"
+    ] | None = None
 
     @model_validator(mode="after")
     def validate_availability(self):
-        if self.availability == "LIVE":
-            if self.provider is None or self.model is None or self.unavailable_reason is not None:
+        if self.availability in {"LIVE", "PROVIDER_FALLBACK"}:
+            if (self.provider is None or self.model is None
+                    or PROVIDER_MODELS.get(self.provider) != self.model
+                    or self.unavailable_reason is not None or self.fallback_reason is not None):
                 raise ValueError("live responses require a validated provider and model")
+        elif self.availability == "DETERMINISTIC":
+            if (self.status == "ABSTAIN" or self.provider is not None or self.model is not None
+                    or self.unavailable_reason is not None or self.fallback_reason is None):
+                raise ValueError("deterministic responses require local evidence and a fallback reason")
         elif self.status != "ABSTAIN" or self.provider is not None or self.model is not None or not self.unavailable_reason:
             raise ValueError("unavailable responses must abstain without a provider")
+        elif self.fallback_reason is not None:
+            raise ValueError("unavailable responses cannot carry a deterministic fallback reason")
         return self
 
 
@@ -558,7 +599,15 @@ class DecisionAgentResponse(StrictRequest):
         return self
 
 
-MarketCompletion = Callable[[dict[str, object], dict[str, object]], str]
+MarketCompletion = Callable[
+    [dict[str, object], dict[str, object]], str | ProviderCompletion,
+]
+
+
+@dataclass(frozen=True)
+class DeterministicAssessmentCompletion:
+    content: str
+    reason: MarketUnavailableReason
 
 
 class MarketProviderError(Exception):
@@ -566,74 +615,124 @@ class MarketProviderError(Exception):
         self.reason = reason
 
 
-def _groq_completion(
-    payload: dict[str, object], schema: dict[str, object], system_prompt: str,
-) -> str:
-    if os.environ.get("GROQ_ADVISOR_ENABLED", "").strip().lower() != "true":
-        raise MarketProviderError("provider_disabled")
-    api_key = os.environ.get("GROQ_API_KEY")
-    if not api_key:
-        raise MarketProviderError("secret_missing")
-    body = json.dumps({
-        "model": MARKET_MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps(payload, sort_keys=True, separators=(",", ":"))},
-        ],
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {"name": "market_assessment", "strict": True, "schema": schema},
-        },
-        "max_completion_tokens": 384,
-        "reasoning_effort": "low",
-        "reasoning_format": "hidden",
-        "stream": False,
-    }, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    request = UrlRequest(
-        "https://api.groq.com/openai/v1/chat/completions",
-        data=body,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
+def _validated_market_assessment(
+    raw: str,
+    payload: dict[str, object],
+    allowed_evidence_ids: list[str],
+    risk_evidence: dict[str, set[str]],
+) -> MarketAssessment:
+    assessment = MarketAssessment.model_validate_json(raw)
+    expected_risk_codes = set(risk_evidence)
+    if (
+        assessment.contract_version != MARKET_ASSESSMENT_VERSION
+        or assessment.snapshot_version != payload["snapshot_version"]
+        or assessment.input_hash != payload["input_hash"]
+        or not set(assessment.evidence_ids).issubset(allowed_evidence_ids)
+        or (
+            assessment.status != "ABSTAIN"
+            and set(assessment.risk_codes) != expected_risk_codes
+        )
+        or any(
+            not set(assessment.evidence_ids).intersection(risk_evidence[code])
+            for code in assessment.risk_codes
+        )
+    ):
+        raise ValueError("assessment does not match its input snapshot")
+    return assessment
+
+
+def _validated_service_assessment(
+    raw: str,
+    payload: dict[str, object],
+    allowed_evidence_ids: list[str],
+    risk_evidence: dict[str, set[str]],
+) -> ServiceAssessment:
+    assessment = ServiceAssessment.model_validate_json(raw)
+    expected_risk_codes = set(payload["allowed_risk_codes"])
+    if (
+        assessment.contract_version != SERVICE_ASSESSMENT_VERSION
+        or assessment.snapshot_version != payload["snapshot_version"]
+        or assessment.input_hash != payload["input_hash"]
+        or not set(assessment.evidence_ids).issubset(allowed_evidence_ids)
+        or (
+            assessment.status != "ABSTAIN"
+            and set(assessment.risk_codes) != expected_risk_codes
+        )
+        or any(
+            not set(assessment.evidence_ids).intersection(risk_evidence[code])
+            for code in assessment.risk_codes
+        )
+    ):
+        raise ValueError("assessment does not match its input snapshot")
+    return assessment
+
+
+def _completion_details(
+    value: str | ProviderCompletion | DeterministicAssessmentCompletion,
+) -> tuple[
+    str, str | None, str | None, Literal["LIVE", "PROVIDER_FALLBACK", "DETERMINISTIC"],
+    MarketUnavailableReason | None,
+]:
+    if isinstance(value, ProviderCompletion):
+        availability = "PROVIDER_FALLBACK" if value.fallback else "LIVE"
+        return value.content, value.provider, value.model, availability, None
+    if isinstance(value, DeterministicAssessmentCompletion):
+        return value.content, None, None, "DETERMINISTIC", value.reason
+    if not isinstance(value, str):
+        raise ValueError("completion must be text")
+    return value, MARKET_PROVIDER, MARKET_MODEL, "LIVE", None
+
+
+def _routed_completion(
+    router: ProviderRouter,
+    role: str,
+    payload: dict[str, object],
+    schema: dict[str, object],
+    system_prompt: str,
+    validate_response: Callable[[str], object],
+    deterministic_fallback: Callable[[], str],
+) -> ProviderCompletion | DeterministicAssessmentCompletion:
+    model_route = os.environ.get("MODEL_ROUTE")
     try:
-        with urlopen(request, timeout=8) as response:
-            response_body = response.read(65_537)
-    except Exception:
-        raise MarketProviderError("provider_unavailable") from None
-    if len(response_body) > 65_536:
-        raise MarketProviderError("invalid_response")
-    try:
-        content = json.loads(response_body.decode("utf-8"))["choices"][0]["message"]["content"]
-    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, IndexError, TypeError):
-        raise MarketProviderError("invalid_response") from None
-    if not isinstance(content, str):
-        raise MarketProviderError("invalid_response")
-    return content
+        return router.complete(
+            role=role,
+            payload=payload,
+            schema=schema,
+            system_prompt=system_prompt,
+            model_route=model_route,
+            environ=os.environ,
+            validate_response=validate_response,
+        )
+    except ProviderRoutingError as error:
+        try:
+            fallback_enabled = has_deterministic_fallback(model_route)
+        except ProviderRoutingError:
+            fallback_enabled = False
+        if fallback_enabled:
+            try:
+                content = deterministic_fallback()
+                validate_response(content)
+            except Exception:
+                raise MarketProviderError("invalid_response") from None
+            return DeterministicAssessmentCompletion(content, error.reason)
+        raise MarketProviderError(error.reason) from None
 
 
-def _groq_market_completion(payload: dict[str, object], schema: dict[str, object]) -> str:
-    return _groq_completion(
-        payload,
-        schema,
-        "You are the Mercado specialist for a synthetic battery-swap simulation. "
-        "Use only the supplied server-calculated facts. Return only the requested JSON. "
-        "Do not create prices, forecasts, evidence IDs, power values, operational actions, "
-        "or a chain of thought. A gross spread is not proof of net profitability. "
-        "Choose evidence IDs only from allowed_evidence_ids.",
-    )
-
-
-def _groq_service_completion(payload: dict[str, object], schema: dict[str, object]) -> str:
-    return _groq_completion(
-        payload,
-        schema,
-        "You are a read-only Service de Trocas risk assessor for a synthetic simulation. "
-        "Use only the server-calculated queue, deadline, family compatibility, and dispatchable stock evidence. "
-        "Return only the requested JSON. Select only risks supported by the supplied evidence and cite only "
-        "allowed_evidence_ids. Do not produce free text, recommendations, operational instructions, customer "
-        "or reservation identifiers, or prices. You cannot change or cancel orders, reserve packs, accept delays, "
-        "choose kW, dispatch, or commit anything. If evidence is insufficient, abstain.",
-    )
+MARKET_SYSTEM_PROMPT = (
+    "You are the Mercado specialist for a synthetic battery-swap simulation. "
+    "Use only the supplied server-calculated facts. Return only the requested JSON. "
+    "Do not create prices, forecasts, evidence IDs, power values, operational actions, "
+    "or a chain of thought. A gross spread is not proof of net profitability. "
+    "Choose evidence IDs only from allowed_evidence_ids."
+)
+SERVICE_SYSTEM_PROMPT = (
+    "You are a read-only Service de Trocas risk assessor for a synthetic simulation. "
+    "Use only the server-calculated queue, deadline, family compatibility, and dispatchable stock evidence. "
+    "Return only the requested JSON. Select only risks supported by the supplied evidence and cite only "
+    "allowed_evidence_ids. Do not produce free text, recommendations, operational instructions, customer "
+    "or reservation identifiers, or prices. You cannot change or cancel orders, reserve packs, accept delays, "
+    "choose kW, dispatch, or commit anything. If evidence is insufficient, abstain."
+)
 
 
 class ReservationEvent(StrictRequest):
@@ -686,6 +785,7 @@ def _market_assessment_input(row: sqlite3.Row) -> tuple[dict[str, object], list[
     evidence: list[dict[str, object]] = [
         {"id": "market.cursor", "value": cursor, "unit": "interval"},
         {"id": "market.tariff_profile", "value": APPENDIX_A_MPC_PROFILE.version},
+        {"id": "market.price_scope", "value": "current interval only; no forward price signal supplied"},
     ]
     if available:
         evidence.extend([
@@ -712,7 +812,28 @@ def _market_assessment_input(row: sqlite3.Row) -> tuple[dict[str, object], list[
     return {**core, "input_hash": digest}, allowed_evidence_ids, available
 
 
-def _market_response_schema(allowed_evidence_ids: list[str]) -> dict[str, object]:
+def _market_risk_evidence(payload: dict[str, object]) -> dict[str, set[str]]:
+    facts = payload.get("facts")
+    if not isinstance(facts, dict):
+        raise ValueError("market assessment facts are missing")
+    spread = facts.get("current_gross_spread_brl_per_kwh")
+    if type(spread) not in (int, float) or not math.isfinite(float(spread)):
+        raise ValueError("market assessment spread is invalid")
+    if facts.get("price_scope") != "current interval only; no forward price signal supplied":
+        raise ValueError("market assessment price scope is invalid")
+
+    risk_evidence: dict[str, set[str]] = {}
+    if spread > 0:
+        risk_evidence["GROSS_SPREAD_POSITIVE"] = {"market.current_gross_spread"}
+    elif spread < 0:
+        risk_evidence["GROSS_SPREAD_NEGATIVE"] = {"market.current_gross_spread"}
+    risk_evidence["NO_FUTURE_PRICE_SIGNAL"] = {"market.price_scope"}
+    return risk_evidence
+
+
+def _market_response_schema(
+    allowed_evidence_ids: list[str], allowed_risk_codes: list[str],
+) -> dict[str, object]:
     return {
         "type": "object",
         "properties": {
@@ -721,7 +842,7 @@ def _market_response_schema(allowed_evidence_ids: list[str]) -> dict[str, object
             "input_hash": {"type": "string"},
             "status": {"type": "string", "enum": ["OK", "DEGRADED", "ABSTAIN"]},
             "summary": {"type": "string"},
-            "risk_codes": {"type": "array", "items": {"type": "string", "enum": MARKET_RISK_CODES}},
+            "risk_codes": {"type": "array", "items": {"type": "string", "enum": allowed_risk_codes}},
             "evidence_ids": {"type": "array", "items": {"type": "string", "enum": allowed_evidence_ids}},
         },
         "required": [
@@ -747,6 +868,43 @@ def _unavailable_market_assessment(payload: dict[str, object], reason: str) -> d
         unavailable_reason=reason,
     )
     return abstention.model_dump()
+
+
+def _deterministic_market_assessment(
+    payload: dict[str, object],
+    allowed_evidence_ids: list[str],
+    risk_evidence: dict[str, set[str]],
+) -> str:
+    facts = payload.get("facts")
+    if not isinstance(facts, dict):
+        raise ValueError("market fallback facts are missing")
+    spread = facts.get("current_gross_spread_brl_per_kwh")
+    if not isinstance(spread, (int, float)) or not math.isfinite(float(spread)):
+        raise ValueError("market fallback spread is invalid")
+    if spread > 0:
+        summary = "Current gross spread is positive; net profitability is unassessed."
+    elif spread < 0:
+        summary = "Current gross spread is negative; net profitability is unassessed."
+    else:
+        summary = "Current gross spread is neutral; net profitability is unassessed."
+    if "market.current_gross_spread" not in allowed_evidence_ids:
+        raise ValueError("market fallback spread evidence is missing")
+    risk_codes = [code for code in MARKET_RISK_CODES if code in risk_evidence]
+    selected_evidence = {
+        evidence_id for code in risk_codes for evidence_id in risk_evidence[code]
+    }
+    selected_evidence.update({"market.current_gross_spread", "market.tariff_profile"})
+    evidence_ids = [evidence_id for evidence_id in allowed_evidence_ids if evidence_id in selected_evidence]
+    assessment = MarketAssessment(
+        contract_version=MARKET_ASSESSMENT_VERSION,
+        snapshot_version=payload["snapshot_version"],
+        input_hash=payload["input_hash"],
+        status="DEGRADED" if risk_codes else "OK",
+        summary=summary,
+        risk_codes=risk_codes,
+        evidence_ids=evidence_ids,
+    )
+    return _json(assessment.model_dump())
 
 
 def _virtual_time(profile: KnownTariffProfile, cursor: int) -> str:
@@ -1008,6 +1166,29 @@ def _unavailable_service_assessment(
         model=None,
         unavailable_reason=reason,
     ).model_dump()
+
+
+def _deterministic_service_assessment(
+    payload: dict[str, object],
+    allowed_evidence_ids: list[str],
+    risk_evidence: dict[str, set[str]],
+) -> str:
+    risk_codes = list(payload["allowed_risk_codes"])
+    selected_evidence = {
+        evidence_id for code in risk_codes for evidence_id in risk_evidence[code]
+    }
+    if not risk_codes:
+        selected_evidence.add("service.queue.summary")
+    evidence_ids = [evidence_id for evidence_id in allowed_evidence_ids if evidence_id in selected_evidence]
+    assessment = ServiceAssessment(
+        contract_version=SERVICE_ASSESSMENT_VERSION,
+        snapshot_version=payload["snapshot_version"],
+        input_hash=payload["input_hash"],
+        status="DEGRADED" if risk_codes else "OK",
+        risk_codes=risk_codes,
+        evidence_ids=evidence_ids,
+    )
+    return _json(assessment.model_dump())
 
 
 def _health_capacity_assessment_input(
@@ -2810,7 +2991,8 @@ def create_app(db_path: Path | None = None,
                market_completion: MarketCompletion | None = None,
                service_completion: MarketCompletion | None = None, *,
                app_profile: str | None = None,
-               database_url: str | None = None) -> FastAPI:
+               database_url: str | None = None,
+               provider_transport: Callable[..., object] | None = None) -> FastAPI:
     if db_path is not None and app_profile is None and database_url is None:
         profile = "sqlite"
         configured_database_url = None
@@ -2825,8 +3007,33 @@ def create_app(db_path: Path | None = None,
         profile=profile or "sqlite",
         database_url=configured_database_url,
     )
-    complete_market = market_completion if market_completion is not None else _groq_market_completion
-    complete_service = service_completion if service_completion is not None else _groq_service_completion
+    provider_router = ProviderRouter(transport=provider_transport)
+
+    def complete_market(
+        payload: dict[str, object],
+        schema: dict[str, object],
+        validate_response: Callable[[str], object],
+        deterministic_fallback: Callable[[], str],
+    ) -> str | ProviderCompletion | DeterministicAssessmentCompletion:
+        if market_completion is not None:
+            return market_completion(payload, schema)
+        return _routed_completion(
+            provider_router, "market", payload, schema, MARKET_SYSTEM_PROMPT, validate_response,
+            deterministic_fallback,
+        )
+
+    def complete_service(
+        payload: dict[str, object],
+        schema: dict[str, object],
+        validate_response: Callable[[str], object],
+        deterministic_fallback: Callable[[], str],
+    ) -> str | ProviderCompletion | DeterministicAssessmentCompletion:
+        if service_completion is not None:
+            return service_completion(payload, schema)
+        return _routed_completion(
+            provider_router, "service", payload, schema, SERVICE_SYSTEM_PROMPT, validate_response,
+            deterministic_fallback,
+        )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -3019,22 +3226,37 @@ def create_app(db_path: Path | None = None,
             payload, allowed_evidence_ids, has_market_data = _market_assessment_input(row)
         if not has_market_data:
             return _unavailable_market_assessment(payload, "no_market_data")
+        risk_evidence = _market_risk_evidence(payload)
+        allowed_risk_codes = [code for code in MARKET_RISK_CODES if code in risk_evidence]
         try:
-            raw = complete_market(payload, _market_response_schema(allowed_evidence_ids))
+            completion = complete_market(
+                payload,
+                _market_response_schema(allowed_evidence_ids, allowed_risk_codes),
+                lambda raw: _validated_market_assessment(
+                    raw, payload, allowed_evidence_ids, risk_evidence,
+                ),
+                lambda: _deterministic_market_assessment(
+                    payload, allowed_evidence_ids, risk_evidence,
+                ),
+            )
+            raw, provider, model, availability, fallback_reason = _completion_details(completion)
         except MarketProviderError as error:
-            return _unavailable_market_assessment(payload, error.reason)
+            reason = error.reason
         except Exception:
-            return _unavailable_market_assessment(payload, "provider_unavailable")
+            reason = "provider_unavailable"
+        else:
+            reason = ""
+        if reason:
+            with store.connection() as connection:
+                current, _, _ = _market_assessment_input(_row_or_404(connection, run_key))
+            if current["snapshot_version"] != payload["snapshot_version"] or current["input_hash"] != payload["input_hash"]:
+                return _unavailable_market_assessment(payload, "snapshot_changed")
+            return _unavailable_market_assessment(payload, reason)
         try:
-            assessment = MarketAssessment.model_validate_json(raw)
+            assessment = _validated_market_assessment(
+                raw, payload, allowed_evidence_ids, risk_evidence,
+            )
         except Exception:
-            return _unavailable_market_assessment(payload, "invalid_response")
-        if (
-            assessment.contract_version != MARKET_ASSESSMENT_VERSION
-            or assessment.snapshot_version != payload["snapshot_version"]
-            or assessment.input_hash != payload["input_hash"]
-            or not set(assessment.evidence_ids).issubset(allowed_evidence_ids)
-        ):
             return _unavailable_market_assessment(payload, "invalid_response")
         with store.connection() as connection:
             current, _, _ = _market_assessment_input(_row_or_404(connection, run_key))
@@ -3042,10 +3264,11 @@ def create_app(db_path: Path | None = None,
             return _unavailable_market_assessment(payload, "snapshot_changed")
         return MarketAssessmentResponse(
             **assessment.model_dump(),
-            availability="LIVE",
-            provider=MARKET_PROVIDER,
-            model=MARKET_MODEL,
+            availability=availability,
+            provider=provider,
+            model=model,
             unavailable_reason=None,
+            fallback_reason=fallback_reason,
         ).model_dump()
 
     @app.post("/v1/runs/{run_id}/service-assessment")
@@ -3055,30 +3278,32 @@ def create_app(db_path: Path | None = None,
             row = _row_or_404(connection, run_key)
             payload, allowed_evidence_ids, risk_evidence = _service_assessment_input(row)
         try:
-            raw = complete_service(payload, _service_response_schema(allowed_evidence_ids))
+            completion = complete_service(
+                payload,
+                _service_response_schema(allowed_evidence_ids),
+                lambda raw: _validated_service_assessment(
+                    raw, payload, allowed_evidence_ids, risk_evidence,
+                ),
+                lambda: _deterministic_service_assessment(payload, allowed_evidence_ids, risk_evidence),
+            )
+            raw, provider, model, availability, fallback_reason = _completion_details(completion)
         except MarketProviderError as error:
-            return _unavailable_service_assessment(payload, error.reason)
+            reason = error.reason
         except Exception:
-            return _unavailable_service_assessment(payload, "provider_unavailable")
+            reason = "provider_unavailable"
+        else:
+            reason = ""
+        if reason:
+            with store.connection() as connection:
+                current, _, _ = _service_assessment_input(_row_or_404(connection, run_key))
+            if current["snapshot_version"] != payload["snapshot_version"] or current["input_hash"] != payload["input_hash"]:
+                return _unavailable_service_assessment(payload, "snapshot_changed")
+            return _unavailable_service_assessment(payload, reason)
         try:
-            assessment = ServiceAssessment.model_validate_json(raw)
+            assessment = _validated_service_assessment(
+                raw, payload, allowed_evidence_ids, risk_evidence,
+            )
         except Exception:
-            return _unavailable_service_assessment(payload, "invalid_response")
-        expected_risk_codes = set(payload["allowed_risk_codes"])
-        if (
-            assessment.contract_version != SERVICE_ASSESSMENT_VERSION
-            or assessment.snapshot_version != payload["snapshot_version"]
-            or assessment.input_hash != payload["input_hash"]
-            or not set(assessment.evidence_ids).issubset(allowed_evidence_ids)
-            or (
-                assessment.status != "ABSTAIN"
-                and set(assessment.risk_codes) != expected_risk_codes
-            )
-            or any(
-                not set(assessment.evidence_ids).intersection(risk_evidence[code])
-                for code in assessment.risk_codes
-            )
-        ):
             return _unavailable_service_assessment(payload, "invalid_response")
         with store.connection() as connection:
             current, _, _ = _service_assessment_input(_row_or_404(connection, run_key))
@@ -3086,10 +3311,11 @@ def create_app(db_path: Path | None = None,
             return _unavailable_service_assessment(payload, "snapshot_changed")
         return ServiceAssessmentResponse(
             **assessment.model_dump(),
-            availability="LIVE",
-            provider=MARKET_PROVIDER,
-            model=MARKET_MODEL,
+            availability=availability,
+            provider=provider,
+            model=model,
             unavailable_reason=None,
+            fallback_reason=fallback_reason,
         ).model_dump()
 
     @app.post("/v1/runs/{run_id}/health-capacity-assessment")

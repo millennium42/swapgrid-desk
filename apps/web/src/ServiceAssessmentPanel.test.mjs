@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { ServiceAssessmentPanel } from './ServiceAssessmentPanel.mjs'
 
 const baseAssessment = {
-  contract_version: 'service-assessment.v1',
+  contract_version: 'service-assessment.v2',
   snapshot_version: 4,
   input_hash: 'a'.repeat(64),
   status: 'DEGRADED',
@@ -15,6 +15,7 @@ const baseAssessment = {
   provider: 'groq',
   model: 'openai/gpt-oss-20b',
   unavailable_reason: null,
+  fallback_reason: null,
 }
 
 function render(assessment, currentVersion = 4, disabled = false) {
@@ -37,6 +38,66 @@ test('shows provider availability separately from assessment status and cites ev
   assert.match(html, /service\.queue\.slot_1/)
 })
 
+test('labels a secondary provider as PROVIDER FALLBACK and names the provider that answered', () => {
+  const html = render({
+    ...baseAssessment,
+    availability: 'PROVIDER_FALLBACK',
+    provider: 'gemini',
+    model: 'gemini-3.5-flash-lite',
+  })
+  assert.match(html, /Provider fallback/)
+  assert.match(html, /PROVIDER FALLBACK/)
+  assert.match(html, /service-status-provider-fallback/)
+  assert.ok(html.includes('gemini'))
+  assert.ok(html.includes('gemini-3.5-flash-lite'))
+  assert.match(html, /service\.queue\.slot_1/)
+})
+
+test('accepts validated Cloudflare and Gemini provider metadata', () => {
+  for (const [provider, model] of [
+    ['cloudflare', '@cf/openai/gpt-oss-20b'],
+    ['gemini', 'gemini-3.5-flash-lite'],
+  ]) {
+    const html = render({ ...baseAssessment, provider, model })
+    assert.match(html, /LIVE/)
+    assert.match(html, new RegExp(`${provider} · ${model.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+    assert.match(html, /service\.queue\.slot_1/)
+  }
+})
+
+test('labels a validated local fallback separately from provider availability', () => {
+  const html = render({
+    ...baseAssessment,
+    availability: 'DETERMINISTIC',
+    provider: null,
+    model: null,
+    unavailable_reason: null,
+    fallback_reason: 'provider_unavailable',
+  })
+  assert.match(html, /Source/)
+  assert.match(html, /DETERMINISTIC/)
+  assert.match(html, /Local deterministic fallback: configured providers were unavailable/i)
+  assert.match(html, /service\.queue\.slot_1/)
+  assert.doesNotMatch(html, />LIVE</)
+})
+
+test('accepts each supported provider and model pair only', () => {
+  for (const [provider, model] of [
+    ['groq', 'openai/gpt-oss-20b'],
+    ['cloudflare', '@cf/openai/gpt-oss-20b'],
+    ['gemini', 'gemini-3.5-flash-lite'],
+  ]) {
+    const html = render({ ...baseAssessment, provider, model })
+    assert.match(html, />LIVE</)
+    assert.ok(html.includes(provider))
+    assert.ok(html.includes(model))
+  }
+
+  const mismatch = render({ ...baseAssessment, provider: 'cloudflare', model: 'gemini-3.5-flash-lite' })
+  assert.match(mismatch, /UNAVAILABLE/)
+  assert.doesNotMatch(mismatch, /service\.queue\.slot_1/)
+})
+
 test('does not show LIVE for a stale or malformed provider response', () => {
   const stale = render(baseAssessment, 5)
   assert.match(stale, /UNAVAILABLE/)
@@ -48,7 +109,8 @@ test('does not show LIVE for a stale or malformed provider response', () => {
   for (const invalid of [
     { ...baseAssessment, provider: null },
     { ...baseAssessment, model: null },
-    { ...baseAssessment, contract_version: 'service-assessment.v2' },
+    { ...baseAssessment, provider: 'groq', model: 'gemini-3.5-flash-lite' },
+    { ...baseAssessment, contract_version: 'service-assessment.v1' },
     { ...baseAssessment, input_hash: 'bad-hash' },
   ]) {
     const html = render(invalid)
@@ -68,6 +130,7 @@ test('shows an unavailable provider separately from an abstaining assessment', (
     risk_codes: [],
     evidence_ids: [],
     unavailable_reason: 'provider_disabled',
+    fallback_reason: null,
   })
   assert.match(html, /UNAVAILABLE/)
   assert.match(html, /ABSTAIN/)

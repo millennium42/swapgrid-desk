@@ -1,0 +1,63 @@
+{
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "app_url": "http://127.0.0.1:4173",
+  "storage": {
+    "status": "ready",
+    "profile": "postgres",
+    "database_version": "17.11",
+    "schema_version": 3
+  },
+  "comparison": {
+    "episode_ids": [
+      "S01",
+      "S02"
+    ],
+    "winner_declared": false
+  },
+  "assessments": {
+    "market": {
+      "availability": "DETERMINISTIC",
+      "contract": "market-assessment.v2",
+      "source": "Local deterministic fallback: no provider was enabled."
+    },
+    "service": {
+      "availability": "DETERMINISTIC",
+      "contract": "service-assessment.v2",
+      "source": "Local deterministic fallback: no provider was enabled."
+    },
+    "persisted_run_unchanged": true,
+    "trace_unchanged": true
+  },
+  "keyboard": {
+    "start_visible": true,
+    "start_outline": "solid",
+    "comparison_visible": true,
+    "market_visible": true,
+    "market_focus_restored": true,
+    "service_visible": true,
+    "service_focus_restored": true,
+    "activation": "Tab and Enter"
+  },
+  "desktop": {
+    "viewport": {
+      "width": 1280,
+      "height": 720
+    },
+    "documentWidth": 1280,
+    "bodyWidth": 1280,
+    "horizontalOverflow": false
+  },
+  "mobile": {
+    "viewport": {
+      "width": 360,
+      "height": 800
+    },
+    "documentWidth": 360,
+    "bodyWidth": 360,
+    "horizontalOverflow": false,
+    "capture_target": "market and service assessment panels",
+    "scroll_y": 1990
+  },
+  "uncaught_page_errors": []
+}
