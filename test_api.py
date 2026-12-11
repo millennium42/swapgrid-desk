@@ -901,6 +901,37 @@ class ApiContractTest(unittest.TestCase):
                 "SELECT COUNT(*) FROM candidate_sets WHERE run_id = ?", (run_id,),
             ).fetchone()[0], 0)
 
+    def test_solver_budget_failure_is_visible_and_leaves_no_partial_plan(self) -> None:
+        run_id = self.create_run()
+        failure = PlanningError("TIME_LIMIT", 1234)
+        with patch("api.plan_mpc_candidate_set", side_effect=failure):
+            response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+
+        self.assertEqual(response.status_code, 503, response.text)
+        body = response.json()
+        self.assertEqual(body["code"], "solver_budget_exceeded")
+        self.assertTrue(body["retryable"])
+        self.assertEqual(body["details"]["solver"], {
+            "status": "TIME_LIMIT",
+            "elapsed_ms": 1234,
+            "time_limit_ms": 2000,
+        })
+        self.assertNotIn("solver", body["message"])
+
+        snapshot = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(snapshot["ledger"], [])
+        trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+        failed = [item for item in trace["items"] if item["type"] == "planner.unavailable"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["details"]["code"], "solver_budget_exceeded")
+        self.assertEqual(failed[0]["details"]["solver"], body["details"]["solver"])
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            for table in ("candidate_sets", "candidates", "decision_quotes"):
+                self.assertEqual(connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE run_id = ?", (run_id,),
+                ).fetchone()[0], 0, table)
+
     def test_s05_site_export_limit_event_invalidates_and_replans_before_ledger(self) -> None:
         run_id = self.create_run()
         forecast = self.client.post(f"/v1/runs/{run_id}/events", json={
@@ -1524,7 +1555,7 @@ class ApiContractTest(unittest.TestCase):
             )
 
     def test_policy_benchmark_falls_back_to_validated_hold_when_mpc_fails(self) -> None:
-        with patch("api.plan_mpc", side_effect=PlanningError("synthetic solver failure")):
+        with patch("api.plan_mpc", side_effect=PlanningError("SOLVER_ERROR", 0)):
             response = self.client.post("/v1/benchmarks/policy-comparison", json={})
 
         self.assertEqual(response.status_code, 200, response.text)

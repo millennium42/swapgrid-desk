@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from numbers import Real
+from time import perf_counter
 
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import coo_matrix
@@ -18,6 +19,9 @@ STEP_HOURS = 0.25
 HORIZON_STEPS = 32
 MAX_PACKS = 24
 _TOL = 1e-7
+SOLVER_TIME_LIMIT_SECONDS = 2.0
+SOLVER_TIME_LIMIT_MS = int(SOLVER_TIME_LIMIT_SECONDS * 1000)
+_SOLVER_VERIFIED_MESSAGE = "HiGHS optimal status verified."
 
 
 class InvalidPlan(ValueError):
@@ -30,6 +34,17 @@ class StalePlan(ValueError):
 
 class PlanningError(RuntimeError):
     """The MILP solver did not produce a validated optimum."""
+
+    def __init__(self, solver_status: str, elapsed_ms: int) -> None:
+        self.solver_status = solver_status
+        self.elapsed_ms = max(0, int(elapsed_ms))
+        self.time_limit_ms = SOLVER_TIME_LIMIT_MS
+        self.code = (
+            "solver_budget_exceeded"
+            if solver_status == "TIME_LIMIT"
+            else "planner_unavailable"
+        )
+        super().__init__("The MILP solver did not return a validated optimal solution.")
 
 
 @dataclass(frozen=True)
@@ -122,7 +137,17 @@ class MPCPlan:
     solver: str
     scipy_version: str
     highs_version: str
+    solver_status: str
+    solver_solve_elapsed_ms: tuple[int, ...]
+    solver_time_limit_ms: int
     solver_message: str
+
+
+@dataclass(frozen=True)
+class _SolverRun:
+    result: object
+    status: str
+    elapsed_ms: int
 
 
 @dataclass(frozen=True)
@@ -369,7 +394,7 @@ def _build_model(
                   charge, discharge, energy, slack)
 
 
-def _run(model: _Model, objective: list[float], slack_limit: float | None = None):
+def _run(model: _Model, objective: list[float], slack_limit: float | None = None) -> _SolverRun:
     rows = list(model.rows)
     lower = list(model.row_lower)
     upper = list(model.row_upper)
@@ -387,16 +412,45 @@ def _run(model: _Model, objective: list[float], slack_limit: float | None = None
             values.append(value)
     matrix = coo_matrix((values, (row_indices, column_indices)),
                         shape=(len(rows), len(model.lower))).tocsc()
-    result = milp(
-        objective,
-        integrality=model.integrality,
-        bounds=Bounds(model.lower, model.upper),
-        constraints=LinearConstraint(matrix, lower, upper),
-        options={"disp": False},
-    )
-    if not result.success or result.x is None or "HiGHS Status" not in result.message:
-        raise PlanningError(f"SciPy MILP did not return an optimal HiGHS result: {result.message}")
-    return result
+    started = perf_counter()
+    try:
+        result = milp(
+            objective,
+            integrality=model.integrality,
+            bounds=Bounds(model.lower, model.upper),
+            constraints=LinearConstraint(matrix, lower, upper),
+            options={"disp": False, "time_limit": SOLVER_TIME_LIMIT_SECONDS},
+        )
+    except Exception:
+        elapsed_seconds = perf_counter() - started
+        elapsed_ms = round(elapsed_seconds * 1000)
+        status = "TIME_LIMIT" if elapsed_seconds > SOLVER_TIME_LIMIT_SECONDS else "SOLVER_ERROR"
+        raise PlanningError(status, elapsed_ms) from None
+    elapsed_seconds = perf_counter() - started
+    elapsed_ms = round(elapsed_seconds * 1000)
+    if elapsed_seconds > SOLVER_TIME_LIMIT_SECONDS:
+        raise PlanningError("TIME_LIMIT", elapsed_ms)
+    status_by_code = {
+        0: "OPTIMAL",
+        1: "TIME_LIMIT",
+        2: "INFEASIBLE",
+        3: "UNBOUNDED",
+        4: "SOLVER_ERROR",
+    }
+    status = status_by_code.get(getattr(result, "status", None), "NON_OPTIMAL")
+    solution = getattr(result, "x", None)
+    try:
+        complete_solution = solution is not None and len(solution) == len(model.lower)
+    except TypeError:
+        complete_solution = False
+    if status == "OPTIMAL":
+        if not complete_solution:
+            status = "INCOMPLETE"
+        elif getattr(result, "success", False) is not True:
+            status = "NON_OPTIMAL"
+    if status != "OPTIMAL":
+        raise PlanningError(status, elapsed_ms)
+    return _SolverRun(result, status, elapsed_ms)
 
 
 def _versions() -> tuple[str, str]:
@@ -560,15 +614,19 @@ def plan_mpc(data: MPCInput, objective_criterion: str = "ADJUSTED_MARGIN") -> MP
         raise ValueError("objective_criterion must be a supported deterministic MPC profile")
     baseline = _reservation_capacity(data)
     model = _build_model(data, baseline, objective_criterion)
+    solve_elapsed_ms: list[int] = []
     if model.slack:
         reserve_objective = [0.0] * len(model.objective)
         for index in model.slack.values():
             reserve_objective[index] = 1.0
-        reserve_result = _run(model, reserve_objective)
-        slack_limit = max(0.0, float(reserve_result.fun)) + _TOL
-        result = _run(model, model.objective, slack_limit)
+        reserve_solve = _run(model, reserve_objective)
+        solve_elapsed_ms.append(reserve_solve.elapsed_ms)
+        slack_limit = max(0.0, float(reserve_solve.result.fun)) + _TOL
+        final_solve = _run(model, model.objective, slack_limit)
     else:
-        result = _run(model, model.objective)
+        final_solve = _run(model, model.objective)
+    solve_elapsed_ms.append(final_solve.elapsed_ms)
+    result = final_solve.result
     actions, reserves, horizon_economics = _validate_candidate(
         data, model, result.x.tolist(), baseline, result, objective_criterion
     )
@@ -581,7 +639,9 @@ def plan_mpc(data: MPCInput, objective_criterion: str = "ADJUSTED_MARGIN") -> MP
         reserves,
         all(next(pack for pack in data.packs if pack.id == item.pack_id).energy_kwh
             >= item.min_energy_kwh for item in data.reservations),
-        "scipy.optimize.milp / HiGHS", scipy_version, highs_version, result.message,
+        "scipy.optimize.milp / HiGHS", scipy_version, highs_version,
+        final_solve.status, tuple(solve_elapsed_ms), SOLVER_TIME_LIMIT_MS,
+        _SOLVER_VERIFIED_MESSAGE,
     )
 
 
@@ -614,17 +674,8 @@ def plan_mpc_candidate_set(data: MPCInput) -> MPCPlanSet:
             "Maximize synthetic energy margin after fixing the lowest achievable firm-reservation shortfall.",
         ),
     )
-    for index, (criterion_id, label, rationale) in enumerate(profiles):
-        try:
-            plan = plan_mpc(data, criterion_id)
-        except PlanningError:
-            if index == 0:
-                raise
-            omissions.append(CandidateOmission(
-                criterion_id, "OBJECTIVE_UNAVAILABLE",
-                "The independent MILP solve did not produce an optimal validated plan for this criterion.",
-            ))
-            continue
+    for criterion_id, label, rationale in profiles:
+        plan = plan_mpc(data, criterion_id)
         if any(_same_first_action(candidate.plan.action, plan.action) for candidate in candidates):
             omissions.append(CandidateOmission(
                 criterion_id, "DUPLICATE_FIRST_ACTION",
@@ -699,9 +750,13 @@ def validate_plan(data: MPCInput, plan: MPCPlan) -> None:
            for name in Economics.__dataclass_fields__):
         raise InvalidPlan("first-action economics do not match the independent calculation")
     if (plan.solver != "scipy.optimize.milp / HiGHS"
-            or not isinstance(plan.solver_message, str)
+            or plan.solver_status != "OPTIMAL"
+            or plan.solver_time_limit_ms != SOLVER_TIME_LIMIT_MS
+            or not isinstance(plan.solver_solve_elapsed_ms, tuple)
+            or any(type(value) is not int or value < 0
+                   for value in plan.solver_solve_elapsed_ms)
+            or plan.solver_message != _SOLVER_VERIFIED_MESSAGE
             or not isinstance(plan.scipy_version, str)
             or not isinstance(plan.highs_version, str)
-            or "HiGHS Status" not in plan.solver_message
             or not plan.scipy_version or not plan.highs_version):
         raise InvalidPlan("solver provenance is missing or does not identify HiGHS")

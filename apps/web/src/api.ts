@@ -3,7 +3,14 @@ import type { DecisionAgentResponse, EvaluationRound, MpcCandidateSet, PolicyBen
 const apiBase = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const apiLocation = apiBase || (typeof window === 'undefined' ? 'the current origin' : window.location.origin)
 
-type ErrorBody = { code?: string; message?: string; retryable?: boolean; correlation_id?: string }
+type SolverFailureDetails = { status: string; elapsed_ms: number; time_limit_ms: number }
+type ErrorBody = {
+  code?: string
+  message?: string
+  retryable?: boolean
+  correlation_id?: string
+  details?: { solver?: SolverFailureDetails }
+}
 
 export type CommandState = {
   command_id: string
@@ -35,14 +42,23 @@ export class ApiFailure extends Error {
   readonly code: string
   readonly correlation_id?: string
   readonly retryable: boolean
+  readonly solver?: SolverFailureDetails
 
-  constructor(status: number, code: string, message: string, correlation_id?: string, retryable = false) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    correlation_id?: string,
+    retryable = false,
+    solver?: SolverFailureDetails,
+  ) {
     super(message)
     this.name = 'ApiFailure'
     this.status = status
     this.code = code
     this.correlation_id = correlation_id
     this.retryable = retryable
+    this.solver = solver
   }
 }
 
@@ -66,7 +82,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (!response.ok) {
     const error = body && typeof body === 'object' ? body as ErrorBody : {}
-    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id, error.retryable)
+    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id, error.retryable, error.details?.solver)
   }
   return body as T
 }
@@ -90,7 +106,7 @@ async function requestText(path: string, accept: string, expectedMediaType: stri
     } catch {
       // Keep the standard request-failure message when the API has no JSON error body.
     }
-    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id, error.retryable)
+    throw new ApiFailure(response.status, error.code ?? 'request_failed', error.message ?? `Request failed (${response.status}).`, error.correlation_id, error.retryable, error.details?.solver)
   }
 
   const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()

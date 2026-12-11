@@ -1,11 +1,18 @@
 import unittest
 import math
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import mpc
 
 from mpc import (
     FirmReservation,
     InvalidPlan,
     MPCInput,
+    PlanningError,
+    SOLVER_TIME_LIMIT_MS,
+    SOLVER_TIME_LIMIT_SECONDS,
     StalePlan,
     plan_mpc_candidate_set,
     plan_mpc,
@@ -99,7 +106,10 @@ class MPCTest(unittest.TestCase):
         self.assertEqual(plan.hold_reserves_feasible, True)
         self.assertGreater(plan.horizon_economics.net_margin_brl, 0.0)  # HOLD margin is R$0.
         self.assertEqual(plan.solver, "scipy.optimize.milp / HiGHS")
-        self.assertIn("HiGHS Status", plan.solver_message)
+        self.assertEqual(plan.solver_message, "HiGHS optimal status verified.")
+        self.assertEqual(plan.solver_status, "OPTIMAL")
+        self.assertEqual(plan.solver_time_limit_ms, SOLVER_TIME_LIMIT_MS)
+        self.assertTrue(plan.solver_solve_elapsed_ms)
         self.assertRegex(plan.scipy_version, r"^\d+\.\d+")
         self.assertRegex(plan.highs_version, r"^\d+\.\d+\.\d+$")
         low_sell = replace(
@@ -109,6 +119,85 @@ class MPCTest(unittest.TestCase):
         self.assertAlmostEqual(rejected.horizon_economics.net_margin_brl, 0.0)
         self.assertEqual(rejected.action.import_kw, 0.0)
         self.assertEqual(rejected.action.export_kw, 0.0)
+
+    def test_milp_uses_two_second_limit_and_records_elapsed_time(self) -> None:
+        options_seen = {}
+        original_milp = mpc.milp
+
+        def capture_options(*args, **kwargs):
+            options_seen.update(kwargs.get("options", {}))
+            return original_milp(*args, **kwargs)
+
+        with patch("mpc.milp", side_effect=capture_options):
+            plan = plan_mpc(round_trip_input())
+
+        self.assertEqual(options_seen, {
+            "disp": False,
+            "time_limit": SOLVER_TIME_LIMIT_SECONDS,
+        })
+        self.assertEqual(plan.solver_status, "OPTIMAL")
+        self.assertEqual(plan.solver_time_limit_ms, 2000)
+        self.assertEqual(len(plan.solver_solve_elapsed_ms), 1)
+        self.assertGreaterEqual(plan.solver_solve_elapsed_ms[0], 0)
+
+    def test_nonoptimal_result_with_filled_x_is_rejected_without_solver_text(self) -> None:
+        result = SimpleNamespace(
+            success=False,
+            status=1,
+            x=[0.0],
+            fun=0.0,
+            message="TIMEOUT private solver diagnostic",
+        )
+        with patch("mpc.milp", return_value=result) as solve:
+            with self.assertRaises(PlanningError) as raised:
+                plan_mpc(round_trip_input())
+
+        self.assertEqual(solve.call_args.kwargs["options"]["time_limit"], 2.0)
+        self.assertEqual(raised.exception.code, "solver_budget_exceeded")
+        self.assertEqual(raised.exception.solver_status, "TIME_LIMIT")
+        self.assertEqual(raised.exception.time_limit_ms, 2000)
+        self.assertGreaterEqual(raised.exception.elapsed_ms, 0)
+        self.assertNotIn("private solver diagnostic", str(raised.exception))
+
+    def test_non_success_status_zero_is_not_reported_as_optimal(self) -> None:
+        def non_success_result(*args, **kwargs):
+            variable_count = len(kwargs["bounds"].lb)
+            return SimpleNamespace(
+                success=False,
+                status=0,
+                x=[0.0] * variable_count,
+                fun=0.0,
+                message="PRIVATE_SOLVER_DIAGNOSTIC",
+            )
+
+        with patch("mpc.milp", side_effect=non_success_result):
+            with self.assertRaises(PlanningError) as raised:
+                plan_mpc(round_trip_input())
+
+        self.assertEqual(raised.exception.solver_status, "NON_OPTIMAL")
+        self.assertEqual(raised.exception.code, "planner_unavailable")
+
+    def test_wall_clock_overrun_rejects_even_an_optimal_result(self) -> None:
+        def optimal_result(*args, **kwargs):
+            variable_count = len(kwargs["bounds"].lb)
+            return SimpleNamespace(
+                success=True,
+                status=0,
+                x=[0.0] * variable_count,
+                fun=0.0,
+                message="PRIVATE_SOLVER_DIAGNOSTIC",
+            )
+
+        with (
+            patch("mpc.milp", side_effect=optimal_result),
+            patch("mpc.perf_counter", side_effect=[10.0, 12.001]),
+        ):
+            with self.assertRaises(PlanningError) as raised:
+                plan_mpc(round_trip_input())
+
+        self.assertEqual(raised.exception.solver_status, "TIME_LIMIT")
+        self.assertEqual(raised.exception.code, "solver_budget_exceeded")
+        self.assertEqual(raised.exception.elapsed_ms, 2001)
 
     def test_variant_profile_covers_s01_profitable_buy_and_s02_hold(self) -> None:
         profile = APPENDIX_A_MPC_PROFILE

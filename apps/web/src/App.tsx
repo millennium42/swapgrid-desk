@@ -70,6 +70,9 @@ function formatScenarioTime(date: Date, timeZone: string) {
 
 function friendlyError(error: ApiFailure) {
   if (error.code === 'api_unreachable') return 'The local API is not reachable. Start it on 127.0.0.1:8000 and try again.'
+  if (error.solver) {
+    return `The MPC planner is unavailable (${error.solver.status}; ${error.solver.elapsed_ms} ms measured against a configured ${error.solver.time_limit_ms} ms per-solve limit). This attempt stored no candidate or quote; the existing validated controls remain available, or retry planning.`
+  }
   if (error.code === 'command_pending' || error.code === 'command_interrupted') return 'The command may still be running. Its idempotency key is retained; use Retry or recover to check the same receipt.'
   if (error.code === 'version_conflict') return 'This run changed after the displayed snapshot. The latest state was loaded; review it before continuing.'
   if (error.code === 'stale_candidate') return 'This MPC candidate is stale for the current snapshot. The latest state was loaded; replan before committing.'
@@ -105,6 +108,10 @@ function traceSummary(item: TraceEvent) {
   }
   if (item.type === 'telemetry.expired') {
     return 'Synthetic operator event marked telemetry expired; export fallback is 0 kW (reason: telemetry_expired).'
+  }
+  if (item.type === 'planner.unavailable') {
+    const solver = (details.solver ?? {}) as Record<string, unknown>
+    return `MPC planner unavailable - ${String(solver.status ?? 'unknown')} - ${String(solver.elapsed_ms ?? 'unknown')} ms measured - ${String(solver.time_limit_ms ?? 'unknown')} ms per-solve limit.`
   }
   if (item.type === 'pack.availability_changed') {
     const payload = (details.payload ?? {}) as Record<string, unknown>
@@ -558,17 +565,13 @@ function App() {
     } catch (error) {
       const apiError = error instanceof ApiFailure ? error : new ApiFailure(0, 'unknown', 'Could not plan this run.')
       keepCandidate(null)
+      keepDecision(null)
       if (apiError.status === 409) {
         try {
           await syncRun(currentRun.run_id)
         } catch {
           // Keep the planning conflict visible if the follow-up refresh also fails.
         }
-      }
-      try {
-        await quoteCandidate(currentRun.run_id, currentRun.snapshot_version)
-      } catch {
-        keepDecision(null)
       }
       setFailure(apiError)
     } finally {
@@ -1026,7 +1029,7 @@ function App() {
         </section>}
 
         {failure && <section className={`notice ${failure.code === 'version_conflict' || failure.code === 'stale_candidate' ? 'notice-conflict' : 'notice-error'}`} role="alert">
-          <div><strong>{failure.code === 'stale_candidate' ? 'MPC preview is stale' : failure.code === 'version_conflict' ? 'Run version conflict' : failure.code === 'already_committed' ? 'Replay complete' : 'Action needs attention'}</strong>
+          <div><strong>{failure.code === 'solver_budget_exceeded' ? 'Solver budget reached' : failure.code === 'stale_candidate' ? 'MPC preview is stale' : failure.code === 'version_conflict' ? 'Run version conflict' : failure.code === 'already_committed' ? 'Replay complete' : 'Action needs attention'}</strong>
             <p>{friendlyError(failure)}{failure.correlation_id && <span className="correlation"> Request {failure.correlation_id}</span>}</p>
           </div>
           {failure.code === 'stale_candidate' && run && !runComplete ?

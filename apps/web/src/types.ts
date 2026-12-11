@@ -118,6 +118,9 @@ export interface MpcCandidate {
     solver: string
     scipy_version: string
     highs_version: string
+    solver_status: 'OPTIMAL'
+    solver_solve_elapsed_ms: number[]
+    solver_time_limit_ms: number
     solver_message: string
   }
 }

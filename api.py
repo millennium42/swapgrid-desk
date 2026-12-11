@@ -43,6 +43,7 @@ from mpc import (
     PackPower,
     PlanningError,
     ReserveStatus,
+    SOLVER_TIME_LIMIT_MS,
     StalePlan,
     StepAction,
     _same_first_action,
@@ -155,11 +156,13 @@ def _validated_loopback_trusted_peers(
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, message: str, retryable: bool = False) -> None:
+    def __init__(self, status: int, code: str, message: str, retryable: bool = False,
+                 details: dict[str, object] | None = None) -> None:
         self.status = status
         self.code = code
         self.message = message
         self.retryable = retryable
+        self.details = details
 
 
 class CommandLeaseLost(Exception):
@@ -2219,7 +2222,10 @@ def _candidate_from_json(value: object) -> MPCPlan:
             solver=value["solver"],
             scipy_version=value["scipy_version"],
             highs_version=value["highs_version"],
-            solver_message=value["solver_message"],
+            solver_status=value.get("solver_status", "OPTIMAL"),
+            solver_solve_elapsed_ms=tuple(value.get("solver_solve_elapsed_ms", ())),
+            solver_time_limit_ms=value.get("solver_time_limit_ms", SOLVER_TIME_LIMIT_MS),
+            solver_message="HiGHS optimal status verified.",
         )
     except (KeyError, TypeError, ValueError) as error:
         raise InvalidPlan("stored candidate is malformed") from error
@@ -4474,15 +4480,19 @@ def _complete_command(connection: sqlite3.Connection, command_id: str,
 
 
 def _error_response(request: Request, status: int, code: str, message: str,
-                    retryable: bool = False) -> JSONResponse:
+                    retryable: bool = False,
+                    details: dict[str, object] | None = None) -> JSONResponse:
+    payload: dict[str, object] = {
+        "code": code,
+        "message": message,
+        "retryable": retryable,
+        "correlation_id": getattr(request.state, "correlation_id", str(uuid.uuid4())),
+    }
+    if details is not None:
+        payload["details"] = details
     return JSONResponse(
         status_code=status,
-        content={
-            "code": code,
-            "message": message,
-            "retryable": retryable,
-            "correlation_id": getattr(request.state, "correlation_id", str(uuid.uuid4())),
-        },
+        content=payload,
     )
 
 
@@ -4707,7 +4717,10 @@ def create_app(db_path: Path | None = None,
 
     @app.exception_handler(ApiError)
     async def api_error_handler(request: Request, error: ApiError):
-        return _error_response(request, error.status, error.code, error.message, error.retryable)
+        return _error_response(
+            request, error.status, error.code, error.message, error.retryable,
+            error.details,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(request: Request, _: RequestValidationError):
@@ -5638,7 +5651,25 @@ def create_app(db_path: Path | None = None,
                 simulation, version, APPENDIX_A_MPC_PROFILE, cursor, state,
             )
             plan_set = plan_mpc_candidate_set(data)
-        except (PlanningError, InvalidPlan):
+        except PlanningError as error:
+            solver_details = {
+                "status": error.solver_status,
+                "elapsed_ms": error.elapsed_ms,
+                "time_limit_ms": error.time_limit_ms,
+            }
+            with store.transaction() as connection:
+                current = _row_or_404(connection, run_key)
+                if current["snapshot_version"] == version:
+                    _trace(connection, run_key, "planner.unavailable", version, {
+                        "code": error.code,
+                        "solver": solver_details,
+                    })
+            raise ApiError(
+                503, error.code,
+                "The deterministic MPC planner did not produce a validated optimum.",
+                True, {"solver": solver_details},
+            ) from None
+        except InvalidPlan:
             raise ApiError(503, "planner_unavailable", "The deterministic MPC planner could not produce a validated plan.", True) from None
         except ValueError as error:
             raise ApiError(409, "mpc_input_invalid", str(error)) from None

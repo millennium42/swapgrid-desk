@@ -1,0 +1,118 @@
+{
+  "schema": "swapgrid.advance34.s10.solver-budget.evidence.v1",
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "base_commit": "f2b7e82096708630a662dd085b592ffdc59167c5",
+  "synthetic": true,
+  "transport": "Loopback UI and API with temporary SQLite; providers disabled; browser requests restricted to loopback.",
+  "run_id": "192dbbc2-7943-4aaa-b631-58a81461b1db",
+  "solver_injection": {
+    "test_process_only": true,
+    "time_limit": 2,
+    "status": 1,
+    "x_populated": true,
+    "private_message": "PRIVATE_SOLVER_DIAGNOSTIC"
+  },
+  "api_failure": {
+    "code": "solver_budget_exceeded",
+    "message": "The deterministic MPC planner did not produce a validated optimum.",
+    "retryable": true,
+    "correlation_id": "b3509825-9375-4eae-a23d-22beec2b288c",
+    "details": {
+      "solver": {
+        "status": "TIME_LIMIT",
+        "elapsed_ms": 1,
+        "time_limit_ms": 2000
+      }
+    }
+  },
+  "state_after_failure": {
+    "counts": {
+      "candidate_sets": 0,
+      "candidates": 0,
+      "decision_quotes": 0
+    },
+    "ledger_rows": 0
+  },
+  "trace_failure": {
+    "at": "2026-12-11T06:43:10.934974+00:00",
+    "details": {
+      "code": "solver_budget_exceeded",
+      "solver": {
+        "elapsed_ms": 1,
+        "status": "TIME_LIMIT",
+        "time_limit_ms": 2000
+      }
+    },
+    "seq": 2,
+    "snapshot_version": 0,
+    "type": "planner.unavailable"
+  },
+  "keyboard_focus": {
+    "visible": true,
+    "outlineStyle": "solid",
+    "outlineWidth": "3px",
+    "outlineColor": "rgb(242, 196, 119)"
+  },
+  "viewports": {
+    "desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentClientWidth": 1280,
+      "documentScrollWidth": 1280,
+      "bodyClientWidth": 1280,
+      "bodyScrollWidth": 1280,
+      "horizontalOverflow": false
+    },
+    "mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    }
+  },
+  "screenshots": [
+    {
+      "file": "solver-timeout-desktop-1280x720.png",
+      "sha256": "a944d7728a1f6aed729532d614000c93003f7b7aaefe0bd5260dd96ffb3bc9c8"
+    },
+    {
+      "file": "solver-timeout-mobile-360x800.png",
+      "sha256": "ea1533e3a5ad6aaed31806ba55e2a5e650e77c3712d07f5f2aefae2851d2f466"
+    }
+  ],
+  "browser_page_errors": [],
+  "browser_console_errors": [],
+  "expected_api_failure_console_messages": [
+    "Failed to load resource: the server responded with a status of 503 (Service Unavailable)"
+  ],
+  "observed_request_origins": [
+    "http://127.0.0.1:62582",
+    "http://127.0.0.1:62581"
+  ],
+  "provider_opt_in": false,
+  "provider_calls": 0,
+  "temporary_services": {
+    "api": {
+      "pid": 19980,
+      "exit_code": null,
+      "signal": "SIGTERM",
+      "port": 62581,
+      "port_closed": true
+    },
+    "web": {
+      "pid": 20960,
+      "exit_code": null,
+      "signal": "SIGTERM",
+      "port": 62582,
+      "port_closed": true
+    }
+  }
+}
