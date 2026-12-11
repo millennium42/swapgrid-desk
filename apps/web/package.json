@@ -19,6 +19,7 @@
     "test:e2e:advance26": "node e2e/advance26-recorded-replay.mjs",
     "test:e2e:advance27": "node e2e/advance27-provider-continuity.mjs",
     "test:e2e:advance28": "node e2e/advance27-provider-continuity.mjs",
+    "test:e2e:advance30": "node e2e/advance30-s08-negative-tariffs.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

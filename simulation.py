@@ -128,9 +128,8 @@ class Simulation:
                   site_import_kw, buy_price_brl_per_kwh)
         if not all(math.isfinite(value) for value in values):
             raise ValueError("simulation values must be finite")
-        if step_hours <= 0 or min(site_export_kw, sell_price_brl_per_kwh,
-                                  export_fee_brl_per_kwh, wear_brl_per_dc_kwh,
-                                  site_import_kw, buy_price_brl_per_kwh) < 0:
+        if step_hours <= 0 or min(site_export_kw, export_fee_brl_per_kwh,
+                                  wear_brl_per_dc_kwh, site_import_kw) < 0:
             raise ValueError("step must be positive and limits/costs non-negative")
 
         self.packs = {pack.id: pack for pack in packs}
@@ -218,6 +217,17 @@ class Simulation:
                                   and p.max_energy_kwh >= reservation.min_energy_kwh))), None)
             if pack is not None:
                 updated[-1] = replace(reservation, pack_id=pack.id)
+        self.reservations = updated
+        self.version += 1
+
+    def withdraw_reservation(self, reservation_id: str) -> None:
+        """Remove an active reservation from the planned state without changing swap history."""
+        self._ensure_open()
+        if not isinstance(reservation_id, str) or not reservation_id:
+            raise ValueError("reservation ID must be a non-empty string")
+        updated = [item for item in self.reservations if item.id != reservation_id]
+        if len(updated) == len(self.reservations):
+            raise ValueError("reservation is not active")
         self.reservations = updated
         self.version += 1
 

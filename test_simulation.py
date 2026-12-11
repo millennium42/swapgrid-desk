@@ -198,6 +198,36 @@ class AppendixATest(unittest.TestCase):
         _, _, low_price_total = round_trip(0.50)
         self.assertAlmostEqual(low_price_total, -0.053)
 
+    def test_zero_and_negative_tariffs_keep_signed_energy_accounting(self) -> None:
+        charging = Simulation(
+            packs=(Pack("P", "X", 0.0, 0.0, 3.24,
+                        max_charge_kw=4.0, eta_charge=0.90,
+                        max_energy_kwh=0.90),),
+            reservations=(),
+            site_import_kw=4.0,
+            site_export_kw=0.0,
+            buy_price_brl_per_kwh=-0.50,
+            sell_price_brl_per_kwh=-0.25,
+        )
+        imported = charging.preview(charge=True)
+        self.assertEqual(imported.import_kwh, 1.0)
+        self.assertEqual(imported.export_kwh, 0)
+        self.assertAlmostEqual(imported.margin_brl, 0.446)
+
+        selling = Simulation(
+            packs=(Pack("P", "X", 0.90, 0.0, 3.24,
+                        max_charge_kw=4.0, eta_charge=0.90,
+                        max_energy_kwh=0.90),),
+            reservations=(),
+            site_export_kw=3.24,
+            sell_price_brl_per_kwh=-0.50,
+            buy_price_brl_per_kwh=0.0,
+        )
+        exported = selling.preview()
+        self.assertEqual(exported.import_kwh, 0)
+        self.assertAlmostEqual(exported.export_kwh, 0.81)
+        self.assertAlmostEqual(exported.margin_brl, -0.459)
+
 
 if __name__ == "__main__":
     unittest.main()

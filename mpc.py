@@ -180,13 +180,14 @@ def _validate_input(data: MPCInput) -> None:
         data.known_sell_prices_brl_per_kwh
     ) != HORIZON_STEPS:
         raise ValueError("known tariff vectors must have exactly 32 intervals")
-    scalars = (data.site_import_kw, data.site_export_kw, data.export_fee_brl_per_kwh,
-               data.wear_brl_per_dc_kwh, *data.known_buy_prices_brl_per_kwh,
+    limits_and_costs = (data.site_import_kw, data.site_export_kw,
+                        data.export_fee_brl_per_kwh, data.wear_brl_per_dc_kwh)
+    tariffs = (*data.known_buy_prices_brl_per_kwh,
                *data.known_sell_prices_brl_per_kwh)
-    if not all(_finite(value) for value in scalars):
+    if not all(_finite(value) for value in (*limits_and_costs, *tariffs)):
         raise ValueError("limits, costs, and known tariffs must be finite numbers")
-    if min(scalars) < 0:
-        raise ValueError("limits, costs, and known tariffs must be non-negative")
+    if min(limits_and_costs) < 0:
+        raise ValueError("limits, fees, and wear costs must be non-negative")
 
     for pack in data.packs:
         values = (pack.energy_kwh, pack.min_residual_kwh, pack.max_export_kw,

@@ -207,6 +207,10 @@ export interface RunSnapshot {
   replay_intervals: number
   virtual_time: string | null
   tariff_profile_version?: string
+  tariff_overrides?: Record<string, {
+    buy_price_brl_per_kwh: number
+    sell_price_brl_per_kwh: number
+  }>
   step_hours: number
   packs: Pack[]
   reservations: Reservation[]

@@ -1,0 +1,89 @@
+{
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "transport": "local loopback API and Vite; temporary SQLite; no provider call",
+  "api_port": 52218,
+  "web_port": 52219,
+  "scenario": {
+    "prior_ledger_rows_preserved": true,
+    "trace_prefix_preserved": true,
+    "buy_tariff_brl_per_kwh": -0.5,
+    "sell_tariff_brl_per_kwh": -0.25,
+    "projected_zero_tariff_remains_uncommitted": {
+      "buy_price_brl_per_kwh": 0,
+      "sell_price_brl_per_kwh": 0
+    },
+    "withdrawn_reservation": "swap-a",
+    "old_decision_fallback": "STALE_PLAN",
+    "site_import_export_simultaneous": false,
+    "pack_charge_discharge_simultaneous": false
+  },
+  "keyboard": {
+    "forecast_button": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px"
+    },
+    "withdraw_button_mobile": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px"
+    },
+    "advance_step_mobile": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px"
+    }
+  },
+  "viewports": {
+    "negative_price_desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentClientWidth": 1280,
+      "documentScrollWidth": 1280,
+      "bodyClientWidth": 1280,
+      "bodyScrollWidth": 1280,
+      "horizontalOverflow": false
+    },
+    "forecast_mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    },
+    "result_desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentClientWidth": 1280,
+      "documentScrollWidth": 1280,
+      "bodyClientWidth": 1280,
+      "bodyScrollWidth": 1280,
+      "horizontalOverflow": false
+    },
+    "result_mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    }
+  },
+  "uncaught_page_errors": [],
+  "observed_request_origins": [
+    "http://127.0.0.1:52219",
+    "http://127.0.0.1:52218"
+  ]
+}

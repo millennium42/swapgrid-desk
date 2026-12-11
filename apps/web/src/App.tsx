@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
   addExampleReservation,
   advanceStep,
   ApiFailure,
   completeExampleSwap,
+  correctTariffForecast,
   createIdempotencyKey,
   createRun,
   getReport,
@@ -22,6 +23,7 @@ import {
   requestEvaluationRound,
   setPackAvailability,
   submitRunCommand,
+  withdrawReservation,
   type CommandRequest,
   type CommandState,
 } from './api'
@@ -35,7 +37,7 @@ import type { DecisionAgentResponse, EvaluationRound, HealthCapacityAssessment, 
 
 const brl = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'BRL' })
 const energy = (value: number) => value.toFixed(2)
-const tariff = (value: number) => `R$${value.toFixed(2)}`
+const tariff = (value: number) => brl.format(value)
 const RUN_STORAGE_KEY = 'swapgrid-run-id'
 const COMMAND_STORAGE_KEY = 'swapgrid-pending-command'
 
@@ -80,6 +82,20 @@ function traceSummary(item: TraceEvent) {
     const payload = (details.payload ?? {}) as Record<string, unknown>
     return `${String(payload.reservation_id)} · family ${String(payload.family)} · due ${String(payload.due_at)} · ${String(payload.min_energy_kwh)} kWh minimum.`
   }
+  if (item.type === 'reservation.withdrawn') {
+    const payload = (details.payload ?? {}) as Record<string, unknown>
+    return `Future reservation ${String(payload.reservation_id)} withdrawn; the earlier event remains in the trace.`
+  }
+  if (item.type === 'forecast.corrected') {
+    const payload = (details.payload ?? {}) as Record<string, unknown>
+    const buys = payload.buy_prices_brl_per_kwh as number[] | undefined
+    const sells = payload.sell_prices_brl_per_kwh as number[] | undefined
+    const firstBuy = buys?.[0]
+    const firstSell = sells?.[0]
+    const start = Number(details.absolute_start_interval ?? 0) + 1
+    const count = Number(details.corrected_interval_count ?? buys?.length ?? 1)
+    return `Synthetic forecast corrected from interval ${start} for ${count} interval${count === 1 ? '' : 's'} · buy ${brl.format(Number(firstBuy))}/kWh · sell ${brl.format(Number(firstSell))}/kWh.`
+  }
   if (item.type === 'pack.availability_changed') {
     const payload = (details.payload ?? {}) as Record<string, unknown>
     return `Pack ${String(payload.pack_id)} marked ${payload.available === false ? 'unavailable' : 'available'}.`
@@ -105,6 +121,15 @@ function canCompleteSwap(reservation: Reservation, packs: Pack[], profile: Tarif
   return Boolean(Number.isInteger(deadlineCursor) && cursor <= deadlineCursor && pack && pack.available && !pack.quarantined && pack.family === reservation.family && pack.energy_kwh >= reservation.min_energy_kwh)
 }
 
+function canWithdrawReservation(reservation: Reservation, profile: TariffProfile | undefined, cursor: number) {
+  if (!profile) return false
+  const start = new Date(profile.start_at)
+  const startMinutes = start.getUTCHours() * 60 + start.getUTCMinutes()
+  const [dueHour, dueMinute] = reservation.due_at.split(':').map(Number)
+  const deadlineCursor = ((dueHour * 60 + dueMinute - startMinutes + 1440) % 1440) / profile.interval_minutes
+  return Number.isInteger(deadlineCursor) && cursor < deadlineCursor
+}
+
 function App() {
   const [scenarios, setScenarios] = useState<Scenario[]>([])
   const [loadingScenarios, setLoadingScenarios] = useState(true)
@@ -115,7 +140,7 @@ function App() {
   const [decisionState, setDecisionState] = useState<{ runId: string; result: DecisionAgentResponse } | null>(null)
   const [decisionStale, setDecisionStale] = useState(false)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | 'round' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'withdrawal' | 'forecast' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | 'round' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
   const [pendingCommand, setPendingCommand] = useState<PendingCommand | null>(readPendingCommandFromSession)
@@ -128,6 +153,9 @@ function App() {
   const [serviceAssessment, setServiceAssessment] = useState<ServiceAssessment | null>(null)
   const [healthCapacityAssessment, setHealthCapacityAssessment] = useState<{ runId: string; result: HealthCapacityAssessment } | null>(null)
   const [evaluationRound, setEvaluationRound] = useState<EvaluationRound | null>(null)
+  const [forecastOffset, setForecastOffset] = useState('0')
+  const [forecastBuyPrice, setForecastBuyPrice] = useState('')
+  const [forecastSellPrice, setForecastSellPrice] = useState('')
   const runIdRef = useRef<string | null>(sessionStorage.getItem(RUN_STORAGE_KEY))
   const runRef = useRef<RunSnapshot | null>(null)
   const candidateRef = useRef<MpcCandidateSet | null>(null)
@@ -313,7 +341,11 @@ function App() {
     const command = pendingCommandRef.current
     if (!command || busy !== null || stepInFlightRef.current) return
     rememberKeyboardFocus()
-    setBusy(command.endpoint === 'step' ? 'step' : command.body.type === 'swap.fulfilled' ? 'swap' : command.body.type === 'pack.availability_changed' ? 'availability' : 'reservation')
+    setBusy(command.endpoint === 'step' ? 'step'
+      : command.body.type === 'swap.fulfilled' ? 'swap'
+        : command.body.type === 'pack.availability_changed' ? 'availability'
+          : command.body.type === 'forecast.corrected' ? 'forecast'
+            : command.body.type === 'reservation.withdrawn' ? 'withdrawal' : 'reservation')
     setFailure(null)
     setNotice('')
     try {
@@ -393,7 +425,27 @@ function App() {
     }
   }
 
-  async function runCommand(kind: 'reservation' | 'availability' | 'swap' | 'step', action: (idempotencyKey: string) => CommandRequest, success: string) {
+  function applyForecastCorrection(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const currentRun = runRef.current
+    const offset = Number(forecastOffset)
+    const buy = Number(forecastBuyPrice)
+    const sell = Number(forecastSellPrice)
+    if (!currentRun || !Number.isInteger(offset) || offset < 0 || offset > 31
+        || !Number.isFinite(buy) || !Number.isFinite(sell)) {
+      setFailure(new ApiFailure(422, 'invalid_forecast', 'Enter a finite buy and sell tariff and an interval offset from 0 to 31.'))
+      return
+    }
+    void runCommand(
+      'forecast',
+      (idempotencyKey) => correctTariffForecast(
+        currentRun.run_id, currentRun.snapshot_version, offset, buy, sell, idempotencyKey,
+      ),
+      'Forecast correction applied to the uncommitted interval; earlier ledger rows remain unchanged.',
+    )
+  }
+
+  async function runCommand(kind: 'reservation' | 'withdrawal' | 'forecast' | 'availability' | 'swap' | 'step', action: (idempotencyKey: string) => CommandRequest, success: string) {
     const currentRun = runRef.current
     if (!currentRun || stepInFlightRef.current || playbackRef.current || pendingCommandRef.current) return
     rememberKeyboardFocus()
@@ -864,8 +916,13 @@ function App() {
   const swappablePack = run?.packs.find((pack) => pack.id === swappableReservation?.pack_id)
   const virtualTime = profile ? new Date(Date.parse(profile.start_at) + cursor * profile.interval_minutes * 60_000) : null
   const localTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time'
-  const cursorBuy = profile && cursor < profile.replay_intervals ? profile.buy_prices_brl_per_kwh[cursor] : undefined
-  const cursorSell = profile && cursor < profile.replay_intervals ? profile.sell_prices_brl_per_kwh[cursor] : undefined
+  const currentTariffOverride = run?.tariff_overrides?.[String(cursor)]
+  const cursorBuy = profile && cursor < profile.replay_intervals
+    ? currentTariffOverride?.buy_price_brl_per_kwh ?? profile.buy_prices_brl_per_kwh[cursor]
+    : undefined
+  const cursorSell = profile && cursor < profile.replay_intervals
+    ? currentTariffOverride?.sell_price_brl_per_kwh ?? profile.sell_prices_brl_per_kwh[cursor]
+    : undefined
 
   return (
     <div className="app-shell">
@@ -951,11 +1008,31 @@ function App() {
               <div><span>SCENARIO TIME · UTC</span><time dateTime={virtualTime.toISOString()}>{formatScenarioTime(virtualTime, 'UTC')} UTC</time></div>
               <div><span>LOCAL TIME · {localTimeZone}</span><time dateTime={virtualTime.toISOString()}>{formatScenarioTime(virtualTime, localTimeZone)}</time></div>
             </div>
-            <div className="cursor-tariffs" aria-label="Tariff for the current interval">
-              <div><span>BUY TARIFF</span><strong>{cursorBuy === undefined ? 'Complete' : tariff(cursorBuy)}<small>{cursorBuy === undefined ? '' : ' / kWh'}</small></strong></div>
-              <div><span>SELL TARIFF</span><strong>{cursorSell === undefined ? 'Complete' : tariff(cursorSell)}<small>{cursorSell === undefined ? '' : ' / kWh'}</small></strong></div>
+            <div className="cursor-tariffs" aria-label="Tariffs for the current uncommitted interval">
+              <div><span>BUY TARIFF · BRL/kWh</span><strong>{cursorBuy === undefined ? 'Complete' : tariff(cursorBuy)}<small>{cursorBuy === undefined ? '' : ' / kWh'}</small></strong></div>
+              <div><span>SELL TARIFF · BRL/kWh</span><strong>{cursorSell === undefined ? 'Complete' : tariff(cursorSell)}<small>{cursorSell === undefined ? '' : ' / kWh'}</small></strong></div>
               {cursorBuy !== undefined && <p>Prices are synthetic · {profile.version}</p>}
             </div>
+            {!runComplete && <form className="forecast-correction" onSubmit={applyForecastCorrection} aria-label="Correct synthetic tariff forecast">
+              <div>
+                <h3>Correct synthetic forecast</h3>
+                <p>Offset 0 is the next uncommitted interval. Only a committed step enters the energy ledger; zero and negative tariffs are valid.</p>
+              </div>
+              <div className="forecast-correction-fields">
+                <label>Interval offset (0–31)
+                  <input aria-label="Forecast interval offset" type="number" min="0" max="31" step="1" required value={forecastOffset} onChange={(event) => setForecastOffset(event.target.value)} />
+                </label>
+                <label>Buy tariff (BRL/kWh)
+                  <input aria-label="Buy tariff (BRL/kWh)" type="number" step="any" required value={forecastBuyPrice} onChange={(event) => setForecastBuyPrice(event.target.value)} />
+                </label>
+                <label>Sell tariff (BRL/kWh)
+                  <input aria-label="Sell tariff (BRL/kWh)" type="number" step="any" required value={forecastSellPrice} onChange={(event) => setForecastSellPrice(event.target.value)} />
+                </label>
+              </div>
+              <button className="button button-secondary" type="submit" disabled={busy !== null || pendingCommand !== null || playback !== 'paused'}>
+                {busy === 'forecast' ? 'Applying correction…' : 'Apply forecast correction'}
+              </button>
+            </form>}
             <fieldset className="dispatch-mode" disabled={busy !== null || playback !== 'paused'}>
               <legend>Dispatch strategy</legend>
               <label className={dispatchMode === 'baseline' ? 'strategy-option strategy-selected' : 'strategy-option'}>
@@ -1007,7 +1084,7 @@ function App() {
             {lastMpcPlan && !mpcCandidate && <p className="horizon-receipt">Last MPC projection from interval {lastMpcPlan.cursor}: {brl.format(lastMpcPlan.selected.plan.horizon_economics.net_margin_brl)} over 32 synthetic intervals. Projection only; actual committed results appear below.</p>}
             <p className="reset-note">Reset creates a new persisted run. Earlier runs remain stored in the local API history.</p>
           </section>
-          <TariffChart profile={profile} cursor={cursor} />
+          <TariffChart profile={profile} cursor={cursor} overrides={run.tariff_overrides ?? {}} />
         </section>}
 
         {loadingScenarios && !run && <section className="empty-panel" aria-busy="true"><span className="loading-mark" aria-hidden="true" /><p>Loading the Appendix A scenario…</p></section>}
@@ -1111,7 +1188,20 @@ function App() {
               <section className="panel reservations-panel" aria-labelledby="reservations-title">
                 <PanelHeading id="reservations-title" eyebrow="SERVICE COMMITMENTS" title="Reservations" suffix={<span className="count-chip">{run.reservations.length} ACTIVE</span>} />
                 {run.reservations.length === 0 ? <p className="subtle-copy">No active reservations remain.</p> :
-                  <ul className="reservation-list">{run.reservations.map((reservation) => <ReservationRow key={reservation.id} reservation={reservation} />)}</ul>}
+                  <ul className="reservation-list">{run.reservations.map((reservation) => <ReservationRow
+                    key={reservation.id}
+                    reservation={reservation}
+                    canWithdraw={canWithdrawReservation(reservation, profile, cursor)}
+                    busy={busy === 'withdrawal'}
+                    disabled={runComplete || busy !== null || pendingCommand !== null || playback !== 'paused'}
+                    onWithdraw={() => void runCommand(
+                      'withdrawal',
+                      (idempotencyKey) => withdrawReservation(
+                        run.run_id, run.snapshot_version, reservation.id, idempotencyKey,
+                      ),
+                      `Future reservation ${reservation.id} withdrawn; the original trace entry remains.`,
+                    )}
+                  />)}</ul>}
               </section>
 
               <section className="panel swap-panel" aria-labelledby="swap-ledger-title" tabIndex={-1} ref={swapLedgerSectionRef}>
@@ -1267,10 +1357,18 @@ function MpcPlanPreview({ candidate, decision, decisionRunId, currentRunId, curr
   </section>
 }
 
-function TariffChart({ profile, cursor }: { profile: TariffProfile; cursor: number }) {
+function TariffChart({ profile, cursor, overrides }: {
+  profile: TariffProfile
+  cursor: number
+  overrides: NonNullable<RunSnapshot['tariff_overrides']>
+}) {
   const intervals = profile.replay_intervals
-  const buy = profile.buy_prices_brl_per_kwh.slice(0, intervals)
-  const sell = profile.sell_prices_brl_per_kwh.slice(0, intervals)
+  const buy = profile.buy_prices_brl_per_kwh.slice(0, intervals).map((value, index) =>
+    overrides[String(index)]?.buy_price_brl_per_kwh ?? value,
+  )
+  const sell = profile.sell_prices_brl_per_kwh.slice(0, intervals).map((value, index) =>
+    overrides[String(index)]?.sell_price_brl_per_kwh ?? value,
+  )
   const prices = [...buy, ...sell]
   const minimum = Math.min(...prices)
   const maximum = Math.max(...prices)
@@ -1295,7 +1393,7 @@ function TariffChart({ profile, cursor }: { profile: TariffProfile; cursor: numb
     <figure className="tariff-figure">
       <svg viewBox="0 0 720 232" role="img" aria-labelledby="tariff-chart-title tariff-chart-description">
         <title id="tariff-chart-title">Buy and sell tariffs for the 24-hour replay</title>
-        <desc id="tariff-chart-description">Synthetic Brazilian real per kilowatt-hour tariffs from scenario profile {profile.version}. The vertical line marks cursor {current} of {intervals}.</desc>
+        <desc id="tariff-chart-description">Synthetic Brazilian real per kilowatt-hour tariffs from scenario profile {profile.version}, including corrected future estimates. The vertical line marks cursor {current} of {intervals}.</desc>
         <g aria-hidden="true">
           {ticks.map((value, index) => <g key={index}>
             <line x1={left} x2={left + width} y1={y(value)} y2={y(value)} className="chart-gridline" />
@@ -1311,7 +1409,7 @@ function TariffChart({ profile, cursor }: { profile: TariffProfile; cursor: numb
           {[0, 24, 48, 72, 96].map((step, index) => <text key={step} x={x(step)} y={top + height + 28} textAnchor={index === 0 ? 'start' : index === 4 ? 'end' : 'middle'} className="chart-axis-label">+{index * 6} h</text>)}
         </g>
       </svg>
-      <figcaption>Hours are elapsed from the scenario start. The 96 replay prices come from the scenario API; 31 additional values support MPC planning only.</figcaption>
+      <figcaption>Hours are elapsed from the scenario start. The 96 replay prices come from the scenario API; 31 additional values support MPC planning only. Corrected future estimates stay out of the ledger until their interval is committed.</figcaption>
     </figure>
   </section>
 }
@@ -1338,12 +1436,23 @@ function PackCard({ pack, reservations }: { pack: Pack; reservations: Reservatio
   </li>
 }
 
-function ReservationRow({ reservation }: { reservation: Reservation }) {
+function ReservationRow({ reservation, canWithdraw, busy, disabled, onWithdraw }: {
+  reservation: Reservation
+  canWithdraw: boolean
+  busy: boolean
+  disabled: boolean
+  onWithdraw: () => void
+}) {
   return <li className="reservation-row">
     <span className="reservation-symbol" aria-hidden="true">R</span>
     <div className="reservation-main"><strong>{reservation.id}</strong><span>Family {reservation.family} · due {reservation.due_at}</span></div>
     <div className="reservation-energy"><strong>{energy(reservation.min_energy_kwh)} kWh</strong><span>minimum</span></div>
     <span className="reservation-pack">{reservation.pack_id ? `Pack ${reservation.pack_id}` : 'Unassigned'}</span>
+    <button className="button button-quiet reservation-withdraw" type="button"
+      aria-label={`Withdraw future reservation ${reservation.id}`}
+      onClick={onWithdraw} disabled={disabled || !canWithdraw}>
+      {busy ? 'Withdrawing…' : 'Withdraw future reservation'}
+    </button>
   </li>
 }
 

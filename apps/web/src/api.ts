@@ -202,6 +202,38 @@ export function setPackAvailability(runId: string, expectedVersion: number, avai
     } }
 }
 
+export function correctTariffForecast(
+  runId: string,
+  expectedVersion: number,
+  startOffset: number,
+  buyPriceBrlPerKwh: number,
+  sellPriceBrlPerKwh: number,
+  idempotencyKey = key(),
+): CommandRequest {
+  return { runId, endpoint: 'events', idempotencyKey, body: {
+      type: 'forecast.corrected',
+      expected_version: expectedVersion,
+      idempotency_key: idempotencyKey,
+      start_offset: startOffset,
+      buy_prices_brl_per_kwh: [buyPriceBrlPerKwh],
+      sell_prices_brl_per_kwh: [sellPriceBrlPerKwh],
+    } }
+}
+
+export function withdrawReservation(
+  runId: string,
+  expectedVersion: number,
+  reservationId: string,
+  idempotencyKey = key(),
+): CommandRequest {
+  return { runId, endpoint: 'events', idempotencyKey, body: {
+      type: 'reservation.withdrawn',
+      expected_version: expectedVersion,
+      idempotency_key: idempotencyKey,
+      reservation_id: reservationId,
+    } }
+}
+
 export function completeExampleSwap(runId: string, expectedVersion: number, reservationId: string, deliveredPackId: string, idempotencyKey = key()): CommandRequest {
   return { runId, endpoint: 'events', idempotencyKey, body: {
       type: 'swap.fulfilled',

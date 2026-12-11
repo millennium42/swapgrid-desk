@@ -1,4 +1,5 @@
 import unittest
+import math
 from dataclasses import replace
 
 from mpc import (
@@ -274,6 +275,57 @@ class MPCTest(unittest.TestCase):
     def test_known_tariff_vector_must_cover_the_supported_horizon(self) -> None:
         with self.assertRaisesRegex(ValueError, "exactly 32"):
             replace(round_trip_input(), known_sell_prices_brl_per_kwh=(1.20,) * 31)
+
+    def test_zero_and_negative_tariffs_are_finite_and_use_signed_objective(self) -> None:
+        source = round_trip_input()
+        negative_buy = replace(
+            source,
+            known_buy_prices_brl_per_kwh=(-0.50,) * 32,
+            known_sell_prices_brl_per_kwh=(-0.25,) * 32,
+        )
+        plan = plan_mpc(negative_buy)
+        validate_plan(negative_buy, plan)
+
+        self.assertGreater(plan.action.import_kw, 0)
+        self.assertEqual(plan.action.export_kw, 0)
+        self.assertLess(plan.action_economics.purchase_cost_brl, 0)
+        self.assertAlmostEqual(plan.action_economics.purchase_cost_brl, -0.50)
+        self.assertGreater(plan.action_economics.net_margin_brl, 0)
+        self.assertTrue(math.isfinite(plan.horizon_economics.net_margin_brl))
+        self.assertFalse(any(
+            item.charge_kw > 0 and item.discharge_kw > 0
+            for item in plan.action.packs
+        ))
+        self.assertFalse(plan.action.import_kw > 0 and plan.action.export_kw > 0)
+
+        zero_prices = replace(
+            source,
+            known_buy_prices_brl_per_kwh=(0.0,) * 32,
+            known_sell_prices_brl_per_kwh=(0.0,) * 32,
+        )
+        zero_plan = plan_mpc(zero_prices)
+        self.assertEqual(zero_plan.action.import_kw, 0)
+        self.assertEqual(zero_plan.action.export_kw, 0)
+        self.assertEqual(zero_plan.action_economics.net_margin_brl, 0)
+
+        full_pack = replace(source.packs[0], energy_kwh=0.90)
+        negative_sale = replace(
+            source,
+            packs=(full_pack,),
+            known_buy_prices_brl_per_kwh=(0.0,) * 32,
+            known_sell_prices_brl_per_kwh=(-0.25,) * 32,
+        )
+        sale_plan = plan_mpc(negative_sale)
+        self.assertEqual(sale_plan.action.export_kw, 0)
+        self.assertEqual(sale_plan.action.import_kw, 0)
+
+        with self.assertRaisesRegex(ValueError, "finite"):
+            replace(
+                source,
+                known_buy_prices_brl_per_kwh=(float("inf"),) + (0.0,) * 31,
+            )
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            replace(source, wear_brl_per_dc_kwh=-0.01)
 
 
 if __name__ == "__main__":

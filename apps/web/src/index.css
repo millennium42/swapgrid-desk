@@ -53,6 +53,7 @@ button:focus-visible { outline:3px solid var(--gold); outline-offset:3px; }
 .reservation-energy { display:grid; gap:3px; text-align:right; }
 .reservation-energy strong { color:#e0eaea; font:550 10px ui-monospace,Consolas,monospace; white-space:nowrap; }
 .reservation-pack { padding:5px 7px; border:1px solid #526168; border-radius:3px; color:#e0e7e8; font:550 9px ui-monospace,Consolas,monospace; white-space:nowrap; }
+.reservation-withdraw { grid-column:1/-1; justify-self:end; min-height:30px; padding:0 9px; font-size:9px; }
 .swap-list { display:grid; gap:8px; margin:0; padding:0; list-style:none; }
 .swap-entry { min-width:0; padding:10px 11px; border:1px solid #293a43; border-radius:4px; background:rgba(12,21,27,.72); }
 .swap-entry > div { display:flex; justify-content:space-between; gap:8px; }
@@ -292,6 +293,7 @@ h1 { margin-top:11px; font-size:33px; }
 .reservation-symbol { width:26px; height:26px; }
 .reservation-energy { grid-column:2; grid-row:2; text-align:left; }
 .reservation-pack { grid-column:3; grid-row:1/span 2; }
+.reservation-withdraw { grid-column:2/-1; grid-row:3; justify-self:start; }
 .action-block { grid-template-columns:30px minmax(0,1fr); gap:8px; }
 .action-icon { width:27px; height:27px; }
 .action-block .button { grid-column:2; justify-self:start; margin-top:2px; }
@@ -362,6 +364,14 @@ h1 { margin-top:11px; font-size:33px; }
 .cursor-tariffs > div:nth-child(2) strong { color:var(--teal); }
 .cursor-tariffs small { color:#aebdc1; font-size:9px; }
 .cursor-tariffs p { grid-column:1/-1; margin:0; color:#a6b6bd; font-size:10px; overflow-wrap:anywhere; }
+.forecast-correction { min-width:0; display:grid; gap:9px; margin:0 0 14px; padding:11px; border:1px solid #354952; border-radius:4px; background:#0d171e; }
+.forecast-correction h3 { margin:0; color:#e1eaec; font-size:11px; }
+.forecast-correction p { margin:4px 0 0; color:#aebdc1; font-size:9px; line-height:1.5; overflow-wrap:anywhere; }
+.forecast-correction-fields { min-width:0; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+.forecast-correction-fields label { min-width:0; display:grid; gap:5px; color:#c5d1d4; font-size:9px; line-height:1.4; }
+.forecast-correction-fields input { width:100%; min-width:0; min-height:35px; box-sizing:border-box; padding:6px 8px; border:1px solid #52646b; border-radius:3px; color:#e4eeee; background:#09131a; font:11px ui-monospace,Consolas,monospace; }
+.forecast-correction-fields input:focus-visible { outline:3px solid var(--gold); outline-offset:2px; }
+.forecast-correction > .button { justify-self:start; min-height:34px; font-size:10px; }
 .dispatch-mode { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; min-width:0; margin:0 0 13px; padding:0; border:0; }
 .dispatch-mode legend { margin-bottom:8px; color:#c5d1d4; font-size:11px; font-weight:650; }
 .strategy-option { min-width:0; min-height:55px; display:flex; align-items:center; gap:9px; padding:9px 10px; border:1px solid #354952; border-radius:4px; background:#0c171e; cursor:pointer; }
@@ -415,6 +425,8 @@ h1 { margin-top:11px; font-size:33px; }
 }
 @media (max-width:640px) {
   .dispatch-mode { grid-template-columns:minmax(0,1fr); }
+  .forecast-correction-fields { grid-template-columns:minmax(0,1fr); }
+  .forecast-correction > .button { width:100%; }
   .replay-actions .button { flex-basis:100%; }
   .chart-axis-label { font-size:16px; }
   .tariff-panel .panel-heading { flex-direction:column; align-items:flex-start; }

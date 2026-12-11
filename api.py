@@ -320,6 +320,7 @@ ReservationId = Annotated[
 ]
 DueAt = Annotated[StrictStr, StringConstraints(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 EnergyKwh = Annotated[StrictInt | StrictFloat, Field(ge=0, le=10, allow_inf_nan=False)]
+TariffBrlPerKwh = Annotated[StrictInt | StrictFloat, Field(allow_inf_nan=False)]
 UuidToken = Annotated[
     StrictStr,
     StringConstraints(
@@ -1314,8 +1315,35 @@ class SwapFulfilledEvent(StrictRequest):
     returned_energy_kwh: EnergyKwh
 
 
+class ForecastCorrectedEvent(StrictRequest):
+    type: Literal["forecast.corrected"]
+    expected_version: ExpectedVersion
+    idempotency_key: IdempotencyKey
+    start_offset: Annotated[StrictInt, Field(ge=0, le=31)]
+    buy_prices_brl_per_kwh: list[TariffBrlPerKwh]
+    sell_prices_brl_per_kwh: list[TariffBrlPerKwh]
+
+    @model_validator(mode="after")
+    def validate_forecast_window(self):
+        count = len(self.buy_prices_brl_per_kwh)
+        if (count == 0 or count != len(self.sell_prices_brl_per_kwh)
+                or self.start_offset + count > HORIZON_STEPS):
+            raise ValueError("forecast corrections require paired prices within the next 32 intervals")
+        return self
+
+
+class ReservationWithdrawnEvent(StrictRequest):
+    type: Literal["reservation.withdrawn"]
+    expected_version: ExpectedVersion
+    idempotency_key: IdempotencyKey
+    reservation_id: ReservationId
+
+
 EventRequest = Annotated[
-    Union[ReservationEvent, PackAvailabilityEvent, SwapFulfilledEvent],
+    Union[
+        ReservationEvent, PackAvailabilityEvent, SwapFulfilledEvent,
+        ForecastCorrectedEvent, ReservationWithdrawnEvent,
+    ],
     Field(discriminator="type"),
 ]
 
@@ -1324,14 +1352,35 @@ def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _tariff_at(profile: KnownTariffProfile, state: dict[str, object],
+               interval: int) -> tuple[float, float]:
+    if not 0 <= interval < len(profile.buy_prices_brl_per_kwh):
+        raise ValueError("tariff interval is outside the known profile")
+    overrides = state.get("tariff_overrides", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("tariff overrides are invalid")
+    override = overrides.get(str(interval))
+    if override is None:
+        return (profile.buy_prices_brl_per_kwh[interval],
+                profile.sell_prices_brl_per_kwh[interval])
+    if not isinstance(override, dict):
+        raise ValueError("tariff override is invalid")
+    buy = override.get("buy_price_brl_per_kwh")
+    sell = override.get("sell_price_brl_per_kwh")
+    if (not isinstance(buy, (int, float)) or isinstance(buy, bool)
+            or not math.isfinite(buy) or not isinstance(sell, (int, float))
+            or isinstance(sell, bool) or not math.isfinite(sell)):
+        raise ValueError("tariff overrides must be finite numbers")
+    return float(buy), float(sell)
+
+
 def _market_assessment_input(row: sqlite3.Row) -> tuple[dict[str, object], list[str], bool]:
     state = json.loads(row["state_json"])
     cursor = state.get("cursor")
     if not isinstance(cursor, int):
         cursor = len(state["ledger"])
     available = cursor < REPLAY_INTERVALS
-    buy = APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[cursor] if available else None
-    sell = APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[cursor] if available else None
+    buy, sell = _tariff_at(APPENDIX_A_MPC_PROFILE, state, cursor) if available else (None, None)
     evidence: list[dict[str, object]] = [
         {"id": "market.cursor", "value": cursor, "unit": "interval"},
         {"id": "market.tariff_profile", "value": APPENDIX_A_MPC_PROFILE.version},
@@ -1467,9 +1516,10 @@ def _virtual_time(profile: KnownTariffProfile, cursor: int) -> str:
 def _simulation_from_state(state: dict[str, object], version: int = 0,
                            cursor: int = 0) -> Simulation:
     settings = dict(state["settings"])  # type: ignore[arg-type]
-    if cursor < REPLAY_INTERVALS:
-        settings["buy_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[cursor]
-        settings["sell_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[cursor]
+    if cursor < len(APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh):
+        buy, sell = _tariff_at(APPENDIX_A_MPC_PROFILE, state, cursor)
+        settings["buy_price_brl_per_kwh"] = buy
+        settings["sell_price_brl_per_kwh"] = sell
     simulation = Simulation(
         packs=tuple(Pack(**pack) for pack in state["packs"]),  # type: ignore[arg-type]
         reservations=tuple(Reservation(**item) for item in state["reservations"]),  # type: ignore[arg-type]
@@ -1507,6 +1557,7 @@ def _initial_state() -> dict[str, object]:
     state["event_count"] = 0
     state["execution_strategy"] = BASELINE_STRATEGY
     state["tariff_profile_version"] = APPENDIX_A_MPC_PROFILE.version
+    state["tariff_overrides"] = {}
     state["settings"]["buy_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[0]  # type: ignore[index]
     state["settings"]["sell_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.sell_prices_brl_per_kwh[0]  # type: ignore[index]
     return state
@@ -2089,7 +2140,7 @@ def _deadline_step(due_at: str, profile: KnownTariffProfile, cursor: int) -> int
 
 
 def _mpc_input(simulation: Simulation, version: int, profile: KnownTariffProfile,
-               cursor: int) -> MPCInput:
+               cursor: int, state: dict[str, object] | None = None) -> MPCInput:
     reservations = []
     for item in simulation.reservations:
         if item.pack_id is None:
@@ -2103,14 +2154,17 @@ def _mpc_input(simulation: Simulation, version: int, profile: KnownTariffProfile
             item.id, item.family, item.pack_id, due_step,
             item.min_energy_kwh,
         ))
+    run_state = state or {}
+    tariffs = tuple(_tariff_at(profile, run_state, index)
+                    for index in range(cursor, cursor + HORIZON_STEPS))
     return MPCInput(
         version=version,
         packs=tuple(pack for pack in simulation.packs.values() if not pack.quarantined),
         reservations=tuple(reservations),
         site_import_kw=simulation.site_import_kw,
         site_export_kw=simulation.site_export_kw,
-        known_buy_prices_brl_per_kwh=profile.buy_prices_brl_per_kwh[cursor:cursor + HORIZON_STEPS],
-        known_sell_prices_brl_per_kwh=profile.sell_prices_brl_per_kwh[cursor:cursor + HORIZON_STEPS],
+        known_buy_prices_brl_per_kwh=tuple(item[0] for item in tariffs),
+        known_sell_prices_brl_per_kwh=tuple(item[1] for item in tariffs),
         export_fee_brl_per_kwh=simulation.export_fee_brl_per_kwh,
         wear_brl_per_dc_kwh=simulation.wear_brl_per_dc_kwh,
     )
@@ -2703,6 +2757,7 @@ def _run_view(row: sqlite3.Row) -> dict[str, object]:
         "replay_intervals": REPLAY_INTERVALS,
         "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor) if cursor is not None else None,
         "tariff_profile_version": state.get("tariff_profile_version"),
+        "tariff_overrides": state.get("tariff_overrides", {}),
         "step_hours": state["settings"]["step_hours"],
         "packs": [
             {**pack, "quarantined": pack.get("quarantined", False)}
@@ -4908,7 +4963,9 @@ def create_app(db_path: Path | None = None,
             cursor = raw_cursor or 0
             try:
                 simulation = _simulation_from_state(state, version, cursor)
-                data = _mpc_input(simulation, version, APPENDIX_A_MPC_PROFILE, cursor)
+                data = _mpc_input(
+                    simulation, version, APPENDIX_A_MPC_PROFILE, cursor, state,
+                )
                 digest = input_hash(data)
             except (KeyError, TypeError, ValueError, IndexError):
                 return None
@@ -5548,7 +5605,9 @@ def create_app(db_path: Path | None = None,
             cursor = cursor or 0
             simulation = _simulation_from_state(state, version, cursor)
         try:
-            data = _mpc_input(simulation, version, APPENDIX_A_MPC_PROFILE, cursor)
+            data = _mpc_input(
+                simulation, version, APPENDIX_A_MPC_PROFILE, cursor, state,
+            )
             plan_set = plan_mpc_candidate_set(data)
         except (PlanningError, InvalidPlan):
             raise ApiError(503, "planner_unavailable", "The deterministic MPC planner could not produce a validated plan.", True) from None
@@ -5659,6 +5718,7 @@ def create_app(db_path: Path | None = None,
                 latest_simulation = _simulation_from_state(current_state, version, cursor)
                 latest_data = _mpc_input(
                     latest_simulation, version, APPENDIX_A_MPC_PROFILE, cursor,
+                    current_state,
                 )
                 latest_digest = input_hash(latest_data)
             except (KeyError, TypeError, ValueError, IndexError):
@@ -5734,6 +5794,7 @@ def create_app(db_path: Path | None = None,
                 simulation = _simulation_from_state(state, current_version, cursor)
                 data = _mpc_input(
                     simulation, current_version, APPENDIX_A_MPC_PROFILE, cursor,
+                    state,
                 )
                 current_digest = input_hash(data)
             except (KeyError, TypeError, ValueError, IndexError):
@@ -6036,7 +6097,8 @@ def create_app(db_path: Path | None = None,
                     latest_state, latest_version, latest_cursor,
                 )
                 latest_data = _mpc_input(
-                    latest_simulation, latest_version, APPENDIX_A_MPC_PROFILE, latest_cursor,
+                    latest_simulation, latest_version, APPENDIX_A_MPC_PROFILE,
+                    latest_cursor, latest_state,
                 )
                 latest_digest = input_hash(latest_data)
             except (KeyError, TypeError, ValueError, IndexError):
@@ -6174,6 +6236,8 @@ def create_app(db_path: Path | None = None,
                     "reservation.created": ReservationEvent,
                     "pack.availability_changed": PackAvailabilityEvent,
                     "swap.fulfilled": SwapFulfilledEvent,
+                    "forecast.corrected": ForecastCorrectedEvent,
+                    "reservation.withdrawn": ReservationWithdrawnEvent,
                 }
                 event_type = request_data.get("type") if isinstance(request_data, dict) else None
                 event_model = event_types.get(event_type)
@@ -6255,6 +6319,38 @@ def create_app(db_path: Path | None = None,
                             body.reservation_id, body.family, body.due_at,
                             float(body.min_energy_kwh), body.pack_id,
                         ))
+                    elif isinstance(body, ReservationWithdrawnEvent):
+                        reservation = next(
+                            (item for item in simulation.reservations
+                             if item.id == body.reservation_id), None
+                        )
+                        if reservation is None:
+                            raise ValueError("reservation is not active")
+                        if cursor >= _deadline_cursor(
+                            reservation.due_at, APPENDIX_A_MPC_PROFILE,
+                        ):
+                            raise ValueError(
+                                "only a future reservation may be withdrawn before its due interval"
+                            )
+                        simulation.withdraw_reservation(body.reservation_id)
+                    elif isinstance(body, ForecastCorrectedEvent):
+                        overrides = state.setdefault("tariff_overrides", {})
+                        if not isinstance(overrides, dict):
+                            raise ValueError("tariff overrides are invalid")
+                        for index, (buy, sell) in enumerate(zip(
+                            body.buy_prices_brl_per_kwh,
+                            body.sell_prices_brl_per_kwh,
+                            strict=True,
+                        )):
+                            interval = cursor + body.start_offset + index
+                            overrides[str(interval)] = {
+                                "buy_price_brl_per_kwh": float(buy),
+                                "sell_price_brl_per_kwh": float(sell),
+                            }
+                        (simulation.buy_price_brl_per_kwh,
+                         simulation.sell_price_brl_per_kwh) = _tariff_at(
+                            APPENDIX_A_MPC_PROFILE, state, cursor,
+                        )
                     elif isinstance(body, SwapFulfilledEvent):
                         reservation = next(
                             (item for item in simulation.reservations
@@ -6321,6 +6417,11 @@ def create_app(db_path: Path | None = None,
                     "virtual_time": _virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
                     "tariff_profile_version": APPENDIX_A_MPC_PROFILE.version,
                 }
+                if isinstance(body, ForecastCorrectedEvent):
+                    trace_details["absolute_start_interval"] = cursor + body.start_offset
+                    trace_details["corrected_interval_count"] = len(
+                        body.buy_prices_brl_per_kwh
+                    )
                 if swap_entry is not None:
                     payload.update({
                         "family": swap_entry.family,
@@ -6409,7 +6510,9 @@ def create_app(db_path: Path | None = None,
                             or candidate["profile_version"] != APPENDIX_A_MPC_PROFILE.version):
                         raise ApiError(409, "stale_candidate", "The MPC candidate is missing or no longer matches this snapshot.")
                     try:
-                        data = _mpc_input(simulation, current, APPENDIX_A_MPC_PROFILE, cursor)
+                        data = _mpc_input(
+                            simulation, current, APPENDIX_A_MPC_PROFILE, cursor, state,
+                        )
                         plan = _candidate_from_json(json.loads(candidate["candidate_json"]))
                         current_digest = input_hash(data)
                         if candidate["input_hash"] != current_digest:
@@ -6518,6 +6621,13 @@ def create_app(db_path: Path | None = None,
                 next_cursor = cursor + 1
                 state.update(_state_from_simulation(simulation, state["ledger"]))
                 state["cursor"] = next_cursor
+                overrides = state.get("tariff_overrides", {})
+                if isinstance(overrides, dict):
+                    state["tariff_overrides"] = {
+                        interval: value for interval, value in overrides.items()
+                        if isinstance(interval, str) and interval.isdecimal()
+                        and int(interval) >= next_cursor
+                    }
                 state["tariff_profile_version"] = APPENDIX_A_MPC_PROFILE.version
                 if next_cursor < REPLAY_INTERVALS:
                     state["settings"]["buy_price_brl_per_kwh"] = APPENDIX_A_MPC_PROFILE.buy_prices_brl_per_kwh[next_cursor]  # type: ignore[index]

@@ -901,6 +901,210 @@ class ApiContractTest(unittest.TestCase):
                 "SELECT COUNT(*) FROM candidate_sets WHERE run_id = ?", (run_id,),
             ).fetchone()[0], 0)
 
+    def test_s08_forecast_correction_and_withdrawal_preserve_committed_history(self) -> None:
+        run_id = self.create_run()
+
+        first_step = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0,
+            "idempotency_key": "s08-history-first-step",
+        })
+        self.assertEqual(first_step.status_code, 200, first_step.text)
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(len(before["ledger"]), 1)
+        committed_before = before["ledger"][0]
+        self.assertEqual(committed_before["buy_price_brl_per_kwh"], 0.35)
+        self.assertEqual(committed_before["sell_price_brl_per_kwh"], 0.20)
+        trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        plan_before_event = self.client.post(f"/v1/runs/{run_id}/plan", json={}).json()
+        quote_before_event = self.post_decision(run_id, plan_before_event).json()
+        self.assertNotEqual(quote_before_event["status"], "ABSTAIN")
+
+        created = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "reservation.created",
+            "expected_version": 1,
+            "idempotency_key": "s08-future-reservation",
+            "reservation_id": "s08-withdraw-me",
+            "family": "X",
+            "due_at": "17:30",
+            "min_energy_kwh": 3.5,
+            "pack_id": "B",
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(
+            self.client.get(f"/v1/runs/{run_id}").json()["ledger"],
+            before["ledger"],
+        )
+        before_correction_plan = self.client.post(f"/v1/runs/{run_id}/plan", json={}).json()
+        before_correction_quote = self.post_decision(run_id, before_correction_plan).json()
+        self.assertNotEqual(before_correction_quote["status"], "ABSTAIN")
+
+        corrected = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "forecast.corrected",
+            "expected_version": 2,
+            "idempotency_key": "s08-price-correction",
+            "start_offset": 0,
+            "buy_prices_brl_per_kwh": [-0.50, 0.0],
+            "sell_prices_brl_per_kwh": [-0.25, 0.0],
+        })
+        self.assertEqual(corrected.status_code, 200, corrected.text)
+        corrected_snapshot = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(corrected_snapshot["ledger"], before["ledger"])
+        self.assertEqual(
+            corrected_snapshot["tariff_overrides"],
+            {
+                "1": {
+                    "buy_price_brl_per_kwh": -0.5,
+                    "sell_price_brl_per_kwh": -0.25,
+                },
+                "2": {
+                    "buy_price_brl_per_kwh": 0.0,
+                    "sell_price_brl_per_kwh": 0.0,
+                },
+            },
+        )
+        trace_after_correction = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        self.assertEqual(trace_after_correction[:len(trace_before)], trace_before)
+        corrected_stale_decision = self.post_decision(
+            run_id, before_correction_plan,
+        ).json()
+        self.assertEqual(corrected_stale_decision["status"], "ABSTAIN")
+        self.assertEqual(corrected_stale_decision["fallback_code"], "STALE_PLAN")
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM candidate_sets WHERE candidate_set_id = ?",
+                (before_correction_plan["candidate_set_id"],),
+            ).fetchone()[0], "invalidated")
+            self.assertEqual(connection.execute(
+                "SELECT status FROM decision_quotes WHERE decision_id = ?",
+                (before_correction_quote["decision_id"],),
+            ).fetchone()[0], "invalidated")
+
+        stale_plan = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(stale_plan.status_code, 201, stale_plan.text)
+        stale_quote = self.post_decision(run_id, stale_plan.json()).json()
+        self.assertNotEqual(stale_quote["status"], "ABSTAIN")
+
+        withdrawn = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "reservation.withdrawn",
+            "expected_version": 3,
+            "idempotency_key": "s08-withdraw-future-event",
+            "reservation_id": "s08-withdraw-me",
+        })
+        self.assertEqual(withdrawn.status_code, 200, withdrawn.text)
+        after_withdrawal = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(after_withdrawal["reservations"], before["reservations"])
+        self.assertEqual(after_withdrawal["ledger"], before["ledger"])
+        self.assertEqual(
+            after_withdrawal["tariff_overrides"],
+            corrected_snapshot["tariff_overrides"],
+        )
+        trace_after_withdrawal = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        self.assertEqual(
+            trace_after_withdrawal[:len(trace_after_correction)],
+            trace_after_correction,
+        )
+        stale_decision = self.post_decision(run_id, stale_plan.json()).json()
+        self.assertEqual(stale_decision["status"], "ABSTAIN")
+        self.assertEqual(stale_decision["fallback_code"], "STALE_PLAN")
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM candidate_sets WHERE candidate_set_id = ?",
+                (stale_plan.json()["candidate_set_id"],),
+            ).fetchone()[0], "invalidated")
+            self.assertEqual(connection.execute(
+                "SELECT status FROM decision_quotes WHERE decision_id = ?",
+                (stale_quote["decision_id"],),
+            ).fetchone()[0], "invalidated")
+
+        plan = self.client.post(f"/v1/runs/{run_id}/plan", json={}).json()
+        repeat = self.client.post(f"/v1/runs/{run_id}/plan", json={}).json()
+        self.assertEqual(plan["input_hash"], repeat["input_hash"])
+        self.assertEqual(
+            [
+                (item["criterion_id"], item["plan"]["action"],
+                 item["plan"]["action_economics"], item["plan"]["horizon_economics"])
+                for item in plan["candidates"]
+            ],
+            [
+                (item["criterion_id"], item["plan"]["action"],
+                 item["plan"]["action_economics"], item["plan"]["horizon_economics"])
+                for item in repeat["candidates"]
+            ],
+        )
+        for candidate in plan["candidates"]:
+            action = candidate["plan"]["action"]
+            self.assertFalse(action["import_kw"] > 0 and action["export_kw"] > 0)
+            self.assertFalse(any(
+                pack["charge_kw"] > 0 and pack["discharge_kw"] > 0
+                for pack in action["packs"]
+            ))
+
+        quote = self.post_decision(run_id, plan).json()
+        self.assertNotEqual(quote["status"], "ABSTAIN")
+        committed = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 4,
+            "idempotency_key": "s08-commit-corrected-interval",
+            "decision_id": quote["decision_id"],
+            "candidate_id": quote["candidate_id"],
+        })
+        self.assertEqual(committed.status_code, 200, committed.text)
+        final = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(len(final["ledger"]), 2)
+        self.assertEqual(final["ledger"][0], committed_before)
+        self.assertEqual(final["ledger"][1]["buy_price_brl_per_kwh"], -0.5)
+        self.assertEqual(final["ledger"][1]["sell_price_brl_per_kwh"], -0.25)
+        self.assertFalse(
+            final["ledger"][1]["import_kwh"] > 0
+            and final["ledger"][1]["export_kwh"] > 0
+        )
+        self.assertEqual(final["cursor"], 2)
+        self.assertEqual(
+            final["tariff_overrides"],
+            {"2": {"buy_price_brl_per_kwh": 0.0, "sell_price_brl_per_kwh": 0.0}},
+        )
+        self.assertEqual(
+            final["ledger"][0]["buy_price_brl_per_kwh"], 0.35,
+        )
+
+    def test_s08_forecast_correction_rejects_nonfinite_or_misaligned_prices(self) -> None:
+        run_id = self.create_run()
+        original_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        invalid_windows = (
+            (0, [float("inf")], [0.0]),
+            (0, [-0.5, 0.0], [0.0]),
+            (31, [0.0, 0.0], [0.0, 0.0]),
+        )
+        for index, (offset, buy, sell) in enumerate(invalid_windows):
+            with self.subTest(index=index):
+                payload = {
+                    "type": "forecast.corrected",
+                    "expected_version": 0,
+                    "idempotency_key": f"s08-invalid-correction-{index}",
+                    "start_offset": offset,
+                    "buy_prices_brl_per_kwh": buy,
+                    "sell_prices_brl_per_kwh": sell,
+                }
+                if index == 0:
+                    response = self.client.post(
+                        f"/v1/runs/{run_id}/events",
+                        content=json.dumps(payload, allow_nan=True),
+                        headers={"Content-Type": "application/json"},
+                    )
+                else:
+                    response = self.client.post(
+                        f"/v1/runs/{run_id}/events", json=payload,
+                    )
+                self.assertEqual(response.status_code, 422, response.text)
+
+        state = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(state["snapshot_version"], 0)
+        self.assertEqual(state["tariff_overrides"], {})
+        self.assertEqual(state["ledger"], [])
+        self.assertEqual(
+            self.client.get(f"/v1/runs/{run_id}/trace").json()["items"],
+            original_trace,
+        )
+
     def test_legacy_candidate_rows_migrate_to_singleton_sets(self) -> None:
         legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
         run_id = "11111111-1111-4111-8111-111111111111"
