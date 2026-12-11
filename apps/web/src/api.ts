@@ -206,6 +206,14 @@ export function reduceSiteExportLimit(
     } }
 }
 
+export function expireTelemetry(runId: string, expectedVersion: number, idempotencyKey = key()): CommandRequest {
+  return { runId, endpoint: 'events', idempotencyKey, body: {
+      type: 'telemetry.expired',
+      expected_version: expectedVersion,
+      idempotency_key: idempotencyKey,
+    } }
+}
+
 export function setPackAvailability(runId: string, expectedVersion: number, available: boolean, idempotencyKey = key()): CommandRequest {
   return { runId, endpoint: 'events', idempotencyKey, body: {
       type: 'pack.availability_changed',

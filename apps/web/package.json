@@ -22,6 +22,7 @@
     "test:e2e:advance30": "node e2e/advance30-s08-negative-tariffs.mjs",
     "test:e2e:advance31": "node e2e/advance31-s03-appendix-a.mjs",
     "test:e2e:advance32": "node e2e/advance32-s05-site-export-limit.mjs",
+    "test:e2e:advance33": "node e2e/advance33-s07-stale-telemetry.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

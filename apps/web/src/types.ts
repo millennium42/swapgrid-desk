@@ -213,6 +213,9 @@ export interface RunSnapshot {
   }>
   step_hours: number
   site_export_kw: number
+  effective_site_export_kw: number
+  telemetry_expired: boolean
+  fallback_reason: string | null
   packs: Pack[]
   reservations: Reservation[]
   ledger: LedgerEntry[]

@@ -1347,10 +1347,17 @@ class SiteExportLimitReducedEvent(StrictRequest):
     site_export_kw: PowerKw
 
 
+class TelemetryExpiredEvent(StrictRequest):
+    type: Literal["telemetry.expired"]
+    expected_version: ExpectedVersion
+    idempotency_key: IdempotencyKey
+
+
 EventRequest = Annotated[
     Union[
         ReservationEvent, PackAvailabilityEvent, SwapFulfilledEvent,
         ForecastCorrectedEvent, ReservationWithdrawnEvent, SiteExportLimitReducedEvent,
+        TelemetryExpiredEvent,
     ],
     Field(discriminator="type"),
 ]
@@ -1536,6 +1543,10 @@ def _simulation_from_state(state: dict[str, object], version: int = 0,
         ),  # type: ignore[arg-type]
         **settings,
     )
+    telemetry_expired = state.get("telemetry_expired", False)
+    if type(telemetry_expired) is not bool:
+        raise ValueError("persisted telemetry status is invalid")
+    simulation.telemetry_expired = telemetry_expired
     simulation.version = version
     return simulation
 
@@ -1547,6 +1558,7 @@ def _state_from_simulation(simulation: Simulation,
         "reservations": [asdict(item) for item in simulation.reservations],
         "ledger": [*(prior_ledger or []), *[asdict(item) for item in simulation.ledger]],
         "swap_ledger": [asdict(item) for item in simulation.swap_ledger],
+        "telemetry_expired": simulation.telemetry_expired,
         "settings": {
             "step_hours": simulation.step_hours,
             "site_export_kw": simulation.site_export_kw,
@@ -2170,7 +2182,7 @@ def _mpc_input(simulation: Simulation, version: int, profile: KnownTariffProfile
         packs=tuple(pack for pack in simulation.packs.values() if not pack.quarantined),
         reservations=tuple(reservations),
         site_import_kw=simulation.site_import_kw,
-        site_export_kw=simulation.site_export_kw,
+        site_export_kw=simulation.effective_site_export_kw,
         known_buy_prices_brl_per_kwh=tuple(item[0] for item in tariffs),
         known_sell_prices_brl_per_kwh=tuple(item[1] for item in tariffs),
         export_fee_brl_per_kwh=simulation.export_fee_brl_per_kwh,
@@ -2768,6 +2780,14 @@ def _run_view(row: sqlite3.Row) -> dict[str, object]:
         "tariff_overrides": state.get("tariff_overrides", {}),
         "step_hours": state["settings"]["step_hours"],
         "site_export_kw": state["settings"]["site_export_kw"],
+        "effective_site_export_kw": (
+            0.0 if state.get("telemetry_expired", False)
+            else state["settings"]["site_export_kw"]
+        ),
+        "telemetry_expired": state.get("telemetry_expired", False),
+        "fallback_reason": (
+            "telemetry_expired" if state.get("telemetry_expired", False) else None
+        ),
         "packs": [
             {**pack, "quarantined": pack.get("quarantined", False)}
             for pack in state["packs"]
@@ -6248,6 +6268,7 @@ def create_app(db_path: Path | None = None,
                     "forecast.corrected": ForecastCorrectedEvent,
                     "reservation.withdrawn": ReservationWithdrawnEvent,
                     "site.export_limit_reduced": SiteExportLimitReducedEvent,
+                    "telemetry.expired": TelemetryExpiredEvent,
                 }
                 event_type = request_data.get("type") if isinstance(request_data, dict) else None
                 event_model = event_types.get(event_type)
@@ -6363,6 +6384,8 @@ def create_app(db_path: Path | None = None,
                         )
                     elif isinstance(body, SiteExportLimitReducedEvent):
                         simulation.reduce_site_export_limit(float(body.site_export_kw))
+                    elif isinstance(body, TelemetryExpiredEvent):
+                        simulation.expire_telemetry()
                     elif isinstance(body, SwapFulfilledEvent):
                         reservation = next(
                             (item for item in simulation.reservations
@@ -6436,6 +6459,11 @@ def create_app(db_path: Path | None = None,
                     trace_details["corrected_interval_count"] = len(
                         body.buy_prices_brl_per_kwh
                     )
+                if isinstance(body, TelemetryExpiredEvent):
+                    trace_details["synthetic_scenario_event"] = True
+                    trace_details["fallback_mode"] = "EXPORT_ZERO"
+                    trace_details["fallback_reason"] = "telemetry_expired"
+                    trace_details["effective_site_export_kw"] = 0.0
                 if swap_entry is not None:
                     payload.update({
                         "family": swap_entry.family,

@@ -1008,6 +1008,115 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(len(final["ledger"]), 1)
         self.assertLessEqual(final["ledger"][0]["export_kw"], final["site_export_kw"] + 1e-9)
 
+    def test_s07_expired_telemetry_persists_invalidates_and_forces_zero_export(self) -> None:
+        run_id = self.create_run()
+        forecast = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "forecast.corrected",
+            "expected_version": 0,
+            "idempotency_key": "s07-profitable-current-window",
+            "start_offset": 0,
+            "buy_prices_brl_per_kwh": [0.35],
+            "sell_prices_brl_per_kwh": [10.0],
+        })
+        self.assertEqual(forecast.status_code, 200, forecast.text)
+
+        old_plan_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(old_plan_response.status_code, 201, old_plan_response.text)
+        old_plan = old_plan_response.json()
+        old_decision = self.issue_decision(run_id, old_plan)
+        old_candidate = next(
+            item for item in old_plan["candidates"]
+            if item["candidate_id"] == old_decision["candidate_id"]
+        )
+        self.assertGreater(old_candidate["plan"]["action"]["export_kw"], 0.5)
+
+        expiry_body = {
+            "type": "telemetry.expired",
+            "expected_version": 1,
+            "idempotency_key": "s07-operator-telemetry-expired",
+        }
+        expired = self.client.post(f"/v1/runs/{run_id}/events", json=expiry_body)
+        self.assertEqual(expired.status_code, 200, expired.text)
+        updated = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(updated["snapshot_version"], 2)
+        self.assertTrue(updated["telemetry_expired"])
+        self.assertEqual(updated["site_export_kw"], 3.0)
+        self.assertEqual(updated["effective_site_export_kw"], 0.0)
+        self.assertEqual(updated["fallback_reason"], "telemetry_expired")
+        self.assertEqual(updated["ledger"], [])
+
+        retried = self.client.post(f"/v1/runs/{run_id}/events", json=expiry_body)
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(retried.json(), expired.json(),
+                         f"retry={retried.text}; first={expired.text}")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["snapshot_version"], 2)
+        trace = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        expiry_events = [item for item in trace if item["type"] == "telemetry.expired"]
+        self.assertEqual(len(expiry_events), 1)
+        self.assertEqual(expiry_events[0]["snapshot_version"], 2)
+        self.assertEqual(expiry_events[0]["details"]["fallback_mode"], "EXPORT_ZERO")
+        self.assertEqual(expiry_events[0]["details"]["fallback_reason"], "telemetry_expired")
+        self.assertTrue(expiry_events[0]["details"]["synthetic_scenario_event"])
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM candidate_sets WHERE candidate_set_id = ?",
+                (old_plan["candidate_set_id"],),
+            ).fetchone()[0], "invalidated")
+            self.assertEqual(connection.execute(
+                "SELECT status FROM candidates WHERE candidate_id = ?",
+                (old_decision["candidate_id"],),
+            ).fetchone()[0], "invalidated")
+            self.assertEqual(connection.execute(
+                "SELECT status FROM decision_quotes WHERE decision_id = ?",
+                (old_decision["decision_id"],),
+            ).fetchone()[0], "invalidated")
+
+        stale_step = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 2,
+            "idempotency_key": "s07-reject-pre-expiry-decision",
+            "decision_id": old_decision["decision_id"],
+            "candidate_id": old_decision["candidate_id"],
+        })
+        self.assertEqual(stale_step.status_code, 409, stale_step.text)
+        self.assertEqual(stale_step.json()["code"], "stale_decision")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+
+        new_plan_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(new_plan_response.status_code, 201, new_plan_response.text)
+        new_plan = new_plan_response.json()
+        self.assertTrue(new_plan["candidates"])
+        self.assertTrue(all(
+            item["plan"]["action"]["export_kw"] == 0.0
+            for item in new_plan["candidates"]
+        ))
+        self.assertTrue(all(
+            item["service"]["first_action_feasible"]
+            and item["service"]["reservation_feasible_count"]
+            == item["service"]["reservation_count"]
+            for item in new_plan["candidates"]
+        ))
+        new_decision = self.issue_decision(run_id, new_plan)
+        committed = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 2,
+            "idempotency_key": "s07-commit-zero-export-plan",
+            "decision_id": new_decision["decision_id"],
+            "candidate_id": new_decision["candidate_id"],
+        })
+        self.assertEqual(committed.status_code, 200, committed.text)
+        self.assertEqual(committed.json()["ledger_entry"]["export_kw"], 0.0)
+        self.assertTrue(committed.json()["ledger_entry"]["service_feasible"])
+        final = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(final["snapshot_version"], 3)
+        self.assertEqual(final["effective_site_export_kw"], 0.0)
+        self.assertEqual(len(final["ledger"]), 1)
+
+        reopened = self.new_client(create_app(self.db_path))
+        persisted = reopened.get(f"/v1/runs/{run_id}").json()
+        self.assertTrue(persisted["telemetry_expired"])
+        self.assertEqual(persisted["fallback_reason"], "telemetry_expired")
+        self.assertEqual(persisted["ledger"][0]["export_kw"], 0.0)
+
     def test_s08_forecast_correction_and_withdrawal_preserve_committed_history(self) -> None:
         run_id = self.create_run()
 

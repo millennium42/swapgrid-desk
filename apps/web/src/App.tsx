@@ -7,6 +7,7 @@ import {
   correctTariffForecast,
   createIdempotencyKey,
   createRun,
+  expireTelemetry,
   getReport,
   getReportCsv,
   getRun,
@@ -102,6 +103,9 @@ function traceSummary(item: TraceEvent) {
     return 'Maximum site export reduced to ' + String(payload.site_export_kw)
       + ' kW; new plans use this snapshot limit.'
   }
+  if (item.type === 'telemetry.expired') {
+    return 'Synthetic operator event marked telemetry expired; export fallback is 0 kW (reason: telemetry_expired).'
+  }
   if (item.type === 'pack.availability_changed') {
     const payload = (details.payload ?? {}) as Record<string, unknown>
     return `Pack ${String(payload.pack_id)} marked ${payload.available === false ? 'unavailable' : 'available'}.`
@@ -146,7 +150,7 @@ function App() {
   const [decisionState, setDecisionState] = useState<{ runId: string; result: DecisionAgentResponse } | null>(null)
   const [decisionStale, setDecisionStale] = useState(false)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'withdrawal' | 'forecast' | 'export-limit' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | 'round' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'withdrawal' | 'forecast' | 'export-limit' | 'telemetry' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | 'round' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
   const [pendingCommand, setPendingCommand] = useState<PendingCommand | null>(readPendingCommandFromSession)
@@ -353,7 +357,8 @@ function App() {
         : command.body.type === 'pack.availability_changed' ? 'availability'
           : command.body.type === 'forecast.corrected' ? 'forecast'
             : command.body.type === 'site.export_limit_reduced' ? 'export-limit'
-              : command.body.type === 'reservation.withdrawn' ? 'withdrawal' : 'reservation')
+              : command.body.type === 'telemetry.expired' ? 'telemetry'
+                : command.body.type === 'reservation.withdrawn' ? 'withdrawal' : 'reservation')
     setFailure(null)
     setNotice('')
     try {
@@ -476,7 +481,19 @@ function App() {
     )
   }
 
-  async function runCommand(kind: 'reservation' | 'withdrawal' | 'forecast' | 'export-limit' | 'availability' | 'swap' | 'step', action: (idempotencyKey: string) => CommandRequest, success: string) {
+  function markSyntheticTelemetryExpired() {
+    const currentRun = runRef.current
+    if (!currentRun || currentRun.telemetry_expired) return
+    void runCommand(
+      'telemetry',
+      (idempotencyKey) => expireTelemetry(
+        currentRun.run_id, currentRun.snapshot_version, idempotencyKey,
+      ),
+      'Synthetic telemetry marked expired. Export fallback is active at 0 kW; reservation checks remain enabled.',
+    )
+  }
+
+  async function runCommand(kind: 'reservation' | 'withdrawal' | 'forecast' | 'export-limit' | 'telemetry' | 'availability' | 'swap' | 'step', action: (idempotencyKey: string) => CommandRequest, success: string) {
     const currentRun = runRef.current
     if (!currentRun || stepInFlightRef.current || playbackRef.current || pendingCommandRef.current) return
     rememberKeyboardFocus()
@@ -996,6 +1013,13 @@ function App() {
           <span className="run-scope">24 HOUR REPLAY <span>·</span> 96 STEPS <span>·</span> SYNTHETIC DATA</span>
         </div>
 
+        {run?.telemetry_expired && <section className="notice notice-conflict telemetry-fallback" role="status" aria-live="polite">
+          <div>
+            <strong>Telemetry expired · synthetic export fallback</strong>
+            <p>Export is capped at {run.effective_site_export_kw.toFixed(2)} kW because the operator marked this scenario input expired ({run.fallback_reason}). Reservation and service checks remain active; no age threshold or physical telemetry is inferred.</p>
+          </div>
+        </section>}
+
         {scenarioError && !run && <section className="notice notice-error" role="alert">
           <div><strong>Could not connect to the scenario API</strong><p>{friendlyError(scenarioError)}</p></div>
           <button className="button button-quiet" type="button" onClick={() => { setLoadingScenarios(true); void loadScenarios() }} disabled={loadingScenarios}>Retry connection</button>
@@ -1291,6 +1315,13 @@ function App() {
                     {busy === 'export-limit' ? 'Lowering…' : 'Lower export limit'}
                   </button>
                 </form>}
+                {!runComplete && !run.telemetry_expired && <div className="action-block telemetry-expiry-control">
+                  <div className="action-icon" aria-hidden="true">T</div>
+                  <div className="action-copy"><h3>Synthetic telemetry status</h3><p>Record an explicit operator scenario event. No telemetry age threshold is assumed.</p></div>
+                  <button className="button button-warning" type="button" onClick={markSyntheticTelemetryExpired} disabled={busy !== null || pendingCommand !== null || playback !== 'paused'} aria-label="Mark synthetic telemetry expired">
+                    {busy === 'telemetry' ? 'Marking…' : 'Mark expired'}
+                  </button>
+                </div>}
                 <div className="service-check" aria-live="polite">
                   <div className="service-check-icon" aria-hidden="true">{ledger ? ledger.service_feasible ? '✓' : '!' : '…'}</div>
                   <div><span className="service-label">SERVICE CHECK</span><strong>{ledger ? ledger.service_feasible ? 'Feasible for this step' : 'At risk' : 'Awaiting committed step'}</strong><p>{ledger ? 'Recorded by the deterministic dispatch result.' : 'The API records service feasibility when the step is committed.'}</p></div>

@@ -1,6 +1,7 @@
 import unittest
+from dataclasses import replace
 
-from simulation import AlreadyCommitted, Pack, Reservation, Simulation, StalePreview
+from simulation import AlreadyCommitted, InvalidPreview, Pack, Reservation, Simulation, StalePreview
 from scenarios import appendix_a
 
 
@@ -109,6 +110,30 @@ class AppendixATest(unittest.TestCase):
         entry = sim.commit(replanned)
         self.assertLessEqual(entry.export_kw, 1.0)
         self.assertEqual(len(sim.ledger), 1)
+
+    def test_expired_telemetry_invalidates_preview_and_commits_zero_export(self) -> None:
+        sim = appendix_a()
+        old_preview = sim.preview()
+        self.assertEqual(old_preview.export_kw, 3.0)
+
+        sim.expire_telemetry()
+
+        self.assertTrue(sim.telemetry_expired)
+        self.assertEqual(sim.site_export_kw, 3.0)
+        self.assertEqual(sim.effective_site_export_kw, 0.0)
+        self.assertEqual(sim.version, 1)
+        with self.assertRaises(StalePreview):
+            sim.commit(old_preview)
+
+        safe_preview = sim.preview()
+        self.assertEqual(safe_preview.export_kw, 0.0)
+        self.assertTrue(safe_preview.service_feasible)
+        forged_export = replace(safe_preview, export_kw=0.01)
+        with self.assertRaisesRegex(InvalidPreview, "site power limit"):
+            sim.commit(forged_export, planned=True)
+        entry = sim.commit(safe_preview)
+        self.assertEqual(entry.export_kw, 0.0)
+        self.assertTrue(entry.service_feasible)
 
     def test_reservation_replans_and_commits_once(self) -> None:
         sim = appendix_a()

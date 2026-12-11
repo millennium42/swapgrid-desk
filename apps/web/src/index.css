@@ -79,6 +79,8 @@ input:focus-visible { outline:3px solid var(--gold); outline-offset:3px; }
 .site-export-limit-form input:focus-visible { border-color:var(--gold); }
 .site-export-limit-form .button { min-height:35px; padding:0 10px; font-size:10px; }
 .site-export-limit-form .action-copy p strong { color:var(--text); font-size:10px; }
+.telemetry-fallback { border-color:rgba(255,211,146,.45); background:rgba(92,65,21,.18); }
+.telemetry-expiry-control .button { white-space:nowrap; }
 .mpc-planning { margin-top:15px; padding:14px; border:1px solid #3a555e; border-radius:4px; background:#0d171e; }
 .mpc-planning-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
 .mpc-planning-heading h3 { margin:0 0 4px; color:#e4eeee; font-size:12px; }

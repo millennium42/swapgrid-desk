@@ -1,9 +1,9 @@
 # Avanço 29 — inventário de prontidão
 
-**Data da revisão:** 2026-12-10
-**Base auditada:** 80ad5a40c968ce480b6c654f0818477e83bb39fb (origin/main no início da revisão)
-**Branch:** codex/advance-29-readiness-inventory
-**Escopo:** leitura da [especificação v2.0](../spec/SwapGrid-Desk-Spec-Zyrelyx.md), código atual e relatórios/evidências dos avanços 9–28. Este avanço produz somente este inventário; não altera o produto nem executa a suíte.
+**Data da revisão:** 2026-12-11
+**Base auditada:** 93e3e7a16e6f5dbe336bcb2ba930490208d1babc (origin/main no início do avanço 33; Stage32)
+**Branch:** codex/advance-33-s07-stale-telemetry
+**Escopo:** leitura da [especificação v2.0](../spec/SwapGrid-Desk-Spec-Zyrelyx.md), código e relatórios/evidências dos avanços 9–33. Este avanço atualiza a evidência de S07; o produto continua sintético/local.
 
 ## Definição verificável de prontidão
 
@@ -50,7 +50,7 @@ COMPLETO significa que a evidência existente cobre a unidade no perfil sintéti
 | COMPLETO | S04 | Pack de família incompatível não atende nem contabiliza o swap; o risco fica explícito. | [test_simulation.py](../../test_simulation.py): rejeição de família incorreta; [advance 10](advance-10-swap-lifecycle.md). |
 | PARCIAL | S05 | A redução dinâmica do limite agora tem evento durável/idempotente, invalidação da decisão anterior e replanejamento/commit sob o novo teto. Falha de baia, quarentena e todas as combinações ainda não compõem um aceite conjunto. | [test_simulation.py](../../test_simulation.py), [test_api.py](../../test_api.py), [advance 10](advance-10-swap-lifecycle.md), [advance 18](advance-18-command-continuity.md), [avanço 32](advance-32-s05-site-limit.md). |
 | COMPLETO | S06 | Reserva firme subcarregada causa compra para preservar atendimento antes de venda. | [test_simulation.py](../../test_simulation.py): reserva subcarregada compra antes de exportar; [test_mpc.py](../../test_mpc.py): reserva inviável reportada. |
-| PARCIAL | S07 | Fallback do modelo, reserva inviável e limites conservadores têm evidência local. Expiração de telemetria/feed e todas as regras de dado não confiável não são modeladas como fluxo completo. | [advance 14](advance-14-health-capacity.md), [advance 20](advance-20-routing-implementation.md), [advance 28](advance-28-health-provider.md), [simulation.py](../../simulation.py). |
+| PARCIAL | S07 | Fallback do modelo, reserva inviável e limites conservadores têm evidência local. O avanço 33 acrescenta evento sintético explícito `telemetry.expired`, persistência/versionamento, invalidação e exportação zero com motivo observável; fila inviável e demais variantes de dado não confiável ainda não formam um fluxo completo. | [advance 14](advance-14-health-capacity.md), [advance 20](advance-20-routing-implementation.md), [advance 28](advance-28-health-provider.md), [advance 33](advance-33-s07-stale-telemetry.md), [simulation.py](../../simulation.py), [api.py](../../api.py), [E2E/evidências](advance-33-s07-stale-telemetry-evidence/). |
 | PARCIAL | S08 | A seleção de tarifas conhecidas evita consultar preços fora da entrada corrente, mas o validador do MPC rejeita preços negativos e não há ensaio completo de preço zero/negativo, retirada de evento e sinal de preço correspondente. | [mpc.py](../../mpc.py), [scenarios.py](../../scenarios.py), [test_mpc.py](../../test_mpc.py). O limite não negativo contradiz a aceitação explícita de preço zero/negativo da spec. |
 | COMPLETO | S09 | Repetição idempotente, resposta obsoleta, fences e commit único no run são cobertos nos perfis locais. | [advance 18](advance-18-command-continuity.md), [advance 19](advance-19-postgres.md), [test_postgres_integration.py](../../test_postgres_integration.py). |
 | PARCIAL | S10 | Abstention/fallback para plano inválido e saída de provedor incompleta tem testes; falta demonstrar orçamento/timeout de solver e o caso integrado de resultado incompleto em todos os papéis. | [test_mpc.py](../../test_mpc.py), [test_provider_routing.py](../../test_provider_routing.py), [advance 24](advance-24-routing-quotas.md), [advance 28](advance-28-health-provider.md). |

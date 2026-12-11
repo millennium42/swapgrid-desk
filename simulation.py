@@ -160,6 +160,7 @@ class Simulation:
         self._validate_reservations(self.reservations)
         self.step_hours = step_hours
         self.site_export_kw = site_export_kw
+        self.telemetry_expired = False
         self.site_import_kw = site_import_kw
         self.sell_price_brl_per_kwh = sell_price_brl_per_kwh
         self.buy_price_brl_per_kwh = buy_price_brl_per_kwh
@@ -198,6 +199,18 @@ class Simulation:
     def _ensure_open(self) -> None:
         if self.committed:
             raise AlreadyCommitted("this step already has a ledger entry")
+
+    @property
+    def effective_site_export_kw(self) -> float:
+        return 0.0 if self.telemetry_expired else self.site_export_kw
+
+    def expire_telemetry(self) -> None:
+        """Apply an explicit synthetic operator event; no age threshold is inferred."""
+        self._ensure_open()
+        if self.telemetry_expired:
+            raise ValueError("telemetry is already marked expired")
+        self.telemetry_expired = True
+        self.version += 1
 
     def add_reservation(self, reservation: Reservation) -> None:
         """Bind the first free pack with enough energy or charge capacity."""
@@ -352,7 +365,7 @@ class Simulation:
                 for item in self.reservations
             )
             if service_ready:
-                site_kw_left = self.site_export_kw
+                site_kw_left = self.effective_site_export_kw
                 for pack in sorted(self.packs.values(), key=lambda item: item.id):
                     if (not pack.available or pack.quarantined
                             or pack.id in assigned or site_kw_left <= 0):
@@ -410,7 +423,7 @@ class Simulation:
         if (preview.import_kw < -1e-12 or preview.export_kw < -1e-12
                 or preview.import_kwh < -1e-12 or preview.export_kwh < -1e-12
                 or preview.import_kw > self.site_import_kw + 1e-12
-                or preview.export_kw > self.site_export_kw + 1e-12):
+                or preview.export_kw > self.effective_site_export_kw + 1e-12):
             raise InvalidPreview("site power limit exceeded")
         if preview.import_kwh > 1e-12 and preview.export_kwh > 1e-12:
             raise InvalidPreview("site cannot import and export in the same step")
