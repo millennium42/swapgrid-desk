@@ -3,6 +3,7 @@
 body { min-width:320px; min-height:100vh; margin:0; background:radial-gradient(ellipse at 50% -28%,rgba(31,91,91,.15),transparent 48%),var(--canvas); }
 button { font:inherit; }
 button:focus-visible { outline:3px solid var(--gold); outline-offset:3px; }
+input:focus-visible { outline:3px solid var(--gold); outline-offset:3px; }
 .app-shell { width:min(100%,1512px); margin:0 auto; padding:0 48px; }
 .topbar { min-height:82px; display:flex; align-items:center; justify-content:space-between; gap:24px; border-bottom:1px solid var(--line-soft); }
 .brand-lockup { display:flex; align-items:center; gap:13px; }
@@ -71,6 +72,13 @@ button:focus-visible { outline:3px solid var(--gold); outline-offset:3px; }
 .action-copy h3 { margin:0 0 4px; color:#dfe8e9; font-size:11px; font-weight:600; }
 .action-copy p { margin:0; color:#a3b2b6; font-size:9px; line-height:1.45; }
 .action-block .button { min-height:34px; padding:0 10px; font-size:10px; }
+.site-export-limit-form { display:grid; grid-template-columns:minmax(0,1fr) minmax(120px,.48fr) auto; align-items:end; gap:10px; padding:14px 0; border-bottom:1px solid var(--line-soft); }
+.site-export-limit-form > div { min-width:0; }
+.site-export-limit-form label { display:grid; gap:5px; color:#aebdc1; font-size:10px; }
+.site-export-limit-form input { width:100%; min-height:35px; padding:0 9px; border:1px solid #52646b; border-radius:4px; background:#0c171e; color:var(--text); font:11px ui-monospace,Consolas,monospace; }
+.site-export-limit-form input:focus-visible { border-color:var(--gold); }
+.site-export-limit-form .button { min-height:35px; padding:0 10px; font-size:10px; }
+.site-export-limit-form .action-copy p strong { color:var(--text); font-size:10px; }
 .mpc-planning { margin-top:15px; padding:14px; border:1px solid #3a555e; border-radius:4px; background:#0d171e; }
 .mpc-planning-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
 .mpc-planning-heading h3 { margin:0 0 4px; color:#e4eeee; font-size:12px; }
@@ -295,6 +303,8 @@ h1 { margin-top:11px; font-size:33px; }
 .reservation-pack { grid-column:3; grid-row:1/span 2; }
 .reservation-withdraw { grid-column:2/-1; grid-row:3; justify-self:start; }
 .action-block { grid-template-columns:30px minmax(0,1fr); gap:8px; }
+  .site-export-limit-form { grid-template-columns:minmax(0,1fr); align-items:stretch; gap:9px; }
+  .site-export-limit-form .button { width:100%; }
 .action-icon { width:27px; height:27px; }
 .action-block .button { grid-column:2; justify-self:start; margin-top:2px; }
 .action-copy h3 { font-size:10px; }

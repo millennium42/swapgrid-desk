@@ -85,6 +85,31 @@ class AppendixATest(unittest.TestCase):
             (sim.packs, sim.reservations, sim.version, sim.swap_ledger), before,
         )
 
+    def test_runtime_site_export_limit_reduces_and_stales_preview(self) -> None:
+        sim = appendix_a()
+        original = sim.preview()
+        self.assertEqual(original.export_kw, 3.0)
+
+        sim.reduce_site_export_limit(1.0)
+        self.assertEqual(sim.site_export_kw, 1.0)
+        self.assertEqual(sim.version, 1)
+        with self.assertRaises(StalePreview):
+            sim.commit(original)
+
+        for invalid in (-0.1, float("nan"), True):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                sim.reduce_site_export_limit(invalid)
+        with self.assertRaisesRegex(ValueError, "cannot increase"):
+            sim.reduce_site_export_limit(1.01)
+        self.assertEqual(sim.site_export_kw, 1.0)
+        self.assertEqual(sim.version, 1)
+
+        replanned = sim.preview()
+        self.assertLessEqual(replanned.export_kw, 1.0)
+        entry = sim.commit(replanned)
+        self.assertLessEqual(entry.export_kw, 1.0)
+        self.assertEqual(len(sim.ledger), 1)
+
     def test_reservation_replans_and_commits_once(self) -> None:
         sim = appendix_a()
         first = sim.preview()

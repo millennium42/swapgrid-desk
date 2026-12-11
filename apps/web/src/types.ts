@@ -212,6 +212,7 @@ export interface RunSnapshot {
     sell_price_brl_per_kwh: number
   }>
   step_hours: number
+  site_export_kw: number
   packs: Pack[]
   reservations: Reservation[]
   ledger: LedgerEntry[]

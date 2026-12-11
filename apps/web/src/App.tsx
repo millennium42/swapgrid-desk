@@ -21,6 +21,7 @@ import {
   requestServiceAssessment,
   requestHealthCapacityAssessment,
   requestEvaluationRound,
+  reduceSiteExportLimit,
   setPackAvailability,
   submitRunCommand,
   withdrawReservation,
@@ -96,6 +97,11 @@ function traceSummary(item: TraceEvent) {
     const count = Number(details.corrected_interval_count ?? buys?.length ?? 1)
     return `Synthetic forecast corrected from interval ${start} for ${count} interval${count === 1 ? '' : 's'} · buy ${brl.format(Number(firstBuy))}/kWh · sell ${brl.format(Number(firstSell))}/kWh.`
   }
+  if (item.type === 'site.export_limit_reduced') {
+    const payload = (details.payload ?? {}) as Record<string, unknown>
+    return 'Maximum site export reduced to ' + String(payload.site_export_kw)
+      + ' kW; new plans use this snapshot limit.'
+  }
   if (item.type === 'pack.availability_changed') {
     const payload = (details.payload ?? {}) as Record<string, unknown>
     return `Pack ${String(payload.pack_id)} marked ${payload.available === false ? 'unavailable' : 'available'}.`
@@ -140,7 +146,7 @@ function App() {
   const [decisionState, setDecisionState] = useState<{ runId: string; result: DecisionAgentResponse } | null>(null)
   const [decisionStale, setDecisionStale] = useState(false)
   const [trace, setTrace] = useState<TraceEvent[]>([])
-  const [busy, setBusy] = useState<'start' | 'reservation' | 'withdrawal' | 'forecast' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | 'round' | null>(null)
+  const [busy, setBusy] = useState<'start' | 'reservation' | 'withdrawal' | 'forecast' | 'export-limit' | 'availability' | 'swap' | 'step' | 'plan' | 'refresh' | 'report' | 'benchmark' | 'market' | 'service' | 'health' | 'round' | null>(null)
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const [notice, setNotice] = useState('')
   const [pendingCommand, setPendingCommand] = useState<PendingCommand | null>(readPendingCommandFromSession)
@@ -156,6 +162,7 @@ function App() {
   const [forecastOffset, setForecastOffset] = useState('0')
   const [forecastBuyPrice, setForecastBuyPrice] = useState('')
   const [forecastSellPrice, setForecastSellPrice] = useState('')
+  const [siteExportLimitInput, setSiteExportLimitInput] = useState('2.00')
   const runIdRef = useRef<string | null>(sessionStorage.getItem(RUN_STORAGE_KEY))
   const runRef = useRef<RunSnapshot | null>(null)
   const candidateRef = useRef<MpcCandidateSet | null>(null)
@@ -345,7 +352,8 @@ function App() {
       : command.body.type === 'swap.fulfilled' ? 'swap'
         : command.body.type === 'pack.availability_changed' ? 'availability'
           : command.body.type === 'forecast.corrected' ? 'forecast'
-            : command.body.type === 'reservation.withdrawn' ? 'withdrawal' : 'reservation')
+            : command.body.type === 'site.export_limit_reduced' ? 'export-limit'
+              : command.body.type === 'reservation.withdrawn' ? 'withdrawal' : 'reservation')
     setFailure(null)
     setNotice('')
     try {
@@ -425,6 +433,29 @@ function App() {
     }
   }
 
+  function applySiteExportLimit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const currentRun = runRef.current
+    const siteExportKw = Number(siteExportLimitInput)
+    if (!currentRun || !Number.isFinite(siteExportKw)
+        || siteExportKw < 0 || siteExportKw > currentRun.site_export_kw) {
+      setFailure(new ApiFailure(
+        422,
+        'invalid_site_export_limit',
+        'Enter a finite, non-negative export limit no higher than the current site limit.',
+      ))
+      return
+    }
+    void runCommand(
+      'export-limit',
+      (idempotencyKey) => reduceSiteExportLimit(
+        currentRun.run_id, currentRun.snapshot_version, siteExportKw, idempotencyKey,
+      ),
+      'Site export limit reduced to ' + siteExportKw
+        + ' kW. Previous MPC candidates and decisions were invalidated.',
+    )
+  }
+
   function applyForecastCorrection(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const currentRun = runRef.current
@@ -445,7 +476,7 @@ function App() {
     )
   }
 
-  async function runCommand(kind: 'reservation' | 'withdrawal' | 'forecast' | 'availability' | 'swap' | 'step', action: (idempotencyKey: string) => CommandRequest, success: string) {
+  async function runCommand(kind: 'reservation' | 'withdrawal' | 'forecast' | 'export-limit' | 'availability' | 'swap' | 'step', action: (idempotencyKey: string) => CommandRequest, success: string) {
     const currentRun = runRef.current
     if (!currentRun || stepInFlightRef.current || playbackRef.current || pendingCommandRef.current) return
     rememberKeyboardFocus()
@@ -1239,6 +1270,27 @@ function App() {
                     {busy === 'availability' ? 'Updating…' : unavailableC ? 'Mark available' : 'Mark unavailable'}
                   </button>
                 </div>
+                {!runComplete && <form className="site-export-limit-form" onSubmit={applySiteExportLimit} aria-label="Lower site export limit">
+                  <div className="action-copy">
+                    <h3>Site export limit</h3>
+                    <p>Current maximum · <strong>{run.site_export_kw.toFixed(2)} kW</strong>. A lower limit invalidates earlier MPC candidates and decisions.</p>
+                  </div>
+                  <label>New maximum export (kW)
+                    <input
+                      aria-label="New maximum site export power (kW)"
+                      type="number"
+                      min="0"
+                      max={run.site_export_kw}
+                      step="any"
+                      required
+                      value={siteExportLimitInput}
+                      onChange={(event) => setSiteExportLimitInput(event.target.value)}
+                    />
+                  </label>
+                  <button className="button button-secondary" type="submit" disabled={busy !== null || pendingCommand !== null || playback !== 'paused'}>
+                    {busy === 'export-limit' ? 'Lowering…' : 'Lower export limit'}
+                  </button>
+                </form>}
                 <div className="service-check" aria-live="polite">
                   <div className="service-check-icon" aria-hidden="true">{ledger ? ledger.service_feasible ? '✓' : '!' : '…'}</div>
                   <div><span className="service-label">SERVICE CHECK</span><strong>{ledger ? ledger.service_feasible ? 'Feasible for this step' : 'At risk' : 'Awaiting committed step'}</strong><p>{ledger ? 'Recorded by the deterministic dispatch result.' : 'The API records service feasibility when the step is committed.'}</p></div>

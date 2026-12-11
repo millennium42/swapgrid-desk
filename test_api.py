@@ -901,6 +901,113 @@ class ApiContractTest(unittest.TestCase):
                 "SELECT COUNT(*) FROM candidate_sets WHERE run_id = ?", (run_id,),
             ).fetchone()[0], 0)
 
+    def test_s05_site_export_limit_event_invalidates_and_replans_before_ledger(self) -> None:
+        run_id = self.create_run()
+        forecast = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "forecast.corrected",
+            "expected_version": 0,
+            "idempotency_key": "s05-profitable-current-window",
+            "start_offset": 0,
+            "buy_prices_brl_per_kwh": [0.35],
+            "sell_prices_brl_per_kwh": [10.0],
+        })
+        self.assertEqual(forecast.status_code, 200, forecast.text)
+
+        before_plan_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(before_plan_response.status_code, 201, before_plan_response.text)
+        before_plan = before_plan_response.json()
+        before_decision = self.issue_decision(run_id, before_plan)
+        selected_old = next(
+            item for item in before_plan["candidates"]
+            if item["candidate_id"] == before_decision["candidate_id"]
+        )
+        self.assertGreater(selected_old["plan"]["action"]["export_kw"], 0.5)
+
+        reduction_body = {
+            "type": "site.export_limit_reduced",
+            "expected_version": 1,
+            "idempotency_key": "s05-site-limit-reduction",
+            "site_export_kw": 0.5,
+        }
+        reduced = self.client.post(f"/v1/runs/{run_id}/events", json=reduction_body)
+        self.assertEqual(reduced.status_code, 200, reduced.text)
+        updated = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(updated["snapshot_version"], 2)
+        self.assertEqual(updated["site_export_kw"], 0.5)
+        self.assertEqual(updated["ledger"], [])
+
+        repeated = self.client.post(f"/v1/runs/{run_id}/events", json=reduction_body)
+        self.assertEqual(repeated.status_code, 200, repeated.text)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["snapshot_version"], 2)
+        trace = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        self.assertEqual(
+            sum(item["type"] == "site.export_limit_reduced" for item in trace), 1,
+        )
+        event_trace = next(item for item in trace if item["type"] == "site.export_limit_reduced")
+        self.assertEqual(event_trace["snapshot_version"], 2)
+        self.assertEqual(event_trace["details"]["payload"]["site_export_kw"], 0.5)
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM candidate_sets WHERE candidate_set_id = ?",
+                (before_plan["candidate_set_id"],),
+            ).fetchone()[0], "invalidated")
+            self.assertEqual(connection.execute(
+                "SELECT status FROM candidates WHERE candidate_id = ?",
+                (before_decision["candidate_id"],),
+            ).fetchone()[0], "invalidated")
+            self.assertEqual(connection.execute(
+                "SELECT status FROM decision_quotes WHERE decision_id = ?",
+                (before_decision["decision_id"],),
+            ).fetchone()[0], "invalidated")
+
+        stale_step = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 2,
+            "idempotency_key": "s05-stale-over-cap-choice",
+            "decision_id": before_decision["decision_id"],
+            "candidate_id": before_decision["candidate_id"],
+        })
+        self.assertEqual(stale_step.status_code, 409, stale_step.text)
+        self.assertEqual(stale_step.json()["code"], "stale_decision")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+
+        increase = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "site.export_limit_reduced",
+            "expected_version": 2,
+            "idempotency_key": "s05-reject-increase",
+            "site_export_kw": 1.5,
+        })
+        self.assertEqual(increase.status_code, 422, increase.text)
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["snapshot_version"], 2)
+
+        after_plan_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(after_plan_response.status_code, 201, after_plan_response.text)
+        after_plan = after_plan_response.json()
+        self.assertTrue(after_plan["candidates"])
+        self.assertTrue(all(
+            item["plan"]["action"]["export_kw"] <= 0.5 + 1e-9
+            for item in after_plan["candidates"]
+        ))
+        after_decision = self.issue_decision(run_id, after_plan)
+        selected_new = next(
+            item for item in after_plan["candidates"]
+            if item["candidate_id"] == after_decision["candidate_id"]
+        )
+        self.assertLessEqual(selected_new["plan"]["action"]["export_kw"], 0.5 + 1e-9)
+        committed = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 2,
+            "idempotency_key": "s05-commit-under-new-limit",
+            "decision_id": after_decision["decision_id"],
+            "candidate_id": after_decision["candidate_id"],
+        })
+        self.assertEqual(committed.status_code, 200, committed.text)
+        self.assertLessEqual(committed.json()["ledger_entry"]["export_kw"], 0.5 + 1e-9)
+        final = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(final["snapshot_version"], 3)
+        self.assertEqual(final["site_export_kw"], 0.5)
+        self.assertEqual(len(final["ledger"]), 1)
+        self.assertLessEqual(final["ledger"][0]["export_kw"], final["site_export_kw"] + 1e-9)
+
     def test_s08_forecast_correction_and_withdrawal_preserve_committed_history(self) -> None:
         run_id = self.create_run()
 

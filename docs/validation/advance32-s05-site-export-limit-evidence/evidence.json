@@ -1,0 +1,174 @@
+{
+  "schema": "swapgrid.advance32.s05.site-export-limit.evidence.v1",
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "run_id": "fda6b239-09fb-4b9a-962c-012e3ee2f3c4",
+  "transport": "loopback API and Vite with temporary SQLite; provider opt-in disabled; no external requests",
+  "synthetic": true,
+  "base_commit": "102618ea72364a4afcb0eef9888156a694738129",
+  "fixture": {
+    "tariff_correction": {
+      "buy_brl_per_kwh": 0.35,
+      "sell_brl_per_kwh": 10
+    },
+    "tariff_note": "Synthetic stress value used to emit an observable old 1 kW export quote; it is not a physical or market realism claim.",
+    "initial_site_export_kw": 3,
+    "reduced_site_export_kw": 0.5
+  },
+  "old_plan": {
+    "candidate_set_id": "ecfc6389-2301-4a21-9a1f-f9c87a42a145",
+    "selected_candidate_id": "d7784023-4860-4268-a421-71c4f756b683",
+    "selected_criterion": "ADJUSTED_MARGIN",
+    "selected_export_kw": 1,
+    "old_quote_exceeds_revised_limit": true
+  },
+  "event": {
+    "type": "site.export_limit_reduced",
+    "idempotency_key": "web-ea24648f-25fd-4b57-8f3f-932e7f78d6f3",
+    "command_id": "73585124-2a78-430e-b08d-f8fb3d604edd",
+    "status": "applied",
+    "snapshot_version": 2,
+    "durable_trace_count": 1,
+    "idempotent_retry_reused_command": true
+  },
+  "stale_choice": {
+    "command_id": "65628624-1f55-4830-9b18-bcdb919204f3",
+    "status": "rejected",
+    "code": "stale_decision",
+    "ledger_rows_after_rejection": 0
+  },
+  "replanned_candidates": [
+    {
+      "candidate_id": "3ea52229-d89d-4cbc-82a6-63ca7f0cce72",
+      "criterion_id": "SERVICE_CONSERVATIVE",
+      "export_kw": 0
+    },
+    {
+      "candidate_id": "46c1182a-dac6-44c1-af2c-cfa1422c6a2b",
+      "criterion_id": "ADJUSTED_MARGIN",
+      "export_kw": 0.5
+    }
+  ],
+  "commit": {
+    "selected_candidate_id": "46c1182a-dac6-44c1-af2c-cfa1422c6a2b",
+    "selected_export_kw": 0.5,
+    "committed_export_kw": 0.5,
+    "committed_limit_kw": 0.5,
+    "snapshot_version": 3,
+    "ledger_rows": 1
+  },
+  "command_receipts": [
+    {
+      "command_id": "7e943ce4-fa2f-4153-8a80-7b81bec84108",
+      "status": "applied",
+      "receipt_status_code": 200,
+      "ledger_entry": {
+        "allocations": [
+          {
+            "energy_after_kwh": 2.861111111111111,
+            "energy_removed_kwh": 0.1388888888888889,
+            "export_kwh": 0.125,
+            "pack_id": "C",
+            "power_kw": 0.5
+          }
+        ],
+        "buy_price_brl_per_kwh": 0.35,
+        "charge_allocations": [],
+        "cursor": 0,
+        "export_kw": 0.5,
+        "export_kwh": 0.125,
+        "import_kw": 0,
+        "import_kwh": 0,
+        "margin_brl": 1.2416666666666667,
+        "mode": "export",
+        "sell_price_brl_per_kwh": 10,
+        "service_feasible": true,
+        "tariff_profile_version": "appendix-a-variant-synthetic-v2",
+        "version": 2,
+        "virtual_time": "2026-01-01T17:00:00Z"
+      }
+    }
+  ],
+  "keyboard": {
+    "export_limit_input_desktop": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    },
+    "commit_button_mobile": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    }
+  },
+  "viewports": {
+    "replanned_desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentClientWidth": 1280,
+      "documentScrollWidth": 1280,
+      "bodyClientWidth": 1280,
+      "bodyScrollWidth": 1280,
+      "horizontalOverflow": false
+    },
+    "replanned_mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    },
+    "commit_mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    }
+  },
+  "screenshots": [
+    {
+      "file": "s05-control-desktop-1280x720.png",
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "sha256": "5886d51f50aa2100e50a238d6984d273ceed5bd15565720e24d3bb148dcf9a92"
+    },
+    {
+      "file": "s05-control-mobile-360x800.png",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "sha256": "1e0f2000bf0dbe0f72f077955353383e95b81d85419e39415e83a973a15a0a48"
+    },
+    {
+      "file": "s05-commit-mobile-360x800.png",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "sha256": "0aac9dc0131a06654d68048bc8e9fd59387e31aa2f8ed3c647805dbcb1526224"
+    }
+  ],
+  "browser_page_errors": [],
+  "browser_console_errors": [],
+  "observed_request_origins": [
+    "http://127.0.0.1:55592",
+    "http://127.0.0.1:55591"
+  ],
+  "provider_calls": 0
+}

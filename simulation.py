@@ -231,6 +231,18 @@ class Simulation:
         self.reservations = updated
         self.version += 1
 
+    def reduce_site_export_limit(self, site_export_kw: float) -> None:
+        """Lower the synthetic site's export ceiling and invalidate prior previews."""
+        self._ensure_open()
+        if (isinstance(site_export_kw, bool)
+                or not isinstance(site_export_kw, (int, float))
+                or not math.isfinite(site_export_kw) or site_export_kw < 0):
+            raise ValueError("site export limit must be a finite non-negative number")
+        if site_export_kw > self.site_export_kw:
+            raise ValueError("site export limit cannot increase")
+        self.site_export_kw = float(site_export_kw)
+        self.version += 1
+
     def set_pack_available(self, pack_id: str, available: bool) -> None:
         self._ensure_open()
         if type(available) is not bool:

@@ -192,6 +192,20 @@ export function addExampleReservation(runId: string, expectedVersion: number, id
     } }
 }
 
+export function reduceSiteExportLimit(
+  runId: string,
+  expectedVersion: number,
+  siteExportKw: number,
+  idempotencyKey = key(),
+): CommandRequest {
+  return { runId, endpoint: 'events', idempotencyKey, body: {
+      type: 'site.export_limit_reduced',
+      expected_version: expectedVersion,
+      idempotency_key: idempotencyKey,
+      site_export_kw: siteExportKw,
+    } }
+}
+
 export function setPackAvailability(runId: string, expectedVersion: number, available: boolean, idempotencyKey = key()): CommandRequest {
   return { runId, endpoint: 'events', idempotencyKey, body: {
       type: 'pack.availability_changed',

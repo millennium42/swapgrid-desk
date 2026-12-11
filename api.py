@@ -320,6 +320,7 @@ ReservationId = Annotated[
 ]
 DueAt = Annotated[StrictStr, StringConstraints(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 EnergyKwh = Annotated[StrictInt | StrictFloat, Field(ge=0, le=10, allow_inf_nan=False)]
+PowerKw = Annotated[StrictInt | StrictFloat, Field(ge=0, allow_inf_nan=False)]
 TariffBrlPerKwh = Annotated[StrictInt | StrictFloat, Field(allow_inf_nan=False)]
 UuidToken = Annotated[
     StrictStr,
@@ -1339,10 +1340,17 @@ class ReservationWithdrawnEvent(StrictRequest):
     reservation_id: ReservationId
 
 
+class SiteExportLimitReducedEvent(StrictRequest):
+    type: Literal["site.export_limit_reduced"]
+    expected_version: ExpectedVersion
+    idempotency_key: IdempotencyKey
+    site_export_kw: PowerKw
+
+
 EventRequest = Annotated[
     Union[
         ReservationEvent, PackAvailabilityEvent, SwapFulfilledEvent,
-        ForecastCorrectedEvent, ReservationWithdrawnEvent,
+        ForecastCorrectedEvent, ReservationWithdrawnEvent, SiteExportLimitReducedEvent,
     ],
     Field(discriminator="type"),
 ]
@@ -2759,6 +2767,7 @@ def _run_view(row: sqlite3.Row) -> dict[str, object]:
         "tariff_profile_version": state.get("tariff_profile_version"),
         "tariff_overrides": state.get("tariff_overrides", {}),
         "step_hours": state["settings"]["step_hours"],
+        "site_export_kw": state["settings"]["site_export_kw"],
         "packs": [
             {**pack, "quarantined": pack.get("quarantined", False)}
             for pack in state["packs"]
@@ -6238,6 +6247,7 @@ def create_app(db_path: Path | None = None,
                     "swap.fulfilled": SwapFulfilledEvent,
                     "forecast.corrected": ForecastCorrectedEvent,
                     "reservation.withdrawn": ReservationWithdrawnEvent,
+                    "site.export_limit_reduced": SiteExportLimitReducedEvent,
                 }
                 event_type = request_data.get("type") if isinstance(request_data, dict) else None
                 event_model = event_types.get(event_type)
@@ -6351,6 +6361,8 @@ def create_app(db_path: Path | None = None,
                          simulation.sell_price_brl_per_kwh) = _tariff_at(
                             APPENDIX_A_MPC_PROFILE, state, cursor,
                         )
+                    elif isinstance(body, SiteExportLimitReducedEvent):
+                        simulation.reduce_site_export_limit(float(body.site_export_kw))
                     elif isinstance(body, SwapFulfilledEvent):
                         reservation = next(
                             (item for item in simulation.reservations
@@ -6370,8 +6382,10 @@ def create_app(db_path: Path | None = None,
                             virtual_time=_virtual_time(APPENDIX_A_MPC_PROFILE, cursor),
                         )
                         simulation.swap_ledger[-1] = swap_entry
-                    else:
+                    elif isinstance(body, PackAvailabilityEvent):
                         simulation.set_pack_available(body.pack_id, body.available)
+                    else:
+                        raise ValueError("unsupported event type")
                 except ValueError as error:
                     raise ApiError(422, "invalid_event", str(error)) from None
                 state.update(_state_from_simulation(simulation, state["ledger"]))
