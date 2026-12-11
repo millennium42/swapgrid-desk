@@ -1,0 +1,143 @@
+{
+  "schema": "swapgrid.advance36.s07.infeasible-queue.evidence.v1",
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "run_id": "470ec495-a9ff-49f6-b89f-933f4845d579",
+  "transport": "real Microsoft Edge, loopback UI/API, temporary SQLite; browser requests restricted to loopback",
+  "providers_enabled": false,
+  "provider_calls": 0,
+  "synthetic": true,
+  "fixture": {
+    "pack_id": "C",
+    "family": "Y",
+    "starting_energy_kwh": 3,
+    "capacity_kwh": 4,
+    "max_charge_kw": 4,
+    "eta_charge": 0.9,
+    "step_hours": 0.25,
+    "max_reachable_energy_at_17_15_kwh": 3.8999999,
+    "required_energy_kwh": 4,
+    "shortfall_kwh": 0.10000009999999993,
+    "reservation_feasible": false
+  },
+  "event": {
+    "command_id": "931ff92d-7c3e-4eb8-a11f-70c1f770ba9d",
+    "status": "applied",
+    "snapshot_version": 1
+  },
+  "plan": {
+    "candidate_set_id": "e898be37-94f0-4028-93fa-6c0c2c3ca7c9",
+    "snapshot_version": 1,
+    "candidates": [
+      {
+        "criterion_id": "SERVICE_CONSERVATIVE",
+        "import_kw": 3.9999995555555556,
+        "export_kw": 0,
+        "reservation_feasible_count": 1,
+        "reservation_count": 2,
+        "reservation_shortfall_kwh": 0.10000009999999993
+      }
+    ]
+  },
+  "decision": {
+    "status": "ABSTAIN",
+    "fallback_code": "ALL_CANDIDATES_INFEASIBLE",
+    "reason_codes": [
+      "ALL_CANDIDATES_INFEASIBLE"
+    ],
+    "decision_id": null,
+    "candidate_id": null,
+    "visible_alerts": [
+      "The Decisor abstained (ALL_CANDIDATES_INFEASIBLE)",
+      "Every candidate fails the service feasibility gate",
+      "No export is approved"
+    ]
+  },
+  "side_effects": {
+    "snapshot_version_before_decision": 1,
+    "snapshot_version_after_decision": 1,
+    "cursor_before_decision": 0,
+    "cursor_after_decision": 0,
+    "ledger_rows_before_decision": 0,
+    "ledger_rows_after_decision": 0,
+    "step_post_count": 0,
+    "candidate_sets": 1,
+    "decision_quotes": 0,
+    "step_commands": 0,
+    "trace_types": [
+      "run.created",
+      "reservation.created",
+      "plan.set_created"
+    ]
+  },
+  "keyboard": {
+    "advance_desktop": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    },
+    "advance_mobile": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    }
+  },
+  "viewports": {
+    "alert_desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentClientWidth": 1280,
+      "documentScrollWidth": 1280,
+      "bodyClientWidth": 1280,
+      "bodyScrollWidth": 1280,
+      "horizontalOverflow": false
+    },
+    "alert_mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    }
+  },
+  "screenshots": [
+    {
+      "file": "infeasible-queue-desktop-1280x720.png",
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "sha256": "fea064ec661a233b0924f1be0ceb80ea3cd7dc898f868c4913c2f418ee0c37c8"
+    },
+    {
+      "file": "infeasible-queue-mobile-360x800.png",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "sha256": "559808005709b3fae55a2f4903ea32fab8e03d5d69c900966f183bf142fb91c9"
+    }
+  ],
+  "browser_page_errors": [],
+  "browser_console_errors": [],
+  "observed_request_origins": [
+    "http://127.0.0.1:57495",
+    "http://127.0.0.1:57494"
+  ],
+  "cleanup": {
+    "temporary_ports": [
+      57494,
+      57495
+    ],
+    "remaining_listeners": [],
+    "database_removed": true
+  }
+}

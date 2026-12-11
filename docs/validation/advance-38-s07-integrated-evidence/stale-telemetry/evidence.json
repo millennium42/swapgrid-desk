@@ -1,0 +1,174 @@
+{
+  "schema": "swapgrid.advance33.s07.stale-telemetry.evidence.v1",
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "run_id": "22c7d82d-d50c-42c9-a1a8-6f01ce2420e9",
+  "transport": "loopback UI and API with temporary SQLite; providers disabled; browser requests restricted to loopback",
+  "synthetic": true,
+  "base_commit": "93e3e7a16e6f5dbe336bcb2ba930490208d1babc",
+  "age_threshold": null,
+  "telemetry_event": "explicit synthetic operator/scenario event; no physical sensor or inferred age",
+  "fixture": {
+    "tariff_correction": {
+      "buy_brl_per_kwh": 0.35,
+      "sell_brl_per_kwh": 10
+    },
+    "tariff_note": "Synthetic stress value used to produce an observable pre-expiry export plan; it is not a market or physical realism claim.",
+    "initial_site_export_kw": 3
+  },
+  "old_plan": {
+    "candidate_set_id": "f04cce05-7f05-4c86-bfe6-3a5dc0ee6029",
+    "selected_candidate_id": "242c3020-bd00-45ce-861c-92ce5347da9a",
+    "selected_criterion": "ADJUSTED_MARGIN",
+    "selected_export_kw": 1,
+    "invalidated_by_event": true
+  },
+  "event": {
+    "type": "telemetry.expired",
+    "idempotency_key": "web-c5c54851-b981-4819-ba78-00f2cd9affe7",
+    "command_id": "ca807cb9-3ace-4cb3-8d62-f8b370ddd95f",
+    "status": "applied",
+    "snapshot_version": 2,
+    "durable_trace_count": 1,
+    "idempotent_retry_reused_command": true,
+    "fallback_mode": "EXPORT_ZERO",
+    "fallback_reason": "telemetry_expired"
+  },
+  "stale_choice": {
+    "command_id": "43b322ad-f30e-4f3c-a049-67308242ad1a",
+    "status": "rejected",
+    "code": "stale_decision",
+    "ledger_rows_after_rejection": 0
+  },
+  "replanned_candidates": [
+    {
+      "candidate_id": "53f8f910-1716-4c9e-be43-f31cbd450672",
+      "criterion_id": "SERVICE_CONSERVATIVE",
+      "export_kw": 0,
+      "service": {
+        "reservation_feasible_count": 1,
+        "reservation_eligible_count": 1,
+        "reservation_count": 1,
+        "reservation_shortfall_kwh": 0,
+        "first_action_feasible": true
+      }
+    }
+  ],
+  "commit": {
+    "selected_candidate_id": "53f8f910-1716-4c9e-be43-f31cbd450672",
+    "selected_export_kw": 0,
+    "committed_export_kw": 0,
+    "configured_site_export_kw": 3,
+    "effective_site_export_kw": 0,
+    "service_feasible": true,
+    "snapshot_version": 3,
+    "ledger_rows": 1
+  },
+  "command_receipts": [
+    {
+      "command_id": "94889368-12de-42be-b1a8-20887c004f63",
+      "status": "applied",
+      "receipt_status_code": 200,
+      "ledger_entry": {
+        "allocations": [],
+        "buy_price_brl_per_kwh": 0.35,
+        "charge_allocations": [],
+        "cursor": 0,
+        "export_kw": 0,
+        "export_kwh": 0,
+        "import_kw": 0,
+        "import_kwh": 0,
+        "margin_brl": 0,
+        "mode": "hold",
+        "sell_price_brl_per_kwh": 10,
+        "service_feasible": true,
+        "tariff_profile_version": "appendix-a-variant-synthetic-v2",
+        "version": 2,
+        "virtual_time": "2026-01-01T17:00:00Z"
+      }
+    }
+  ],
+  "keyboard": {
+    "telemetry_expired_desktop": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    },
+    "commit_button_mobile": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    }
+  },
+  "viewports": {
+    "fallback_desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentClientWidth": 1280,
+      "documentScrollWidth": 1280,
+      "bodyClientWidth": 1280,
+      "bodyScrollWidth": 1280,
+      "horizontalOverflow": false
+    },
+    "fallback_mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    },
+    "commit_mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    }
+  },
+  "screenshots": [
+    {
+      "file": "telemetry-fallback-desktop-1280x720.png",
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "sha256": "da1d31c1788b973cfcf8338d00c7515e33b4896f1a19cc56e4c5c8fc9747ac37"
+    },
+    {
+      "file": "telemetry-fallback-mobile-360x800.png",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "sha256": "ed72fca246876726736b30b8cf7d2d72dff274740dc1494bfb46a59f555f8346"
+    },
+    {
+      "file": "zero-export-commit-mobile-360x800.png",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "sha256": "1d5d30ec9e79c31cddd090cc9d29ca9ae9ceaa8156d954b28efa9f7e1e5827d5"
+    }
+  ],
+  "browser_page_errors": [],
+  "browser_console_errors": [],
+  "observed_request_origins": [
+    "http://127.0.0.1:57441",
+    "http://127.0.0.1:57440"
+  ],
+  "provider_opt_in": false,
+  "provider_calls": 0
+}

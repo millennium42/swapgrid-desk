@@ -10,7 +10,8 @@ import { chromium } from 'playwright-core'
 
 const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoDir = path.resolve(webDir, '..', '..')
-const evidenceDir = path.join(repoDir, 'docs', 'validation', 'advance-37-s07-model-failure-evidence')
+const evidenceDir = path.resolve(process.env.SWAPGRID_E2E_EVIDENCE_DIR
+  ?? path.join(repoDir, 'docs', 'validation', 'advance-37-s07-model-failure-evidence'))
 const browserPath = [process.env.SWAPGRID_BROWSER_PATH,
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe']
@@ -160,12 +161,16 @@ try {
     browser: 'Microsoft Edge', browser_version: browser.version(),
     transport: 'loopback UI/API, temporary SQLite; providers disabled and no provider calls',
     model_unavailable_injected: 'deterministic fallback stub', run_id: runId,
+    state: { snapshot_version_before: before.snapshot_version,
+      snapshot_version_after: after.snapshot_version,
+      cursor_before: before.cursor, cursor_after: after.cursor },
     fallback: { mode: 'HOLD', effective_export_kw: 0, reason_code: 'MODEL_UNAVAILABLE',
       post_hold_dispatch_requests: actionsAfterHold.length, step_commands: db.steps,
       ledger_rows: after.ledger.length, quote_status_counts: db.quotes },
     keyboard: { desktop: keyboardDesktop, mobile: keyboardMobile },
     viewports: { desktop, mobile },
     screenshots: [desktopFile, mobileFile].map((file) => ({ file: path.basename(file),
+      viewport: file.includes('desktop') ? { width: 1280, height: 720 } : { width: 360, height: 800 },
       sha256: createHash('sha256').update(readFileSync(file)).digest('hex') })),
     browser_errors: errors, observed_origins: origins, temporary_ports: ports }
 } finally {

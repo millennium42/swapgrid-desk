@@ -1,0 +1,87 @@
+{
+  "schema": "swapgrid.advance37.s07.model-failure.evidence.v1",
+  "browser": "Microsoft Edge",
+  "browser_version": "158.0.4370.61",
+  "transport": "loopback UI/API, temporary SQLite; providers disabled and no provider calls",
+  "model_unavailable_injected": "deterministic fallback stub",
+  "run_id": "88b5becb-eb91-48ae-8b5e-2fcc152ae8e7",
+  "state": {
+    "snapshot_version_before": 0,
+    "snapshot_version_after": 0,
+    "cursor_before": 0,
+    "cursor_after": 0
+  },
+  "fallback": {
+    "mode": "HOLD",
+    "effective_export_kw": 0,
+    "reason_code": "MODEL_UNAVAILABLE",
+    "post_hold_dispatch_requests": 0,
+    "step_commands": 0,
+    "ledger_rows": 0,
+    "quote_status_counts": [
+      [
+        "invalidated",
+        1
+      ]
+    ]
+  },
+  "keyboard": {
+    "desktop": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px"
+    },
+    "mobile": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px"
+    }
+  },
+  "viewports": {
+    "desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentWidth": 1280,
+      "bodyWidth": 1280,
+      "horizontalOverflow": false
+    },
+    "mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentWidth": 360,
+      "bodyWidth": 360,
+      "horizontalOverflow": false
+    }
+  },
+  "screenshots": [
+    {
+      "file": "model-failure-desktop-1280x720.png",
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "sha256": "94e1011a1a9547660619a84b54264f1e3af959a5fcebf3b670dd1178f536dc94"
+    },
+    {
+      "file": "model-failure-mobile-360x800.png",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "sha256": "e91344f8d2f8c823c1de6daab9d2ecc8aedbef0b2712a1987b1759a98351ddc6"
+    }
+  ],
+  "browser_errors": [],
+  "observed_origins": [
+    "http://127.0.0.1:57544"
+  ],
+  "temporary_ports": [
+    57543,
+    57544
+  ],
+  "database_removed": true
+}
