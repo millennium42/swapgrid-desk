@@ -101,6 +101,8 @@ class AppendixATest(unittest.TestCase):
         self.assertEqual(sim.preview(), first)
 
         sim.add_reservation(Reservation("swap-b", "X", "17:15", 4.25))
+        self.assertEqual({item.id: item.pack_id for item in sim.reservations},
+                         {"swap-a": "A", "swap-b": "B"})
         with self.assertRaises(StalePreview):
             sim.commit(first)
 
@@ -118,6 +120,29 @@ class AppendixATest(unittest.TestCase):
         with self.assertRaises(AlreadyCommitted):
             sim.commit(first)
         self.assertEqual(len(sim.ledger), 1)
+
+        next_step = Simulation(
+            packs=tuple(sim.packs.values()),
+            reservations=tuple(sim.reservations),
+            step_hours=sim.step_hours,
+            site_export_kw=sim.site_export_kw,
+            sell_price_brl_per_kwh=sim.sell_price_brl_per_kwh,
+            export_fee_brl_per_kwh=sim.export_fee_brl_per_kwh,
+            wear_brl_per_dc_kwh=sim.wear_brl_per_dc_kwh,
+            site_import_kw=sim.site_import_kw,
+            buy_price_brl_per_kwh=sim.buy_price_brl_per_kwh,
+        )
+        next_step.set_pack_available("C", False)
+        safe = next_step.preview()
+        self.assertEqual(safe.export_kw, 0)
+        self.assertEqual(safe.export_kwh, 0)
+        self.assertEqual(safe.allocations, ())
+        self.assertTrue(safe.service_feasible)
+        safe_entry = next_step.commit(safe)
+        self.assertEqual(safe_entry.export_kwh, 0)
+        self.assertEqual({item.id: item.pack_id for item in next_step.reservations},
+                         {"swap-a": "A", "swap-b": "B"})
+        self.assertEqual(len(next_step.ledger), 1)
 
     def test_losing_c_blocks_export_and_preserves_reservations(self) -> None:
         sim = appendix_a()

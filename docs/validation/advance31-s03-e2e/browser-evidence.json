@@ -1,0 +1,467 @@
+{
+  "schema": "swapgrid.advance31.s03.appendix-a.evidence.v1",
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "run_id": "432e6f67-741a-4796-ae1a-8a38ee697883",
+  "transport": "loopback API and Vite, temporary SQLite; provider flags disabled; no external requests",
+  "fixture": {
+    "virtual_time_before_first_tick": "2026-01-01T17:00:00Z",
+    "step_hours": 0.25,
+    "corrected_current_tariff": {
+      "buy_price_brl_per_kwh": 1.6,
+      "sell_price_brl_per_kwh": 1.2
+    },
+    "initial_packs": {
+      "A": {
+        "family": "X",
+        "energy_kwh": 4.4,
+        "min_residual_kwh": 4.25,
+        "eta_discharge": 0.9,
+        "available": true
+      },
+      "B": {
+        "family": "X",
+        "energy_kwh": 4.6,
+        "min_residual_kwh": 4,
+        "eta_discharge": 0.9,
+        "available": true
+      },
+      "C": {
+        "family": "Y",
+        "energy_kwh": 3,
+        "min_residual_kwh": 2.5,
+        "eta_discharge": 0.9,
+        "available": true
+      }
+    },
+    "one_step_ledger_rows_before_event": 0
+  },
+  "mpc_horizon_note": "The UI plan is a 32-interval rolling MPC candidate set. The pre-event candidate actions below are recorded as observed; the Appendix A B=2/C=1 preview is asserted by the separate one-step Simulation regression.",
+  "mpc_before_reservation": {
+    "candidate_set_id": "dc21a2ee-de67-48bb-a57b-04a6d6f736cf",
+    "candidate_set_hash": "c9dfa952a56a3c5cf2128b2af5edbe9283f2a2a4a8c4f2f411359be2988f57c0",
+    "input_hash": "3d8362a577c522d35603cb55a919963ce642c36c22938e5dd2ebe243a2b19a5d",
+    "candidate_hashes": {
+      "6de0a3d0-2e3f-470e-a48e-1e2fe5667cd4": "b87465b6425717d81728b8b4ae997153b37320eab687c008de994bfd97f70619",
+      "52163f35-7b05-4437-9255-76c2e1ff6088": "14d1fcc83cfe8ff65a4fc956eda9bb2a53227374713d3fc6595d6eed72f57a3c"
+    },
+    "candidates": [
+      {
+        "candidate_id": "6de0a3d0-2e3f-470e-a48e-1e2fe5667cd4",
+        "criterion_id": "SERVICE_CONSERVATIVE",
+        "action": {
+          "packs": [
+            {
+              "pack_id": "A",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "B",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "C",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            }
+          ],
+          "import_kw": 0,
+          "export_kw": 0
+        },
+        "action_economics": {
+          "purchase_cost_brl": 0,
+          "sale_revenue_brl": 0,
+          "export_fees_brl": 0,
+          "synthetic_wear_brl": 0,
+          "net_margin_brl": 0
+        }
+      },
+      {
+        "candidate_id": "52163f35-7b05-4437-9255-76c2e1ff6088",
+        "criterion_id": "ADJUSTED_MARGIN",
+        "action": {
+          "packs": [
+            {
+              "pack_id": "A",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "B",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "C",
+              "charge_kw": 0,
+              "discharge_kw": 1
+            }
+          ],
+          "import_kw": 0,
+          "export_kw": 1
+        },
+        "action_economics": {
+          "purchase_cost_brl": 0,
+          "sale_revenue_brl": 0.3,
+          "export_fees_brl": 0,
+          "synthetic_wear_brl": 0.016666666666666666,
+          "net_margin_brl": 0.2833333333333333
+        }
+      }
+    ],
+    "decision_id": "017cde3f-5068-458e-9930-ab50a59d4735",
+    "selected_candidate_id": "52163f35-7b05-4437-9255-76c2e1ff6088"
+  },
+  "reservation": {
+    "id": "swap-b",
+    "family": "X",
+    "due_at": "17:15",
+    "min_energy_kwh": 4.25,
+    "assigned_pack_id": "B",
+    "old_plan_decision": {
+      "status": 200,
+      "decision": "ABSTAIN",
+      "fallback_code": "STALE_PLAN"
+    },
+    "ledger_rows_before_replan": 0
+  },
+  "replanned_mpc": {
+    "candidate_set_id": "b537db20-7ec5-4bc1-b0f3-cbb8f0ed90fc",
+    "candidate_set_hash": "92d27452d28e1b14d0e730f162c9aca449df15a507c112cb752c216850d0689d",
+    "input_hash": "b35d938048373d5292a762b41f51b1c4807520d2e70635eba4833a020878f098",
+    "candidate_hashes": {
+      "92d8e57e-b4b3-40e4-9a87-34b64abd9813": "007d76ad9d7c9d7c2b49760de84ba6e7bf17b97657d8ac94aaf1bee712e8293d",
+      "7e174186-a682-4935-9f5a-4aa31a46aaf9": "275366bd6683e96a5ff462c90830464cb2bebff7c76f68059626bed177858399"
+    },
+    "candidates": [
+      {
+        "candidate_id": "92d8e57e-b4b3-40e4-9a87-34b64abd9813",
+        "criterion_id": "SERVICE_CONSERVATIVE",
+        "action": {
+          "packs": [
+            {
+              "pack_id": "A",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "B",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "C",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            }
+          ],
+          "import_kw": 0,
+          "export_kw": 0
+        },
+        "action_economics": {
+          "purchase_cost_brl": 0,
+          "sale_revenue_brl": 0,
+          "export_fees_brl": 0,
+          "synthetic_wear_brl": 0,
+          "net_margin_brl": 0
+        }
+      },
+      {
+        "candidate_id": "7e174186-a682-4935-9f5a-4aa31a46aaf9",
+        "criterion_id": "ADJUSTED_MARGIN",
+        "action": {
+          "packs": [
+            {
+              "pack_id": "A",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "B",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "C",
+              "charge_kw": 0,
+              "discharge_kw": 1
+            }
+          ],
+          "import_kw": 0,
+          "export_kw": 1
+        },
+        "action_economics": {
+          "purchase_cost_brl": 0,
+          "sale_revenue_brl": 0.3,
+          "export_fees_brl": 0,
+          "synthetic_wear_brl": 0.016666666666666666,
+          "net_margin_brl": 0.2833333333333333
+        }
+      }
+    ],
+    "decision_id": "4172c29e-cf0b-4719-abf2-21c31d10e67a",
+    "selected_candidate_id": "7e174186-a682-4935-9f5a-4aa31a46aaf9",
+    "first_tick_ledger_rows": 1,
+    "first_tick_entry": {
+      "allocations": [
+        {
+          "energy_after_kwh": 2.7222222222222223,
+          "energy_removed_kwh": 0.2777777777777778,
+          "export_kwh": 0.25,
+          "pack_id": "C",
+          "power_kw": 1
+        }
+      ],
+      "buy_price_brl_per_kwh": 1.6,
+      "charge_allocations": [],
+      "cursor": 0,
+      "export_kw": 1,
+      "export_kwh": 0.25,
+      "import_kw": 0,
+      "import_kwh": 0,
+      "margin_brl": 0.2833333333333333,
+      "mode": "export",
+      "sell_price_brl_per_kwh": 1.2,
+      "service_feasible": true,
+      "tariff_profile_version": "appendix-a-variant-synthetic-v2",
+      "version": 2,
+      "virtual_time": "2026-01-01T17:00:00Z"
+    },
+    "step_committed_events_at_first_tick": 1
+  },
+  "failure_c": {
+    "available_after_event": false,
+    "reservations_after_event": [
+      {
+        "id": "swap-a",
+        "pack_id": "A"
+      },
+      {
+        "id": "swap-b",
+        "pack_id": "B"
+      }
+    ],
+    "candidate_set_id": "31dbc998-b343-4463-86ea-a1fadc9fd045",
+    "candidate_set_hash": "2898a9613e44b4915024e05ff4bc17ed4f74fcec7631e9142277456cadd58a36",
+    "candidates": [
+      {
+        "candidate_id": "0df576b3-e915-4a2d-b65c-ad11b77af18d",
+        "criterion_id": "SERVICE_CONSERVATIVE",
+        "action": {
+          "packs": [
+            {
+              "pack_id": "A",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "B",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            },
+            {
+              "pack_id": "C",
+              "charge_kw": 0,
+              "discharge_kw": 0
+            }
+          ],
+          "import_kw": 0,
+          "export_kw": 0
+        },
+        "action_economics": {
+          "purchase_cost_brl": 0,
+          "sale_revenue_brl": 0,
+          "export_fees_brl": 0,
+          "synthetic_wear_brl": 0,
+          "net_margin_brl": 0
+        }
+      }
+    ],
+    "decision_id": "8190d744-d6a4-479c-b783-3920f096df17",
+    "safe_hold_entry": {
+      "allocations": [],
+      "buy_price_brl_per_kwh": 0.8,
+      "charge_allocations": [],
+      "cursor": 1,
+      "export_kw": 0,
+      "export_kwh": 0,
+      "import_kw": 0,
+      "import_kwh": 0,
+      "margin_brl": 0,
+      "mode": "hold",
+      "sell_price_brl_per_kwh": 0.2,
+      "service_feasible": true,
+      "tariff_profile_version": "appendix-a-variant-synthetic-v2",
+      "version": 4,
+      "virtual_time": "2026-01-01T17:15:00Z"
+    },
+    "step_committed_events_final": 2
+  },
+  "command_receipts": [
+    {
+      "focus": {
+        "visible": true,
+        "outlineStyle": "solid",
+        "outlineWidth": "3px",
+        "outlineColor": "rgb(242, 196, 119)"
+      },
+      "command_id": "63edcd62-4257-4fa7-8b1f-0ebbe699db7a",
+      "request_hash": "56e80b1d0940dedec1272daf544215c9a7d95da91a58c17f6238c50325083ca0",
+      "status": "applied",
+      "receipt_status_code": 200,
+      "receipt": {
+        "candidate_id": "7e174186-a682-4935-9f5a-4aa31a46aaf9",
+        "cursor": 1,
+        "decision_id": "4172c29e-cf0b-4719-abf2-21c31d10e67a",
+        "ledger_entry": {
+          "allocations": [
+            {
+              "energy_after_kwh": 2.7222222222222223,
+              "energy_removed_kwh": 0.2777777777777778,
+              "export_kwh": 0.25,
+              "pack_id": "C",
+              "power_kw": 1
+            }
+          ],
+          "buy_price_brl_per_kwh": 1.6,
+          "charge_allocations": [],
+          "cursor": 0,
+          "export_kw": 1,
+          "export_kwh": 0.25,
+          "import_kw": 0,
+          "import_kwh": 0,
+          "margin_brl": 0.2833333333333333,
+          "mode": "export",
+          "sell_price_brl_per_kwh": 1.2,
+          "service_feasible": true,
+          "tariff_profile_version": "appendix-a-variant-synthetic-v2",
+          "version": 2,
+          "virtual_time": "2026-01-01T17:00:00Z"
+        },
+        "metrics": {
+          "export_kwh": 0.25,
+          "import_kwh": 0,
+          "margin_brl": 0.2833333333333333
+        },
+        "run_id": "432e6f67-741a-4796-ae1a-8a38ee697883",
+        "snapshot_version": 3,
+        "status": "running",
+        "strategy": "deterministic-mpc",
+        "virtual_time": "2026-01-01T17:15:00Z"
+      }
+    },
+    {
+      "focus": {
+        "visible": true,
+        "outlineStyle": "solid",
+        "outlineWidth": "3px",
+        "outlineColor": "rgb(242, 196, 119)"
+      },
+      "command_id": "59f55fd0-7422-4d6a-a772-e501b437c34e",
+      "request_hash": "633743681b6006b9a29920c485a7560452f8e1a9c3bb49bcc1432ab8683e7bc6",
+      "status": "applied",
+      "receipt_status_code": 200,
+      "receipt": {
+        "candidate_id": "0df576b3-e915-4a2d-b65c-ad11b77af18d",
+        "cursor": 2,
+        "decision_id": "8190d744-d6a4-479c-b783-3920f096df17",
+        "ledger_entry": {
+          "allocations": [],
+          "buy_price_brl_per_kwh": 0.8,
+          "charge_allocations": [],
+          "cursor": 1,
+          "export_kw": 0,
+          "export_kwh": 0,
+          "import_kw": 0,
+          "import_kwh": 0,
+          "margin_brl": 0,
+          "mode": "hold",
+          "sell_price_brl_per_kwh": 0.2,
+          "service_feasible": true,
+          "tariff_profile_version": "appendix-a-variant-synthetic-v2",
+          "version": 4,
+          "virtual_time": "2026-01-01T17:15:00Z"
+        },
+        "metrics": {
+          "export_kwh": 0.25,
+          "import_kwh": 0,
+          "margin_brl": 0.2833333333333333
+        },
+        "run_id": "432e6f67-741a-4796-ae1a-8a38ee697883",
+        "snapshot_version": 5,
+        "status": "running",
+        "strategy": "deterministic-mpc",
+        "virtual_time": "2026-01-01T17:30:00Z"
+      }
+    }
+  ],
+  "keyboard": {
+    "forecast_correction_desktop": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    },
+    "reservation_button_mobile": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    },
+    "mark_c_unavailable_mobile": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    },
+    "replan_button_desktop": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    }
+  },
+  "viewports": {
+    "before_reservation_mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    },
+    "result_desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentClientWidth": 1280,
+      "documentScrollWidth": 1280,
+      "bodyClientWidth": 1280,
+      "bodyScrollWidth": 1280,
+      "horizontalOverflow": false
+    },
+    "result_mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    }
+  },
+  "browser_page_errors": [],
+  "browser_console_errors": [],
+  "observed_request_origins": [
+    "http://127.0.0.1:60668",
+    "http://127.0.0.1:60667"
+  ]
+}

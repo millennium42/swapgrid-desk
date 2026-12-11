@@ -37,7 +37,7 @@ from api import (
     create_app,
 )
 from mpc import MPCPlanSet, PlannedCandidate, PlanningError, plan_mpc_candidate_set
-from simulation import Pack, Simulation
+from simulation import Pack, Reservation, Simulation
 
 
 class ReceiptTestClient(TestClient):
@@ -2006,6 +2006,178 @@ class ApiContractTest(unittest.TestCase):
                 "SELECT status FROM decision_quotes WHERE decision_id = ?",
                 (decision["decision_id"],),
             ).fetchone()[0], "committed")
+
+    def test_s03_appendix_a_golden_reservation_commit_and_failed_c_replan(self) -> None:
+        run_id = self.create_run()
+
+        tariff = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "forecast.corrected",
+            "expected_version": 0,
+            "idempotency_key": "s03-appendix-a-current-tariff",
+            "start_offset": 0,
+            "buy_prices_brl_per_kwh": [1.60],
+            "sell_prices_brl_per_kwh": [1.20],
+        })
+        self.assertEqual(tariff.status_code, 200, tariff.text)
+
+        initial = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual((initial["cursor"], initial["virtual_time"]),
+                         (0, "2026-01-01T17:00:00Z"))
+        self.assertEqual(initial["step_hours"], 0.25)
+        self.assertEqual(initial["tariff_overrides"]["0"], {
+            "buy_price_brl_per_kwh": 1.60,
+            "sell_price_brl_per_kwh": 1.20,
+        })
+        initial_packs = {item["id"]: item for item in initial["packs"]}
+        self.assertEqual(
+            {pack_id: initial_packs[pack_id]["energy_kwh"] for pack_id in ("A", "B", "C")},
+            {"A": 4.40, "B": 4.60, "C": 3.00},
+        )
+        self.assertEqual(
+            {pack_id: initial_packs[pack_id]["min_residual_kwh"] for pack_id in ("A", "B", "C")},
+            {"A": 4.25, "B": 4.00, "C": 2.50},
+        )
+        self.assertTrue(all(initial_packs[pack_id]["eta_discharge"] == 0.90
+                            for pack_id in ("A", "B", "C")))
+
+        one_step = Simulation(
+            packs=tuple(Pack(**item) for item in initial["packs"]),
+            reservations=tuple(Reservation(**item) for item in initial["reservations"]),
+            step_hours=initial["step_hours"],
+            site_export_kw=3.0,
+            sell_price_brl_per_kwh=1.20,
+            export_fee_brl_per_kwh=0.0,
+            wear_brl_per_dc_kwh=0.06,
+            site_import_kw=4.0,
+            buy_price_brl_per_kwh=1.60,
+        )
+        baseline_preview = one_step.preview()
+        self.assertEqual([(item.pack_id, item.power_kw) for item in baseline_preview.allocations],
+                         [("B", 2.0), ("C", 1.0)])
+        self.assertAlmostEqual(baseline_preview.export_kwh, 0.75)
+        self.assertAlmostEqual(baseline_preview.margin_brl, 0.85, places=8)
+        self.assertAlmostEqual(baseline_preview.allocations[0].energy_after_kwh,
+                               4.0444444444, places=8)
+        self.assertAlmostEqual(baseline_preview.allocations[1].energy_after_kwh,
+                               2.7222222222, places=8)
+        self.assertEqual(initial["ledger"], [])
+
+        # Appendix A is a one-step reference; this persisted endpoint optimizes
+        # 32 forecast intervals, so its initial action remains a separate fact.
+        first_plan_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(first_plan_response.status_code, 201, first_plan_response.text)
+        first_plan = first_plan_response.json()
+        self.assertEqual((first_plan["snapshot_version"], first_plan["cursor"]), (1, 0))
+        old_decision = self.issue_decision(run_id, first_plan)
+        self.assertEqual(old_decision["decision"], "QUOTE")
+        self.assertIn(old_decision["candidate_id"], first_plan["candidate_ids"])
+
+        reservation = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "reservation.created",
+            "expected_version": 1,
+            "idempotency_key": "s03-appendix-a-reserve-x",
+            "reservation_id": "swap-b",
+            "family": "X",
+            "due_at": "17:15",
+            "min_energy_kwh": 4.25,
+        })
+        self.assertEqual(reservation.status_code, 200, reservation.text)
+        after_reservation = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual((after_reservation["snapshot_version"], after_reservation["cursor"]), (2, 0))
+        self.assertEqual(after_reservation["ledger"], [])
+        assigned = {item["id"]: item["pack_id"] for item in after_reservation["reservations"]}
+        self.assertEqual(assigned, {"swap-a": "A", "swap-b": "B"})
+
+        stale_commit = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 2,
+            "idempotency_key": "s03-appendix-a-reject-old-plan",
+            "candidate_id": old_decision["candidate_id"],
+            "decision_id": old_decision["decision_id"],
+        })
+        self.assertEqual(stale_commit.status_code, 409)
+        self.assertEqual(stale_commit.json()["code"], "stale_decision")
+        self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json()["ledger"], [])
+
+        replanned_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(replanned_response.status_code, 201, replanned_response.text)
+        replanned = replanned_response.json()
+        self.assertEqual((replanned["snapshot_version"], replanned["cursor"]), (2, 0))
+        self.assertNotEqual(replanned["candidate_set_id"], first_plan["candidate_set_id"])
+        margin_candidate = next(
+            item for item in replanned["candidates"]
+            if item["criterion_id"] == "ADJUSTED_MARGIN"
+        )
+        action = margin_candidate["plan"]["action"]
+        power = {item["pack_id"]: item["discharge_kw"] for item in action["packs"]}
+        self.assertEqual(power, {"A": 0.0, "B": 0.0, "C": 1.0})
+        self.assertEqual(action["export_kw"], 1.0)
+        self.assertAlmostEqual(action["export_kw"] * 0.25, 0.25)
+        economics = margin_candidate["plan"]["action_economics"]
+        self.assertAlmostEqual(economics["net_margin_brl"], 0.2833333333, places=8)
+
+        current_decision = self.issue_decision(run_id, replanned)
+        self.assertEqual(current_decision["decision"], "QUOTE")
+        self.assertEqual(current_decision["candidate_id"], margin_candidate["candidate_id"])
+        committed = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 2,
+            "idempotency_key": "s03-appendix-a-commit-replanned",
+            "candidate_id": current_decision["candidate_id"],
+            "decision_id": current_decision["decision_id"],
+        })
+        self.assertEqual(committed.status_code, 200, committed.text)
+        self.assertEqual(committed.json()["candidate_id"], current_decision["candidate_id"])
+        first_tick = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual((first_tick["cursor"], first_tick["snapshot_version"]), (1, 3))
+        self.assertEqual(len(first_tick["ledger"]), 1)
+        self.assertAlmostEqual(first_tick["ledger"][0]["export_kwh"], 0.25)
+        self.assertAlmostEqual(first_tick["ledger"][0]["margin_brl"], 0.2833333333, places=8)
+        self.assertEqual([item["pack_id"] for item in first_tick["ledger"][0]["allocations"]], ["C"])
+        self.assertEqual({item["id"]: item["pack_id"] for item in first_tick["reservations"]},
+                         {"swap-a": "A", "swap-b": "B"})
+        first_tick_events = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        self.assertEqual(sum(item["type"] == "step.committed" for item in first_tick_events), 1)
+
+        failed_c = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "pack.availability_changed",
+            "expected_version": 3,
+            "idempotency_key": "s03-appendix-a-fail-c",
+            "pack_id": "C",
+            "available": False,
+        })
+        self.assertEqual(failed_c.status_code, 200, failed_c.text)
+        after_failure = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual((after_failure["cursor"], after_failure["snapshot_version"]), (1, 4))
+        self.assertFalse(next(item for item in after_failure["packs"] if item["id"] == "C")["available"])
+        self.assertEqual({item["id"]: item["pack_id"] for item in after_failure["reservations"]},
+                         {"swap-a": "A", "swap-b": "B"})
+
+        failure_plan_response = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(failure_plan_response.status_code, 201, failure_plan_response.text)
+        failure_plan = failure_plan_response.json()
+        self.assertEqual((failure_plan["snapshot_version"], failure_plan["cursor"]), (4, 1))
+        for item in failure_plan["candidates"]:
+            self.assertEqual(item["plan"]["action"]["export_kw"], 0.0)
+            self.assertTrue(all(pack["discharge_kw"] == 0.0
+                                for pack in item["plan"]["action"]["packs"]))
+        safe_decision = self.issue_decision(run_id, failure_plan)
+        safe_step = self.client.post(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 4,
+            "idempotency_key": "s03-appendix-a-commit-safe-hold",
+            "candidate_id": safe_decision["candidate_id"],
+            "decision_id": safe_decision["decision_id"],
+        })
+        self.assertEqual(safe_step.status_code, 200, safe_step.text)
+        final = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual((final["cursor"], final["snapshot_version"], len(final["ledger"])), (2, 5, 2))
+        self.assertEqual(final["ledger"][1]["mode"], "hold")
+        self.assertEqual(final["ledger"][1]["import_kwh"], 0.0)
+        self.assertEqual(final["ledger"][1]["export_kwh"], 0.0)
+        self.assertEqual({item["id"]: item["pack_id"] for item in final["reservations"]},
+                         {"swap-a": "A", "swap-b": "B"})
+        for entry in final["ledger"]:
+            self.assertFalse(entry["import_kwh"] > 0 and entry["export_kwh"] > 0)
+            self.assertLessEqual(entry["export_kw"], 3.0)
+        self.assertEqual(final["ledger"][1]["allocations"], [])
 
     def test_mpc_rejects_reservation_deadline_before_first_interval(self) -> None:
         run_id = self.create_run()
