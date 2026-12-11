@@ -1149,6 +1149,69 @@ class ApiContractTest(unittest.TestCase):
         self.assertEqual(persisted["fallback_reason"], "telemetry_expired")
         self.assertEqual(persisted["ledger"][0]["export_kw"], 0.0)
 
+    def test_s07_infeasible_firm_reservation_abstains_without_side_effects(self) -> None:
+        run_id = self.create_run()
+        created = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "reservation.created",
+            "expected_version": 0,
+            "idempotency_key": "s07-unreachable-firm-reservation",
+            "reservation_id": "swap-tight-deadline",
+            "family": "Y",
+            "due_at": "17:15",
+            "min_energy_kwh": 4.0,
+            "pack_id": "C",
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        before_plan = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(before_plan["snapshot_version"], 1)
+        self.assertEqual(before_plan["cursor"], 0)
+        self.assertEqual(before_plan["ledger"], [])
+        reservation = next(item for item in before_plan["reservations"]
+                           if item["id"] == "swap-tight-deadline")
+        self.assertEqual(reservation["pack_id"], "C")
+        self.assertEqual(reservation["min_energy_kwh"], 4.0)
+
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate_set = planned.json()
+        self.assertTrue(candidate_set["candidates"])
+        for candidate in candidate_set["candidates"]:
+            impossible = next(
+                item for item in candidate["plan"]["reservations"]
+                if item["reservation_id"] == "swap-tight-deadline"
+            )
+            self.assertFalse(impossible["feasible"])
+            self.assertGreater(impossible["shortfall_kwh"], 0)
+            self.assertEqual(candidate["plan"]["action"]["export_kw"], 0)
+
+        state_before_decision = self.client.get(f"/v1/runs/{run_id}").json()
+        trace_before_decision = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        decision = self.post_decision(run_id, candidate_set)
+        self.assertEqual(decision.status_code, 200, decision.text)
+        self.assertEqual(decision.json()["status"], "ABSTAIN")
+        self.assertEqual(
+            decision.json()["fallback_code"], "ALL_CANDIDATES_INFEASIBLE",
+        )
+        self.assertEqual(
+            decision.json()["reason_codes"], ["ALL_CANDIDATES_INFEASIBLE"],
+        )
+        self.assertIsNone(decision.json()["decision_id"])
+        self.assertIsNone(decision.json()["candidate_id"])
+        self.assertEqual(
+            self.client.get(f"/v1/runs/{run_id}").json(), state_before_decision,
+        )
+        final_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()["items"]
+        self.assertEqual(final_trace, trace_before_decision)
+        self.assertFalse(any(item["type"] == "step.committed" for item in final_trace))
+        with Store(self.db_path).connection() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM decision_quotes WHERE run_id = ?", (run_id,),
+            ).fetchone()[0], 0)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM commands WHERE run_id = ? AND operation = 'step'",
+                (run_id,),
+            ).fetchone()[0], 0)
+
     def test_s08_forecast_correction_and_withdrawal_preserve_committed_history(self) -> None:
         run_id = self.create_run()
 
