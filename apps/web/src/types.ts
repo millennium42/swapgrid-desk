@@ -161,6 +161,7 @@ export type DecisionReasonCode =
   | 'CANDIDATE_NOT_EMITTED'
   | 'CANDIDATE_INVALID'
   | 'ALL_CANDIDATES_INFEASIBLE'
+  | 'MODEL_UNAVAILABLE'
 
 export type DecisionFallbackCode =
   | 'NONE'
@@ -383,6 +384,12 @@ export interface EvaluationRound {
   status: 'running' | 'retry' | 'complete' | 'stale'
   roles: EvaluationRoleState[]
   pending_roles: EvaluationRole[]
+  safety_fallback: {
+    mode: 'HOLD'
+    effective_export_kw: 0
+    reason_code: 'MODEL_UNAVAILABLE'
+    message: string
+  } | null
   created_at: string
   updated_at: string
 }

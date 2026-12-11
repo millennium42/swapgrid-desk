@@ -19,8 +19,10 @@ from unittest.mock import patch
 import httpx
 from fastapi.testclient import TestClient
 
+from provider_routing import ProviderCompletion
 from api import (
     CommandLeaseLost,
+    DeterministicAssessmentCompletion,
     _assert_command_lease,
     _decision_candidate_set_hash,
     _evaluation_round_input_hash,
@@ -515,6 +517,118 @@ class ApiContractTest(unittest.TestCase):
             "input_hash": candidate["input_hash"],
             "candidate_set_hash": candidate["candidate_set_hash"],
         })
+
+    def test_s07_model_unavailable_latches_validated_hold_and_only_clean_round_recovers(self) -> None:
+        run_id = self.create_run()
+        planned = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(planned.status_code, 201, planned.text)
+        candidate_set = planned.json()
+        quote = self.issue_decision(run_id, candidate_set)
+        self.assertEqual(quote["decision"], "QUOTE")
+
+        def unavailable(_router, _role, _payload, _schema, _prompt, validate, fallback):
+            content = fallback()
+            validate(content)
+            return DeterministicAssessmentCompletion(content, "provider_unavailable")
+
+        before = self.client.get(f"/v1/runs/{run_id}").json()
+        with patch("api._routed_completion", side_effect=unavailable):
+            response = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["safety_fallback"], {
+            "mode": "HOLD",
+            "effective_export_kw": 0.0,
+            "reason_code": "MODEL_UNAVAILABLE",
+            "message": "No model provider completed the assessment. Dispatch is held at zero export until a new evaluation succeeds.",
+        })
+        decision_role = next(item for item in result["roles"] if item["role"] == "decision")
+        self.assertEqual(decision_role["brief"]["assessment"]["decision"], "ABSTAIN")
+        self.assertEqual(decision_role["brief"]["assessment"]["reason_codes"], ["MODEL_UNAVAILABLE"])
+        self.assertIsNone(decision_role["brief"]["assessment"]["selected_candidate_id"])
+        self.assertEqual(
+            self.client.get(f"/v1/runs/{run_id}/evaluation-round").json()["round"]["safety_fallback"],
+            result["safety_fallback"],
+        )
+        blocked_plan = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        blocked_quote = self.post_decision(run_id, candidate_set)
+        blocked_step = self.client.post_raw(f"/v1/runs/{run_id}/step", json={
+            "expected_version": 0, "idempotency_key": "s07-model-unavailable-step",
+        })
+        self.assertEqual((blocked_plan.status_code, blocked_quote.status_code, blocked_step.status_code),
+                         (409, 409, 409))
+        self.assertTrue(all(item.json()["code"] == "model_unavailable_hold" for item in (
+            blocked_plan, blocked_quote, blocked_step,
+        )))
+        after = self.client.get(f"/v1/runs/{run_id}").json()
+        self.assertEqual(after["snapshot_version"], before["snapshot_version"])
+        self.assertEqual(after["cursor"], before["cursor"])
+        self.assertEqual(after["ledger"], [])
+        with Store(self.db_path).connection() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM decision_quotes WHERE decision_id = ?", (quote["decision_id"],),
+            ).fetchone()[0], "invalidated")
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM commands WHERE run_id = ? AND operation = 'step'",
+                (run_id,),
+            ).fetchone()[0], 0)
+
+        event = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "site.export_limit_reduced", "expected_version": 0,
+            "idempotency_key": "s07-model-recovery-snapshot", "site_export_kw": 2.0,
+        })
+        self.assertEqual(event.status_code, 200, event.text)
+        still_blocked = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(still_blocked.status_code, 409)
+
+        def disabled_provider(_router, _role, _payload, _schema, _prompt, validate, fallback):
+            content = fallback()
+            validate(content)
+            return DeterministicAssessmentCompletion(content, "provider_disabled")
+
+        with patch("api._routed_completion", side_effect=disabled_provider):
+            disabled_round = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+        self.assertEqual(disabled_round.status_code, 200, disabled_round.text)
+        self.assertEqual(disabled_round.json()["safety_fallback"]["reason_code"], "MODEL_UNAVAILABLE")
+        self.assertEqual(self.client.post(f"/v1/runs/{run_id}/plan", json={}).status_code, 409)
+        second_event = self.client.post(f"/v1/runs/{run_id}/events", json={
+            "type": "site.export_limit_reduced", "expected_version": 1,
+            "idempotency_key": "s07-model-recovery-snapshot-again", "site_export_kw": 1.5,
+        })
+        self.assertEqual(second_event.status_code, 200, second_event.text)
+
+        def healthy_provider(_router, role, payload, _schema, _prompt, validate, fallback):
+            content = fallback()
+            validate(content)
+            return ProviderCompletion(
+                content, "groq", "openai/gpt-oss-20b", False,
+                task_id=f"stub-{role}", input_version=payload["snapshot_version"],
+                input_hash=payload["input_hash"],
+            )
+
+        with patch("api._routed_completion", side_effect=healthy_provider):
+            recovered = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+        self.assertIsNone(recovered.json()["safety_fallback"])
+        allowed_plan = self.client.post(f"/v1/runs/{run_id}/plan", json={})
+        self.assertEqual(allowed_plan.status_code, 201, allowed_plan.text)
+
+    def test_s07_non_unavailability_fallback_reason_does_not_latch_hold(self) -> None:
+        run_id = self.create_run()
+
+        def invalid_output(_router, _role, _payload, _schema, _prompt, validate, fallback):
+            content = fallback()
+            validate(content)
+            return DeterministicAssessmentCompletion(content, "invalid_response")
+
+        with patch("api._routed_completion", side_effect=invalid_output):
+            response = self.client.post(f"/v1/runs/{run_id}/evaluation-round", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsNone(response.json()["safety_fallback"])
+        self.assertEqual(
+            self.client.post(f"/v1/runs/{run_id}/plan", json={}).status_code, 201,
+        )
 
     def issue_decision(self, run_id: str, candidate: dict[str, object]) -> dict[str, object]:
         response = self.post_decision(run_id, candidate)

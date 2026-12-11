@@ -26,6 +26,7 @@
     "test:e2e:advance34": "node e2e/advance34-s10-solver-budget.mjs",
     "test:e2e:advance35": "node e2e/advance35-s10-role-fail-safe.mjs",
     "test:e2e:advance36": "node e2e/advance36-s07-infeasible-queue.mjs",
+    "test:e2e:advance37": "node e2e/advance37-s07-model-failure.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

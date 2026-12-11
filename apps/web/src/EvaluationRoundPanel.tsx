@@ -87,6 +87,13 @@ export function EvaluationRoundPanel({
       </p>}
       {!busy && !currentRound && <p>No evaluation round is saved for the current snapshot.</p>}
     </div>
+    {currentRound?.safety_fallback && <section className="notice notice-conflict" role="alert">
+      <div>
+        <strong>Model unavailable · HOLD at 0 kW export</strong>
+        <p>{currentRound.safety_fallback.message} No quote or step is authorized.</p>
+        <small>Validated fallback · {currentRound.safety_fallback.reason_code}</small>
+      </div>
+    </section>}
     {currentRound && <ul className="evaluation-role-list">
       {currentRound.roles.map((role) => <li className="evaluation-role-card" key={role.role}>
         <div className="evaluation-role-heading">

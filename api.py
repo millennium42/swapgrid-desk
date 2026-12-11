@@ -428,6 +428,7 @@ DecisionReasonCode = Literal[
     "CANDIDATE_NOT_EMITTED",
     "CANDIDATE_INVALID",
     "ALL_CANDIDATES_INFEASIBLE",
+    "MODEL_UNAVAILABLE",
 ]
 DecisionFallbackCode = Literal[
     "NONE",
@@ -841,6 +842,13 @@ class EvaluationRoleState(StrictRequest):
         return self
 
 
+class S07SafetyFallback(StrictRequest):
+    mode: Literal["HOLD"]
+    effective_export_kw: Literal[0.0]
+    reason_code: Literal["MODEL_UNAVAILABLE"]
+    message: StrictStr = Field(min_length=20, max_length=240)
+
+
 class EvaluationRoundResponse(StrictRequest):
     contract_version: Literal["evaluation-round.v1"]
     round_id: UuidToken
@@ -850,6 +858,7 @@ class EvaluationRoundResponse(StrictRequest):
     status: Literal["running", "retry", "complete", "stale"]
     roles: list[EvaluationRoleState] = Field(min_length=4, max_length=4)
     pending_roles: list[EvaluationRole] = Field(max_length=4)
+    safety_fallback: S07SafetyFallback | None
     created_at: StrictStr
     updated_at: StrictStr
 
@@ -5289,11 +5298,72 @@ def create_app(db_path: Path | None = None,
             fallback_reason=fallback_reason,
         ).model_dump()
 
+    def evaluate_round_decision(run_id: uuid.UUID) -> dict[str, object]:
+        run_key = str(run_id)
+        with store.connection() as connection:
+            row = _row_or_404(connection, run_key)
+            round_row = connection.execute(
+                "SELECT round_id FROM evaluation_rounds WHERE run_id = ? "
+                "AND snapshot_version = ? AND input_hash = ?",
+                (run_key, int(row["snapshot_version"]), _evaluation_round_input_hash(run_key, row)),
+            ).fetchone()
+            specialist_rows = connection.execute(
+                "SELECT brief_json FROM evaluation_briefs WHERE round_id = ? "
+                "AND role IN ('market', 'service', 'health_capacity') AND status = 'completed'",
+                (round_row["round_id"],),
+            ).fetchall() if round_row else []
+            briefs = [json.loads(item["brief_json"] or "{}") for item in specialist_rows]
+            failed_model = any(
+                brief.get("assessment", {}).get("availability") == "DETERMINISTIC"
+                and brief.get("assessment", {}).get("fallback_reason") == "provider_unavailable"
+                for brief in briefs
+            )
+            digest = _evaluation_round_input_hash(run_key, row)
+            version = int(row["snapshot_version"])
+            prior_hold_active = model_failure_hold_active(connection, row)
+        if not failed_model and not prior_hold_active:
+            return assess_decision(run_id)
+        if not failed_model:
+            return EvaluationDecisionAssessment(
+                contract_version=EVALUATION_DECISION_VERSION,
+                source=DECISION_AGENT_SOURCE,
+                snapshot_version=version,
+                input_hash=digest,
+                candidate_set_hash=None,
+                candidate_ids=[],
+                selected_candidate_id=None,
+                candidate_count=0,
+                status="ABSTAIN",
+                decision="ABSTAIN",
+                recommended_action=None,
+                preview_only=True,
+                reason_codes=["PLAN_ABSENT"],
+                evidence_ids=["decision.snapshot.version"],
+            ).model_dump()
+        plan = persisted_mpc_plan(run_id)
+        candidate_ids = list(plan["candidate_ids"]) if plan else []
+        return EvaluationDecisionAssessment(
+            contract_version=EVALUATION_DECISION_VERSION,
+            source=DECISION_AGENT_SOURCE,
+            snapshot_version=version,
+            input_hash=digest,
+            candidate_set_hash=plan["candidate_set_hash"] if plan else None,
+            candidate_ids=candidate_ids,
+            selected_candidate_id=None,
+            candidate_count=len(candidate_ids),
+            status="ABSTAIN",
+            decision="ABSTAIN",
+            recommended_action=None,
+            preview_only=True,
+            reason_codes=["MODEL_UNAVAILABLE"],
+            evidence_ids=["decision.snapshot.version"],
+        ).model_dump()
+
     round_handlers: dict[EvaluationRole, Callable[[uuid.UUID], dict[str, object]]] = {
         "market": evaluate_market_role,
         "service": evaluate_service_role,
         "health_capacity": evaluate_health_capacity_role,
-        "decision": assess_decision,
+        "decision": evaluate_round_decision,
     }
     round_models = {
         "market": MarketAssessmentResponse,
@@ -5350,6 +5420,16 @@ def create_app(db_path: Path | None = None,
             if item["status"] != "completed"
             and not (item["role"] == "decision" and item["status"] == "pending")
         ]
+        model_unavailable = any(
+            state["brief"] is not None
+            and state["role"] in {"market", "service", "health_capacity"}
+            and state["brief"]["assessment"].get("availability") == "DETERMINISTIC"
+            and state["brief"]["assessment"].get("fallback_reason") == "provider_unavailable"
+            for state in role_states
+        )
+        if not model_unavailable and round_row["status"] == "complete":
+            run_row = _row_or_404(connection, str(round_row["run_id"]))
+            model_unavailable = model_failure_hold_active(connection, run_row)
         return EvaluationRoundResponse(
             contract_version="evaluation-round.v1",
             round_id=round_row["round_id"],
@@ -5359,6 +5439,14 @@ def create_app(db_path: Path | None = None,
             status=round_row["status"],
             roles=role_states,
             pending_roles=pending_roles,
+            safety_fallback=(
+                {
+                    "mode": "HOLD",
+                    "effective_export_kw": 0.0,
+                    "reason_code": "MODEL_UNAVAILABLE",
+                    "message": "No model provider completed the assessment. Dispatch is held at zero export until a new evaluation succeeds.",
+                } if model_unavailable else None
+            ),
             created_at=round_row["created_at"],
             updated_at=round_row["updated_at"],
         ).model_dump()
@@ -5670,13 +5758,88 @@ def create_app(db_path: Path | None = None,
                     "SELECT * FROM evaluation_rounds WHERE round_id = ?",
                     (round_row["round_id"],),
                 ).fetchone()
-            return evaluation_round_view(connection, current_round)
+            current_view = evaluation_round_view(connection, current_round)
+            if current_view["safety_fallback"] is not None:
+                invalidated = connection.execute(
+                    "UPDATE decision_quotes SET status = 'invalidated' "
+                    "WHERE run_id = ? AND status = 'issued'",
+                    (run_key,),
+                ).rowcount
+                _trace(connection, run_key, "model.failure.hold", snapshot_version, {
+                    "reason_code": "MODEL_UNAVAILABLE",
+                    "mode": "HOLD",
+                    "effective_export_kw": 0.0,
+                    "invalidated_quote_count": invalidated,
+                })
+            elif current_round["status"] == "complete":
+                latest_events = connection.execute(
+                    "SELECT event_json FROM trace WHERE run_id = ? ORDER BY seq DESC",
+                    (run_key,),
+                ).fetchall()
+                previous_safety_event = next((
+                    json.loads(item["event_json"]).get("type")
+                    for item in latest_events
+                    if json.loads(item["event_json"]).get("type")
+                    in {"model.failure.hold", "model.failure.recovered"}
+                ), None)
+                if previous_safety_event == "model.failure.hold":
+                    _trace(connection, run_key, "model.failure.recovered", snapshot_version, {
+                        "reason_code": "MODEL_UNAVAILABLE",
+                        "recovered_by_round_id": str(current_round["round_id"]),
+                    })
+            return current_view
+
+    def model_failure_hold_active(connection, row) -> bool:
+        run_key = str(row["run_id"])
+        events = connection.execute(
+            "SELECT event_json FROM trace WHERE run_id = ? ORDER BY seq DESC",
+            (run_key,),
+        ).fetchall()
+        hold_event = next((
+            json.loads(item["event_json"]) for item in events
+            if json.loads(item["event_json"]).get("type") == "model.failure.hold"
+        ), None)
+        if hold_event is None:
+            return False
+        version = int(row["snapshot_version"])
+        digest = _evaluation_round_input_hash(run_key, row)
+        current_round = connection.execute(
+            "SELECT round_id, status, created_at FROM evaluation_rounds WHERE run_id = ? "
+            "AND snapshot_version = ? AND input_hash = ?",
+            (run_key, version, digest),
+        ).fetchone()
+        if (
+            current_round is None or current_round["status"] != "complete"
+            or str(current_round["created_at"]) <= str(hold_event["at"])
+        ):
+            return True
+        briefs = connection.execute(
+            "SELECT brief_json FROM evaluation_briefs WHERE round_id = ? "
+            "AND role IN ('market', 'service', 'health_capacity') AND status = 'completed'",
+            (current_round["round_id"],),
+        ).fetchall()
+        if len(briefs) != 3:
+            return True
+        return any(
+            (assessment := json.loads(item["brief_json"] or "{}").get("assessment", {}))
+            .get("availability") not in {"LIVE", "PROVIDER_FALLBACK"}
+            for item in briefs
+        )
+
+    def reject_while_model_unavailable(connection, row) -> None:
+        if model_failure_hold_active(connection, row):
+            raise ApiError(
+                409,
+                "model_unavailable_hold",
+                "The current evaluation is held at zero export because no model provider completed. Start a new run or complete a fresh evaluation before dispatch.",
+            )
 
     @app.post("/v1/runs/{run_id}/plan", status_code=201)
     def post_plan(run_id: uuid.UUID, _body: PlanRequest = PlanRequest()):
         run_key = str(run_id)
         with store.connection() as connection:
             row = _row_or_404(connection, run_key)
+            reject_while_model_unavailable(connection, row)
             state = json.loads(row["state_json"])
             cursor = state.get("cursor")
             if (cursor is None and state["ledger"]) or (cursor is not None and cursor >= REPLAY_INTERVALS):
@@ -5879,6 +6042,7 @@ def create_app(db_path: Path | None = None,
         run_key = str(run_id)
         with store.connection() as connection:
             row = _row_or_404(connection, run_key)
+            reject_while_model_unavailable(connection, row)
             state = json.loads(row["state_json"])
             current_version = int(row["snapshot_version"])
             cursor = state.get("cursor")
@@ -6546,6 +6710,9 @@ def create_app(db_path: Path | None = None,
 
     @app.post("/v1/runs/{run_id}/step")
     def post_step(run_id: uuid.UUID, body: StepRequest, background_tasks: BackgroundTasks):
+        with store.connection() as connection:
+            row = _row_or_404(connection, str(run_id))
+            reject_while_model_unavailable(connection, row)
         request_data = body.model_dump(mode="json")
         row, _ = store.enqueue_command(
             str(run_id), "step", body.idempotency_key, body.expected_version, request_data,
@@ -6568,6 +6735,7 @@ def create_app(db_path: Path | None = None,
                 status, response = cached
             else:
                 row = _row_or_404(connection, run_key, for_update=True)
+                reject_while_model_unavailable(connection, row)
                 state = json.loads(row["state_json"])
                 current = row["snapshot_version"]
                 if body.expected_version != current:

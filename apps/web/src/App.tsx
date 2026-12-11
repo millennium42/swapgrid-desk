@@ -170,6 +170,7 @@ function App() {
   const [serviceAssessment, setServiceAssessment] = useState<ServiceAssessment | null>(null)
   const [healthCapacityAssessment, setHealthCapacityAssessment] = useState<{ runId: string; result: HealthCapacityAssessment } | null>(null)
   const [evaluationRound, setEvaluationRound] = useState<EvaluationRound | null>(null)
+  const modelUnavailableHold = evaluationRound?.safety_fallback?.reason_code === 'MODEL_UNAVAILABLE'
   const [forecastOffset, setForecastOffset] = useState('0')
   const [forecastBuyPrice, setForecastBuyPrice] = useState('')
   const [forecastSellPrice, setForecastSellPrice] = useState('')
@@ -782,7 +783,15 @@ function App() {
         setNotice('The run changed while this round was running. Its old briefs were discarded for the current snapshot.')
       } else {
         setEvaluationRound(result.run_id === requestedRunId ? result : null)
-        setNotice(result.status === 'retry'
+        if (result.safety_fallback) {
+          keepCandidate(null)
+          keepDecision(null)
+          setLastMpcPlan(null)
+          setDecisionStale(false)
+        }
+        setNotice(result.safety_fallback
+          ? 'Model unavailable. Validated HOLD at 0 kW export; no quote or step is authorized.'
+          : result.status === 'retry'
           ? 'Completed evaluation checkpoints were saved. Resume will run only the pending roles.'
           : result.status === 'running'
             ? 'This round is still running in another worker. Refresh its progress before retrying.'
@@ -1091,7 +1100,7 @@ function App() {
                 {busy === 'forecast' ? 'Applying correction…' : 'Apply forecast correction'}
               </button>
             </form>}
-            <fieldset className="dispatch-mode" disabled={busy !== null || playback !== 'paused'}>
+            <fieldset className="dispatch-mode" disabled={busy !== null || playback !== 'paused' || modelUnavailableHold}>
               <legend>Dispatch strategy</legend>
               <label className={dispatchMode === 'baseline' ? 'strategy-option strategy-selected' : 'strategy-option'}>
                 <input type="radio" name="dispatch-strategy" value="baseline" checked={dispatchMode === 'baseline'} onChange={() => selectDispatchMode('baseline')} />
@@ -1103,13 +1112,13 @@ function App() {
               </label>
             </fieldset>
             <div className="replay-actions">
-              <button className="button button-secondary" type="button" data-command-focus-target onClick={stepOnce} disabled={busy !== null || pendingCommand !== null || playback !== 'paused' || runComplete}>
+              <button className="button button-secondary" type="button" data-command-focus-target onClick={stepOnce} disabled={busy !== null || pendingCommand !== null || playback !== 'paused' || runComplete || modelUnavailableHold}>
                 {busy === 'plan' ? 'Planning…' : busy === 'step' ? 'Committing…' : 'Advance one step'}
               </button>
-              <button className="button button-primary" type="button" onClick={togglePlayback} disabled={!run || runComplete || pendingCommand !== null || (playback === 'paused' && busy !== null)} aria-label={playback === 'playing' ? 'Pause replay' : playback === 'pausing' ? 'Resume replay' : cursor === 0 ? 'Start replay' : 'Resume replay'}>
+              <button className="button button-primary" type="button" onClick={togglePlayback} disabled={!run || runComplete || pendingCommand !== null || modelUnavailableHold || (playback === 'paused' && busy !== null)} aria-label={playback === 'playing' ? 'Pause replay' : playback === 'pausing' ? 'Resume replay' : cursor === 0 ? 'Start replay' : 'Resume replay'}>
                 {playback === 'playing' ? 'Pause replay' : playback === 'pausing' ? 'Resume replay' : cursor === 0 ? 'Start replay' : 'Resume replay'}
               </button>
-              {dispatchMode === 'mpc' && <button className="button button-quiet" type="button" onClick={() => void planRun()} disabled={busy !== null || playback !== 'paused' || runComplete}>
+              {dispatchMode === 'mpc' && <button className="button button-quiet" type="button" onClick={() => void planRun()} disabled={busy !== null || playback !== 'paused' || runComplete || modelUnavailableHold}>
                 {busy === 'plan' ? 'Planning…' : mpcCandidate ? 'Replan preview' : 'Plan MPC preview'}
               </button>}
             </div>
