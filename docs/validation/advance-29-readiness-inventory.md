@@ -1,9 +1,9 @@
 # Avanço 29 — inventário de prontidão
 
 **Data da revisão:** 2026-12-11
-**Base auditada:** f2b7e82096708630a662dd085b592ffdc59167c5 (origin/main no início do avanço 34; Stage33)
-**Branch:** codex/advance-34-s10-solver-budget
-**Escopo:** leitura da [especificação v2.0](../spec/SwapGrid-Desk-Spec-Zyrelyx.md), código e relatórios/evidências dos avanços 9–34. Este avanço atualiza a evidência de S10; o produto continua sintético/local.
+**Base auditada:** 9e0ad19adab60b7c8bcc996b3f2977602d7ef564 (Stage34, origin/main no início do avanço 35)
+**Branch:** codex/advance-35-s10-role-fail-safe
+**Escopo:** leitura da [especificação v2.0](../spec/SwapGrid-Desk-Spec-Zyrelyx.md), código e relatórios/evidências dos avanços 9–35. O avanço 35 fecha a cobertura integrada de S10 no perfil sintético/local; a prontidão geral continua parcial.
 
 ## Definição verificável de prontidão
 
@@ -15,14 +15,14 @@
 4. **Agente ao vivo:** se a entrega anunciar IA live, cada papel anunciado tem ao menos uma chamada real observável; failover, cotas, latência, uso/custo e fallback estão identificados e aprovados. Um replay ou transporte simulado não prova chamada real.
 5. **Submissão e decisões humanas:** licença/créditos, elegibilidade e participantes, vídeo, ficha Devpost e links são conferidos pelo proprietário. Publicação, chamada live e licença só avançam depois das decisões externas correspondentes.
 
-Os avanços 9–28 demonstram um núcleo local sintético substancial, mas os gates 1–5 ainda não estão todos fechados. O principal faltante de software é a cobertura incompleta da especificação funcional e de alguns cenários; em seguida faltam medição e integração de release. Vídeo, publicação e decisões de licença/elegibilidade são entregáveis ou gates do proprietário, não tarefas de código deste avanço.
+Os avanços 9–35 demonstram um núcleo local sintético substancial, mas os gates 1–5 ainda não estão todos fechados. A cobertura integrada de S10 foi fechada no perfil sintético; continuam faltando partes da especificação funcional, medições de desempenho e integração de release. Vídeo, publicação e decisões de licença/elegibilidade são entregáveis ou gates do proprietário, não tarefas de código deste avanço.
 
 ## Critério e totais
 
 Cada linha é uma unidade de aceite: uma seção numerada da especificação, um item S01–S12 ou um ensaio R01–R12. Requisitos muito amplos (§1–§8, §10–§12 e apêndices) são agrupados por seção; itens que a spec identifica com IDs próprios permanecem separados. Portanto, a contagem mede unidades de aceite, não funcionalidades, linhas de código ou percentual de prontidão.
 
-- **COMPLETO: 8**
-- **PARCIAL: 35**
+- **COMPLETO: 9**
+- **PARCIAL: 34**
 - **FALTANTE: 2**
 - **Total: 45 unidades**
 
@@ -53,10 +53,10 @@ COMPLETO significa que a evidência existente cobre a unidade no perfil sintéti
 | PARCIAL | S07 | Fallback do modelo, reserva inviável e limites conservadores têm evidência local. O avanço 33 acrescenta evento sintético explícito `telemetry.expired`, persistência/versionamento, invalidação e exportação zero com motivo observável; fila inviável e demais variantes de dado não confiável ainda não formam um fluxo completo. | [advance 14](advance-14-health-capacity.md), [advance 20](advance-20-routing-implementation.md), [advance 28](advance-28-health-provider.md), [advance 33](advance-33-s07-stale-telemetry.md), [simulation.py](../../simulation.py), [api.py](../../api.py), [E2E/evidências](advance-33-s07-stale-telemetry-evidence/). |
 | PARCIAL | S08 | A seleção de tarifas conhecidas evita consultar preços fora da entrada corrente, mas o validador do MPC rejeita preços negativos e não há ensaio completo de preço zero/negativo, retirada de evento e sinal de preço correspondente. | [mpc.py](../../mpc.py), [scenarios.py](../../scenarios.py), [test_mpc.py](../../test_mpc.py). O limite não negativo contradiz a aceitação explícita de preço zero/negativo da spec. |
 | COMPLETO | S09 | Repetição idempotente, resposta obsoleta, fences e commit único no run são cobertos nos perfis locais. | [advance 18](advance-18-command-continuity.md), [advance 19](advance-19-postgres.md), [test_postgres_integration.py](../../test_postgres_integration.py). |
-| PARCIAL | S10 | Cada solve MILP agora tem limite configurado de 2 s; timeout/não ótimo/saída incompleta rejeitam o vetor e registram status/tempo com caminho seguro visível e E2E local. Isso não mede p95. Continua faltando o cenário integrado de saída incompleta em todos os papéis de especialista. | [test_mpc.py](../../test_mpc.py), [test_api.py](../../test_api.py), [avanço 34](advance-34-s10-solver-budget.md), [E2E/evidências](advance-34-s10-solver-budget-evidence/), [test_provider_routing.py](../../test_provider_routing.py). |
+| COMPLETO | S10 | O limite de 2 s por solve e a rejeição segura de timeout/não ótimo/saída incompleta do solver têm testes e E2E no avanço 34. O avanço 35 cobre os quatro papéis persistidos com resposta ausente/incompleta, hash/snapshot divergente e evidência fora da allowlist: o brief inválido não é salvo, o papel fica `retry` ou `stale`, e o Decisor permanece `pending` até os três especialistas concluírem. O browser mostra os estados; tentativas inválidas não criam plano, candidatos, cotação ou commit e não alteram run/ledger. Isso não mede p95 e não valida chamadas reais. | [test_mpc.py](../../test_mpc.py), [test_api.py](../../test_api.py), [avanço 34](advance-34-s10-solver-budget.md), [avanço 35](advance-35-s10-role-fail-safe.md), [E2E/evidências do avanço 35](advance-35-s10-role-fail-safe-evidence/). |
 | COMPLETO | S11 | Esquemas inválidos são rejeitados sem mutação parcial e déficit de estoque/serviço tem evidência para o fixture atual. | [test_api.py](../../test_api.py), [test_simulation.py](../../test_simulation.py), [advance 13](advance-13-service-assessment.md), [advance 15](advance-15-decision-agent.md). |
 | COMPLETO | S12 | Replay de 96 passos, seed/entrada fixa e hashes/ordem reproduzíveis são verificados para a versão registrada. | [test_api.py](../../test_api.py): ledger hash repetido; [test_recorded_replay.py](../../test_recorded_replay.py); [advance 26](advance-26-recorded-replay.md). Isso prova reprodutibilidade sintética, não determinismo de texto live. |
-| PARCIAL | §9 — plano de testes | Há testes unitários, contrato, MPC, PostgreSQL, replay, browser, teclado, sessões e fallback. Não foi localizada evidência de oráculo por enumeração, teste de leitor de tela, E2E em URL pública ou smoke de produção com tráfego externo. | [test_simulation.py](../../test_simulation.py), [test_mpc.py](../../test_mpc.py), [test_api.py](../../test_api.py), [test_postgres_integration.py](../../test_postgres_integration.py), [avanços 19–28](.). |
+| PARCIAL | §9 — plano de testes | Há testes unitários, contrato, MPC, PostgreSQL, replay, browser, teclado, sessões e fallback. Não foi localizada evidência de oráculo por enumeração, teste de leitor de tela, E2E em URL pública ou smoke de produção com tráfego externo. | [test_simulation.py](../../test_simulation.py), [test_mpc.py](../../test_mpc.py), [test_api.py](../../test_api.py), [test_postgres_integration.py](../../test_postgres_integration.py), [avanços 19–35](.). |
 | PARCIAL | §9 — benchmark e alvos | Benchmark sintético A/B/C para S01/S02 e várias métricas de estoque/serviço/margem existem. Falta política D integrada, equivalência terminal demonstrada em todos os episódios e medição p50/p95 de solver e live contra os alvos de 2 s/8 s. O limite S10 de 2 s é configuração por solve, não resultado de p95. | [api.py](../../api.py), [advance 11](advance-11-policy-benchmark.md), [advance 16](advance-16-mpc-candidate-sets.md), [advance 24](advance-24-routing-quotas.md), [avanço 34](advance-34-s10-solver-budget.md). O relatório existente declara que margens com estoques finais distintos não são equivalentes e não declara vencedor. |
 | PARCIAL | §10 | P0 de motor, MPC, quatro papéis e UI foram construídos em fatias locais; benchmark C vs D e experiência pública/acessível permanecem abertos. P1 (PT-BR, cenários adversos extras, PDF/diagrama e motion) é extensão declarada fora do caminho crítico, mas não está concluída. | [README](../../README.md), [avanços 9–28](.). O gate final de licença, vídeo, publicação e Devpost não foi concluído. |
 | PARCIAL | §11.1 | LOCAL com Compose/PostgreSQL e replay estático registrado estão preparados localmente. JURY-FREE tem configuração/imagem e smoke local, sem deploy ou banco Neon; LOCAL-PUBLIC/túnel não foi selecionado ou provado; a URL pública do replay não existe na evidência. | [compose.yaml](../../compose.yaml), [render.yaml](../../render.yaml), [replay](../../apps/web/public/replay/index.html), [advance 25](advance-25-release-prep.md), [advance 26](advance-26-recorded-replay.md). Ollama/Qwen3 não está integrado. |
@@ -84,7 +84,7 @@ COMPLETO significa que a evidência existente cobre a unidade no perfil sintéti
 
 1. Fechar o modelo de domínio ausente ou documentar formalmente a redução de escopo: baia, temperatura/estado térmico, metadados de telemetria/previsão, número de eventos e cenário/seed configuráveis.
 2. Corrigir ou decidir o tratamento de S08: a spec exige preço zero/negativo e retirada de evento; o MPC rejeita tarifas negativas.
-3. Acrescentar testes golden do cenário exato S03/Apêndice A, completar combinações S05/S07, cobrir saídas incompletas de todos os papéis em cenário integrado S10 e provar oráculo de microssistemas para o solver.
+3. Acrescentar testes golden do cenário exato S03/Apêndice A, completar combinações S05/S07 e provar oráculo de microssistemas para o solver. A cobertura integrada S10 dos quatro papéis foi fechada no avanço 35.
 4. Completar o benchmark de política D contra C com mesma entrada, metas terminais comparáveis, distribuição de episódios e resultados brutos/ajuste terminal.
 5. Fechar o suporte de modelo local Ollama/Qwen3 se esse perfil continuar fazendo parte do requisito; hoje o fallback verificado é determinístico.
 6. Adicionar CI de testes/build/fixtures/segredos e documentação dedicada de arquitetura e créditos, se mantidos como entregáveis da spec.

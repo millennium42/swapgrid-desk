@@ -24,6 +24,7 @@
     "test:e2e:advance32": "node e2e/advance32-s05-site-export-limit.mjs",
     "test:e2e:advance33": "node e2e/advance33-s07-stale-telemetry.mjs",
     "test:e2e:advance34": "node e2e/advance34-s10-solver-budget.mjs",
+    "test:e2e:advance35": "node e2e/advance35-s10-role-fail-safe.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort"
   },
   "dependencies": {

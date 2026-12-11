@@ -1,0 +1,1171 @@
+{
+  "schema": "swapgrid.advance35.s10.role-fail-safe.evidence.v1",
+  "browser": "msedge.exe",
+  "browser_version": "158.0.4370.61",
+  "base_commit": "9e0ad19adab60b7c8bcc996b3f2977602d7ef564",
+  "synthetic": true,
+  "transport": "Loopback UI and API with temporary SQLite; deterministic local handlers; providers disabled; browser requests restricted to loopback.",
+  "visible_run_id": "e46a87d8-ac20-488f-9d44-6adebf5a39e2",
+  "first_failure": {
+    "status": "retry",
+    "pending_roles": [
+      "market",
+      "service",
+      "health_capacity"
+    ],
+    "roles": [
+      {
+        "role": "market",
+        "status": "retry",
+        "failure_code": "invalid_response",
+        "brief_saved": false
+      },
+      {
+        "role": "service",
+        "status": "retry",
+        "failure_code": "invalid_response",
+        "brief_saved": false
+      },
+      {
+        "role": "health_capacity",
+        "status": "retry",
+        "failure_code": "invalid_response",
+        "brief_saved": false
+      },
+      {
+        "role": "decision",
+        "status": "pending",
+        "failure_code": null,
+        "brief_saved": false
+      }
+    ],
+    "retry_trace_events": [
+      {
+        "type": "evaluation.role.retry",
+        "details": {
+          "failure_code": "invalid_response",
+          "role": "market",
+          "round_id": "77689a43-6b70-49fd-9e3f-afa1daa1fbbf"
+        }
+      },
+      {
+        "type": "evaluation.role.retry",
+        "details": {
+          "failure_code": "invalid_response",
+          "role": "service",
+          "round_id": "77689a43-6b70-49fd-9e3f-afa1daa1fbbf"
+        }
+      },
+      {
+        "type": "evaluation.role.retry",
+        "details": {
+          "failure_code": "invalid_response",
+          "role": "health_capacity",
+          "round_id": "77689a43-6b70-49fd-9e3f-afa1daa1fbbf"
+        }
+      }
+    ],
+    "run_snapshot_unchanged": true,
+    "no_plan_or_decision_requests": true
+  },
+  "role_case_count": 20,
+  "role_cases": [
+    {
+      "role": "market",
+      "mode": "missing",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "market",
+            "round_id": "34d37d1f-4df2-4a46-aa6d-970b604b54c8"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "market",
+      "mode": "incomplete",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "market",
+            "round_id": "7042dd21-a491-4aaf-ba87-e4b07af782ee"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "market",
+      "mode": "wrong_hash",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "market",
+            "round_id": "35d43e92-5314-4050-a618-86dac5a6c55f"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "market",
+      "mode": "wrong_snapshot",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "market",
+            "round_id": "bda85ca5-b61a-45a3-ab07-92864e925e6d"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "market",
+      "mode": "invalid_evidence",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "market",
+            "round_id": "0a3a2a23-33d0-4821-94b6-62503be60651"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "service",
+      "mode": "missing",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "service",
+            "round_id": "af9db6e8-7603-419e-9027-b2762ac06900"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "service",
+      "mode": "incomplete",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "service",
+            "round_id": "8d6427e1-3183-4a44-888f-61531490e0aa"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "service",
+      "mode": "wrong_hash",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "service",
+            "round_id": "96f4094b-f467-48e7-8772-8c722a879ee3"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "service",
+      "mode": "wrong_snapshot",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "service",
+            "round_id": "3d984e02-3c9d-482b-ab1d-2e1cc86ae4aa"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "service",
+      "mode": "invalid_evidence",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "service",
+            "round_id": "cb022bff-afe4-45c4-81ca-b544cf2984ef"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "health_capacity",
+      "mode": "missing",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "health_capacity",
+            "round_id": "c252f8ca-8809-486f-8820-d82b7718b98d"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "health_capacity",
+      "mode": "incomplete",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "health_capacity",
+            "round_id": "5ac1a76d-83e0-4062-8837-fce9bc498ba0"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "health_capacity",
+      "mode": "wrong_hash",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "health_capacity",
+            "round_id": "4d4fb8d8-4f5b-4c7b-b511-0776b096b54a"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "health_capacity",
+      "mode": "wrong_snapshot",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "health_capacity",
+            "round_id": "da8f49fc-475e-4d20-9802-4c986ac56659"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "health_capacity",
+      "mode": "invalid_evidence",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        },
+        {
+          "role": "decision",
+          "status": "pending",
+          "failure_code": null,
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "health_capacity",
+            "round_id": "78fd3992-cd66-4a23-ad11-1d33d2598262"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "decision",
+      "mode": "missing",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "decision",
+            "round_id": "58d2cf86-efa4-48b3-95e7-eb1b206d16d7"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "decision",
+      "mode": "incomplete",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "decision",
+            "round_id": "545e5966-207a-42b9-84cc-598cef376f71"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "decision",
+      "mode": "wrong_hash",
+      "round_status": "stale",
+      "failure_code": "snapshot_changed",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "stale",
+          "failure_code": "snapshot_changed",
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.stale",
+          "details": {
+            "failure_code": "snapshot_changed",
+            "role": "decision",
+            "round_id": "8cee8afd-62d0-46a1-aa98-326f2afe595d"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "decision",
+      "mode": "wrong_snapshot",
+      "round_status": "stale",
+      "failure_code": "snapshot_changed",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "stale",
+          "failure_code": "snapshot_changed",
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.stale",
+          "details": {
+            "failure_code": "snapshot_changed",
+            "role": "decision",
+            "round_id": "cee61605-9492-4635-b2d3-a2745183379f"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    },
+    {
+      "role": "decision",
+      "mode": "invalid_evidence",
+      "round_status": "retry",
+      "failure_code": "invalid_response",
+      "role_states": [
+        {
+          "role": "market",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "service",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "health_capacity",
+          "status": "completed",
+          "failure_code": null,
+          "has_brief": true
+        },
+        {
+          "role": "decision",
+          "status": "retry",
+          "failure_code": "invalid_response",
+          "has_brief": false
+        }
+      ],
+      "trace_events": [
+        {
+          "type": "evaluation.role.retry",
+          "details": {
+            "failure_code": "invalid_response",
+            "role": "decision",
+            "round_id": "d9593419-6a71-4e9b-a5a6-a6c779e76fb4"
+          }
+        }
+      ],
+      "run_snapshot_unchanged": true,
+      "persisted_round_matches_response": true
+    }
+  ],
+  "recovery": {
+    "status": "complete",
+    "pending_roles": [],
+    "roles_completed": [
+      "market",
+      "service",
+      "health_capacity",
+      "decision"
+    ],
+    "recovery_trace_events": [
+      "plan.set_created"
+    ],
+    "run_ledger_unchanged": true
+  },
+  "state_after_failure": {
+    "runs": {
+      "e46a87d8-ac20-488f-9d44-6adebf5a39e2": {
+        "candidate_sets": 1,
+        "candidates": 2,
+        "decision_quotes": 1,
+        "ledger_rows": 0
+      },
+      "98cf6080-09d2-42cf-8bec-d104cbb6d08b": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "48ffed00-6641-41b9-a5e0-ccf19eef5b63": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "1a1f934c-507d-446d-938a-b576232336d3": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "b33e5319-d09f-4213-a7f7-64c20db36832": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "c186d101-87cb-41aa-8775-5e736cd936ba": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "70b09c8f-58ab-4965-9bd2-382fd7ac1194": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "11a746cb-5f4c-4c69-bd47-fb13d1ebbc4e": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "d36d62b6-f5bb-4f15-8a7a-b953debb77fd": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "f8e1dc52-d1ed-4866-bf8b-3aafb947b53b": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "956f5a68-1fa9-4349-9404-fe1eefc49944": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "b8a5b687-6560-4172-8710-1fb9393ed890": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "2f4f0c19-d072-4d46-8888-faf2c6b3563c": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "df400df4-f450-4514-80fc-76147d5615a0": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "835bc3a8-d50c-43e9-b30f-ee038bd4d852": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "eae2f949-dec2-467b-b649-02037b3c8936": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "19e22e4b-062c-4e00-befa-26c2ed87bcc0": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "1fcc78d5-398e-4321-b871-7cd72ba54de6": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "0b447158-0cf1-4419-b04d-7a15d4c1bd1c": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "1104d261-7982-4f27-94c2-0c99b4d93ea8": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      },
+      "edf7e294-230c-4801-b95a-584afdf73726": {
+        "candidate_sets": 0,
+        "candidates": 0,
+        "decision_quotes": 0,
+        "ledger_rows": 0
+      }
+    },
+    "provider_calls": 0
+  },
+  "keyboard_focus": {
+    "desktop": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    },
+    "mobile": {
+      "visible": true,
+      "outlineStyle": "solid",
+      "outlineWidth": "3px",
+      "outlineColor": "rgb(242, 196, 119)"
+    }
+  },
+  "viewports": {
+    "desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "documentClientWidth": 1280,
+      "documentScrollWidth": 1280,
+      "bodyClientWidth": 1280,
+      "bodyScrollWidth": 1280,
+      "horizontalOverflow": false
+    },
+    "mobile": {
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "documentClientWidth": 360,
+      "documentScrollWidth": 360,
+      "bodyClientWidth": 360,
+      "bodyScrollWidth": 360,
+      "horizontalOverflow": false
+    }
+  },
+  "screenshots": [
+    {
+      "file": "incomplete-roles-desktop-1280x720.png",
+      "sha256": "28ed5c88c57a7256aa0aa366aac6d6242eac05aef6b5741bd45206ab8c732c2a"
+    },
+    {
+      "file": "incomplete-roles-mobile-360x800.png",
+      "sha256": "bd50cc2c9d684bb8b83fd48baedf592d18820f0d8938ced872e7095d5e9bb054"
+    }
+  ],
+  "browser_page_errors": [],
+  "browser_console_errors": [],
+  "observed_request_origins": [
+    "http://127.0.0.1:55114",
+    "http://127.0.0.1:55113"
+  ],
+  "provider_opt_in": false,
+  "provider_calls": 0,
+  "temporary_services": {
+    "api": {
+      "pid": 7484,
+      "exit_code": null,
+      "signal": "SIGTERM",
+      "port": 55113,
+      "port_closed": true
+    },
+    "web": {
+      "pid": 21972,
+      "exit_code": null,
+      "signal": "SIGTERM",
+      "port": 55114,
+      "port_closed": true
+    }
+  }
+}

@@ -858,7 +858,11 @@ class EvaluationRoundResponse(StrictRequest):
         expected = {"market", "service", "health_capacity", "decision"}
         if {item.role for item in self.roles} != expected:
             raise ValueError("evaluation round must contain one state for each role")
-        actual_pending = [item.role for item in self.roles if item.status != "completed"]
+        actual_pending = [
+            item.role for item in self.roles
+            if item.status != "completed"
+            and not (item.role == "decision" and item.status == "pending")
+        ]
         if set(self.pending_roles) != set(actual_pending):
             raise ValueError("pending roles must match the persisted checkpoints")
         if self.status == "complete" and self.pending_roles:
@@ -5341,7 +5345,11 @@ def create_app(db_path: Path | None = None,
                 "failure_code": item["failure_code"],
                 "brief": brief,
             })
-        pending_roles = [item["role"] for item in role_states if item["status"] != "completed"]
+        pending_roles = [
+            item["role"] for item in role_states
+            if item["status"] != "completed"
+            and not (item["role"] == "decision" and item["status"] == "pending")
+        ]
         return EvaluationRoundResponse(
             contract_version="evaluation-round.v1",
             round_id=round_row["round_id"],
@@ -5447,6 +5455,16 @@ def create_app(db_path: Path | None = None,
                 ):
                     mark_round_stale(connection, str(round_row["round_id"]))
                     break
+                if role == "decision":
+                    specialist_states = connection.execute(
+                        "SELECT role, status, failure_code FROM evaluation_briefs "
+                        "WHERE round_id = ? AND role IN ('market', 'service', 'health_capacity') "
+                        "ORDER BY CASE role WHEN 'market' THEN 0 WHEN 'service' THEN 1 ELSE 2 END",
+                        (round_row["round_id"],),
+                    ).fetchall()
+                    unresolved = [item for item in specialist_states if item["status"] != "completed"]
+                    if unresolved:
+                        continue
                 try:
                     role_input_hash, _ = _evaluation_role_context(current_run, role)
                 except Exception:
@@ -5476,11 +5494,17 @@ def create_app(db_path: Path | None = None,
                         and int(current_run["snapshot_version"]) == snapshot_version
                         and _evaluation_round_input_hash(run_key, current_run) == digest
                     ):
-                        _save_evaluation_role_claim(
+                        saved = _save_evaluation_role_claim(
                             connection, str(round_row["round_id"]), role,
                             fencing_token, worker_id, status="retry", brief_json=None,
                             failure_code="invalid_snapshot",
                         )
+                        if saved:
+                            _trace(connection, run_key, "evaluation.role.retry", snapshot_version, {
+                                "round_id": str(round_row["round_id"]),
+                                "role": role,
+                                "failure_code": "invalid_snapshot",
+                            })
                 continue
 
             try:
@@ -5536,8 +5560,11 @@ def create_app(db_path: Path | None = None,
                     and isinstance(result, dict)
                     and result.get("contract_version") == EVALUATION_DECISION_VERSION
                     and (
-                        result.get("snapshot_version") != snapshot_version
-                        or result.get("input_hash") != digest
+                        type(result.get("snapshot_version")) is int
+                        and result.get("snapshot_version") != snapshot_version
+                        or isinstance(result.get("input_hash"), str)
+                        and re.fullmatch(r"[0-9a-f]{64}", result["input_hash"]) is not None
+                        and result["input_hash"] != digest
                     )
                 )
                 if stale_result:
@@ -5546,6 +5573,11 @@ def create_app(db_path: Path | None = None,
                         fencing_token, worker_id, status="stale", brief_json=None,
                         failure_code="snapshot_changed",
                     ):
+                        _trace(connection, run_key, "evaluation.role.stale", snapshot_version, {
+                            "round_id": str(round_row["round_id"]),
+                            "role": role,
+                            "failure_code": "snapshot_changed",
+                        })
                         mark_round_stale(connection, str(round_row["round_id"]))
                     break
 
@@ -5562,7 +5594,7 @@ def create_app(db_path: Path | None = None,
                         assessment=assessment,
                         routing=routing_context.receipt_for(role, role_input_hash),
                     ).model_dump()
-                    _save_evaluation_role_claim(
+                    saved = _save_evaluation_role_claim(
                         connection, str(round_row["round_id"]), role,
                         fencing_token, worker_id, status="completed",
                         brief_json=_json(brief), failure_code=None,
@@ -5576,11 +5608,17 @@ def create_app(db_path: Path | None = None,
                         else "invalid_response" if abstain_reason == "INVALID_RESPONSE"
                         else failure_code if assessment is None else "invalid_response"
                     )
-                    _save_evaluation_role_claim(
+                    saved = _save_evaluation_role_claim(
                         connection, str(round_row["round_id"]), role,
                         fencing_token, worker_id, status="retry", brief_json=None,
                         failure_code=failure_code,
                     )
+                    if saved:
+                        _trace(connection, run_key, "evaluation.role.retry", snapshot_version, {
+                            "round_id": str(round_row["round_id"]),
+                            "role": role,
+                            "failure_code": failure_code,
+                        })
 
         store.release_live_round(str(round_row["round_id"]))
         with store.transaction() as connection:

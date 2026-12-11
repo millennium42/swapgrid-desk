@@ -23,6 +23,7 @@ from api import (
     CommandLeaseLost,
     _assert_command_lease,
     _decision_candidate_set_hash,
+    _evaluation_round_input_hash,
     _select_decision_candidate,
     _benchmark_action,
     _build_health_capacity_assessment,
@@ -3438,6 +3439,227 @@ class ApiContractTest(unittest.TestCase):
                     (result["round_id"],),
                 )
 
+    def test_evaluation_round_rejects_missing_and_incomplete_outputs_for_all_roles(self) -> None:
+        roles = ("market", "service", "health_capacity", "decision")
+        required_field = {
+            "market": "evidence_ids",
+            "service": "risk_codes",
+            "health_capacity": "evidence_ids",
+            "decision": "reason_codes",
+        }
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+
+        for role in roles:
+            for mode in ("missing", "incomplete"):
+                with self.subTest(role=role, mode=mode):
+                    run_id = self.create_run()
+                    before_run = self.client.get(f"/v1/runs/{run_id}").json()
+                    before_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+                    original = _evaluate_round_role
+
+                    def inject_invalid_output(requested_role, requested_run_id, handlers):
+                        if requested_role != role:
+                            return original(requested_role, requested_run_id, handlers)
+                        if mode == "missing":
+                            return {}
+                        if requested_role == "decision":
+                            return {"contract_version": "evaluation-decision.v1"}
+                        result = original(requested_role, requested_run_id, handlers)
+                        result = dict(result)
+                        result.pop(required_field[requested_role], None)
+                        return result
+
+                    with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+                        with patch("api._evaluate_round_role", side_effect=inject_invalid_output):
+                            response = self.client.post(
+                                f"/v1/runs/{run_id}/evaluation-round", json={},
+                            )
+
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    failed = next(item for item in result["roles"] if item["role"] == role)
+                    self.assertEqual(failed["status"], "retry")
+                    self.assertEqual(failed["failure_code"], "invalid_response")
+                    self.assertIsNone(failed["brief"])
+                    self.assertIn(role, result["pending_roles"])
+                    decision_state = next(item for item in result["roles"] if item["role"] == "decision")
+                    if role != "decision":
+                        self.assertEqual(decision_state["status"], "pending")
+                        self.assertIsNone(decision_state["failure_code"])
+                        self.assertIsNone(decision_state["brief"])
+
+                    after_run = self.client.get(f"/v1/runs/{run_id}").json()
+                    after_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+                    self.assertEqual(after_run, before_run)
+                    retry_events = [
+                        item for item in after_trace["items"]
+                        if item["seq"] > len(before_trace["items"])
+                    ]
+                    expected_retry_roles = [role]
+                    self.assertEqual(
+                        [item["details"]["role"] for item in retry_events],
+                        expected_retry_roles,
+                    )
+                    self.assertTrue(all(
+                        item["type"] == "evaluation.role.retry"
+                        and item["details"]["failure_code"] == "invalid_response"
+                        for item in retry_events
+                    ))
+                    self.assertFalse(any(
+                        item["type"] in {"plan.set_created", "decision.quote_issued", "run.committed"}
+                        for item in retry_events
+                    ))
+                    saved_round = self.client.get(
+                        f"/v1/runs/{run_id}/evaluation-round",
+                    ).json()["round"]
+                    self.assertEqual(saved_round, result)
+                    with Store(self.db_path).connection() as connection:
+                        counts = {
+                            table: connection.execute(
+                                f"SELECT COUNT(*) FROM {table} WHERE run_id = ?", (run_id,),
+                            ).fetchone()[0]
+                            for table in ("candidate_sets", "candidates", "decision_quotes")
+                        }
+                    self.assertEqual(counts, {
+                        "candidate_sets": 0, "candidates": 0, "decision_quotes": 0,
+                    })
+
+                    resumed = self.client.post(
+                        f"/v1/runs/{run_id}/evaluation-round", json={},
+                    )
+                    self.assertEqual(resumed.status_code, 200, resumed.text)
+                    resumed_result = resumed.json()
+                    self.assertEqual(resumed_result["status"], "complete")
+                    self.assertEqual(resumed_result["pending_roles"], [])
+                    self.assertTrue(all(
+                        item["status"] == "completed" and item["brief"] is not None
+                        for item in resumed_result["roles"]
+                    ))
+                    self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before_run)
+                    recovered_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+                    recovery_events = [
+                        item for item in recovered_trace["items"]
+                        if item["seq"] > len(after_trace["items"])
+                    ]
+                    self.assertEqual(
+                        [item["type"] for item in recovery_events],
+                        ["plan.set_created"],
+                    )
+                    with Store(self.db_path).connection() as connection:
+                        recovered_counts = {
+                            table: connection.execute(
+                                f"SELECT COUNT(*) FROM {table} WHERE run_id = ?", (run_id,),
+                            ).fetchone()[0]
+                            for table in ("candidate_sets", "candidates", "decision_quotes")
+                        }
+                    self.assertEqual(recovered_counts["decision_quotes"], 1)
+
+    def test_evaluation_round_rejects_hash_snapshot_and_evidence_mismatches_for_all_roles(self) -> None:
+        roles = ("market", "service", "health_capacity", "decision")
+        modes = ("wrong_hash", "wrong_snapshot", "invalid_evidence")
+        settings = {"MODEL_ROUTE": "deterministic", "GROQ_ADVISOR_ENABLED": "false"}
+
+        for role in roles:
+            for mode in modes:
+                with self.subTest(role=role, mode=mode):
+                    run_id = self.create_run()
+                    before_run = self.client.get(f"/v1/runs/{run_id}").json()
+                    before_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+                    original = _evaluate_round_role
+
+                    def synthetic_decision() -> dict[str, object]:
+                        with Store(self.db_path).connection() as connection:
+                            row = connection.execute(
+                                "SELECT * FROM runs WHERE run_id = ?", (run_id,),
+                            ).fetchone()
+                            self.assertIsNotNone(row)
+                            digest = _evaluation_round_input_hash(run_id, row)
+                            version = int(row["snapshot_version"])
+                        return {
+                            "contract_version": "evaluation-decision.v1",
+                            "source": "LOCAL_DETERMINISTIC_POLICY",
+                            "snapshot_version": version,
+                            "input_hash": digest,
+                            "candidate_set_hash": None,
+                            "candidate_ids": [],
+                            "selected_candidate_id": None,
+                            "candidate_count": 0,
+                            "status": "ABSTAIN",
+                            "decision": "ABSTAIN",
+                            "recommended_action": None,
+                            "preview_only": True,
+                            "reason_codes": ["PLAN_ABSENT"],
+                            "evidence_ids": ["decision.snapshot.version"],
+                        }
+
+                    def inject_mismatch(requested_role, requested_run_id, handlers):
+                        if requested_role != role:
+                            return original(requested_role, requested_run_id, handlers)
+                        result = (
+                            synthetic_decision() if requested_role == "decision"
+                            else dict(original(requested_role, requested_run_id, handlers))
+                        )
+                        if mode == "wrong_hash":
+                            result["input_hash"] = "0" * 64
+                        elif mode == "wrong_snapshot":
+                            result["snapshot_version"] = int(result["snapshot_version"]) + 1
+                        else:
+                            result["evidence_ids"] = ["untrusted.synthetic.evidence"]
+                        return result
+
+                    with patch("api.os.environ.get", side_effect=lambda key, default=None: settings.get(key, default)):
+                        with patch("api._evaluate_round_role", side_effect=inject_mismatch):
+                            response = self.client.post(
+                                f"/v1/runs/{run_id}/evaluation-round", json={},
+                            )
+
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    failed = next(item for item in result["roles"] if item["role"] == role)
+                    if role == "decision" and mode in {"wrong_hash", "wrong_snapshot"}:
+                        self.assertEqual(result["status"], "stale")
+                        self.assertEqual(failed["status"], "stale")
+                        self.assertEqual(failed["failure_code"], "snapshot_changed")
+                        expected_trace_type = "evaluation.role.stale"
+                    else:
+                        self.assertEqual(result["status"], "retry")
+                        self.assertEqual(failed["status"], "retry")
+                        self.assertEqual(failed["failure_code"], "invalid_response")
+                        expected_trace_type = "evaluation.role.retry"
+                    self.assertIsNone(failed["brief"])
+                    self.assertIn(role, result["pending_roles"])
+                    decision_state = next(item for item in result["roles"] if item["role"] == "decision")
+                    if role != "decision":
+                        self.assertEqual(decision_state["status"], "pending")
+                        self.assertIsNone(decision_state["brief"])
+                    self.assertEqual(self.client.get(f"/v1/runs/{run_id}").json(), before_run)
+
+                    after_trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
+                    new_events = [
+                        item for item in after_trace["items"]
+                        if item["seq"] > len(before_trace["items"])
+                    ]
+                    self.assertTrue(any(
+                        item["type"] == expected_trace_type
+                        and item["details"]["role"] == role
+                        and item["details"]["failure_code"] == failed["failure_code"]
+                        for item in new_events
+                    ))
+                    self.assertFalse(any(
+                        item["type"] in {"plan.set_created", "decision.quote_issued", "run.committed"}
+                        for item in new_events
+                    ))
+                    with Store(self.db_path).connection() as connection:
+                        counts = {
+                            table: connection.execute(
+                                f"SELECT COUNT(*) FROM {table} WHERE run_id = ?", (run_id,),
+                            ).fetchone()[0]
+                            for table in ("candidate_sets", "candidates", "decision_quotes")
+                        }
+                    self.assertEqual(counts, {
+                        "candidate_sets": 0, "candidates": 0, "decision_quotes": 0,
+                    })
+
     def test_decision_role_revalidates_saved_candidate_set_and_retries_idempotently(self) -> None:
         run_id = self.create_run()
         trace_before = self.client.get(f"/v1/runs/{run_id}/trace").json()
@@ -3477,7 +3699,10 @@ class ApiContractTest(unittest.TestCase):
             ).fetchone()[0], 1)
         trace = self.client.get(f"/v1/runs/{run_id}/trace").json()
         new_events = [item for item in trace["items"] if item["seq"] > len(trace_before["items"])]
-        self.assertEqual([item["type"] for item in new_events], ["plan.set_created"])
+        self.assertEqual(
+            [item["type"] for item in new_events],
+            ["plan.set_created", "evaluation.role.retry"],
+        )
 
     def test_evaluation_round_resumes_after_reopen_and_retries_only_pending_roles(self) -> None:
         run_id = self.create_run()
@@ -3497,9 +3722,12 @@ class ApiContractTest(unittest.TestCase):
                 first_result = first.json()
                 self.assertEqual(first_result["status"], "retry")
                 self.assertEqual(first_result["pending_roles"], ["market", "service"])
+                decision_state = next(item for item in first_result["roles"] if item["role"] == "decision")
+                self.assertEqual(decision_state["status"], "pending")
+                self.assertIsNone(decision_state["failure_code"])
                 self.assertEqual(
                     [call.args[0] for call in evaluate_role.call_args_list],
-                    ["market", "service", "health_capacity", "decision"],
+                    ["market", "service", "health_capacity"],
                 )
 
                 settings["MODEL_ROUTE"] = "deterministic"
@@ -3514,7 +3742,7 @@ class ApiContractTest(unittest.TestCase):
                 self.assertEqual(resumed_result["pending_roles"], [])
                 self.assertEqual(
                     [call.args[0] for call in evaluate_role.call_args_list],
-                    ["market", "service", "health_capacity", "decision", "market", "service"],
+                    ["market", "service", "health_capacity", "market", "service", "decision"],
                 )
                 with Store(self.db_path).connection() as connection:
                     self.assertEqual(connection.execute(
